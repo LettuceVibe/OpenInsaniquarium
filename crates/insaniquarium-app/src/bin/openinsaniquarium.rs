@@ -215,8 +215,7 @@ fn main() {
         }
     }
 
-    // The Virtual Tank (shells are the profile's; TODO(save): persisted
-    // with the profile once that save exists).
+    // The Virtual Tank. Its shells are the profile's, saved by `autosave`.
     if let Some(n) = arg("--shells").and_then(|s| s.parse().ok()) {
         game.profile.shells = n;
     }

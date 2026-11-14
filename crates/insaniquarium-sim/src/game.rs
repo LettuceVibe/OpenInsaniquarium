@@ -546,8 +546,7 @@ impl Game {
         let Screen::Virtual(v) = &mut self.screen else {
             return;
         };
-        // TODO(save): shells live in the Adventure profile; persisting the
-        // profile itself is being built separately (`save.rs`).
+        // Shells live in the Adventure profile (the app's autosave keeps them).
         let out = v.step(&mut self.virtual_tank, &mut self.profile.shells, inputs, day);
         if std::mem::take(&mut v.dirty) {
             self.vt_dirty = true;
