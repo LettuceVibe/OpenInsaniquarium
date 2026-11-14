@@ -19,6 +19,12 @@ use crate::sound::{Music, Played, Sound};
 #[path = "final_battle.rs"]
 mod final_battle;
 
+// The Virtual Tank's board update (remaster port,
+// `docs/remaster-port/virtual-tank.md`): a child module, gated on
+// `Board::virtual_mode`.
+#[path = "virtual_board.rs"]
+mod virtual_board;
+
 /// Player input, applied at the start of a tick.
 /// A board dialog's button stays disabled until the dialog has updated this
 /// many times (`MoneyDialog` slot 76 @ `0x00530a30` with 30 from
@@ -290,6 +296,18 @@ pub struct Board {
     pub pet_targets: Vec<(u32, i32)>,
     /// Profile `+0x50` (times beaten), for tank 5's warning line.
     pub times_beaten: i32,
+    /// Virtual Tank mode (the original's `app+0x87c == 5`): the board runs
+    /// `virtual_board.rs`'s update instead of the Adventure one. Off for
+    /// every Adventure board.
+    pub virtual_mode: bool,
+    /// Virtual Tank: feeder guppies (food for carnivores and
+    /// Guppycrunchers; never saved).
+    pub feeders: Vec<Fish>,
+    /// Virtual Tank: feeder carnivores (food for Ultravores; never saved).
+    pub feeder_carnivores: Vec<Fish>,
+    /// Virtual Tank: the `vt_id`s of owned fish that ate during the last
+    /// update, in update order.
+    pub vt_meals: Vec<u32>,
 }
 
 impl Board {
@@ -376,6 +394,10 @@ impl Board {
             pets_lost: Vec::new(),
             pet_targets: Vec::new(),
             times_beaten: 0,
+            virtual_mode: false,
+            feeders: Vec::new(),
+            feeder_carnivores: Vec::new(),
+            vt_meals: Vec::new(),
         }
     }
 
@@ -2946,6 +2968,10 @@ impl Board {
         }
         if self.tank == 5 {
             self.update_final_battle();
+            return;
+        }
+        if self.virtual_mode {
+            self.update_virtual();
             return;
         }
         // Kind 7 transition roar is played inline (same tick as flip),

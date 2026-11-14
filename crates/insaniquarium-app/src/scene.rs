@@ -31,6 +31,9 @@ use sexy_core::resources::{Anim, AnimType, Manifest, Resource};
 use crate::assets::GameImages;
 use crate::text::ImageFont;
 
+#[path = "vt_scene.rs"]
+pub mod vt_scene;
+
 /// The board's size in pixels.
 pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
@@ -153,6 +156,25 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_AMP",
     "IMAGE_GASH",
     "IMAGE_ANGIE",
+    // Virtual Tank (remaster port, `docs/remaster-port/virtual-tank.md` §5).
+    "IMAGE_AQUARIUM3",
+    "IMAGE_GRUBBER",
+    "IMAGE_GEKKO",
+    "IMAGE_SIMSWIM1",
+    "IMAGE_SIMSWIM2",
+    "IMAGE_SIMSWIM3",
+    "IMAGE_SIMCARNIVORE",
+    "IMAGE_STORESCREEN",
+    "IMAGE_STORELEFTHILIGHT",
+    "IMAGE_STORETOPHILIGHT",
+    "IMAGE_STORERIGHTHILIGHT",
+    "IMAGE_STORESHELL",
+    "IMAGE_SPEECHBUBBLE",
+    "IMAGE_BUBBULATOR_STORE",
+    "IMAGE_AA_STORE",
+    "IMAGE_STOREBACKDROPS",
+    "IMAGE_PETBTNU",
+    "IMAGE_HELPSHELL",
 ];
 
 /// A sheet cels are cut from: the image, one cel's size and the grid
@@ -208,6 +230,10 @@ pub fn sheets(images: &GameImages, manifest: &Manifest) -> Sheets {
                 | "IMAGE_FOOD"
                 | "IMAGE_MONEY"
                 | "IMAGE_HUNGRYBREEDER"
+                | "IMAGE_SIMSWIM1"
+                | "IMAGE_SIMSWIM2"
+                | "IMAGE_SIMSWIM3"
+                | "IMAGE_SIMCARNIVORE"
         );
         // Sheets whose grid the manifest omits: 17 warp frames, 20 smoke.
         let (cols, rows) = match id {
@@ -374,6 +400,9 @@ pub struct Fonts {
     boss_bar: Option<(i32, Arc<Rgba>)>,
     /// The ending's solid background.
     ending_bg: Option<Arc<Rgba>>,
+    /// Virtual Tank composite images (panels, boxes, buttons) by key
+    /// (`vt_scene.rs`).
+    vt: HashMap<String, Arc<Rgba>>,
 }
 
 impl Fonts {
@@ -432,6 +461,7 @@ impl Fonts {
             round_labels: HashMap::new(),
             boss_bar: None,
             ending_bg: None,
+            vt: HashMap::new(),
         }
     }
 
@@ -466,6 +496,7 @@ impl Fonts {
             round_labels: HashMap::new(),
             boss_bar: None,
             ending_bg: None,
+            vt: HashMap::new(),
         }
     }
 
@@ -477,6 +508,10 @@ impl Fonts {
 
     /// Render whatever text the current screen needs and isn't cached yet.
     fn update(&mut self, game: &Game, images: &GameImages) {
+        // The Virtual Tank renders its own text (`vt_scene::frame`).
+        if let Screen::Virtual(_) = &game.screen {
+            return;
+        }
         if let Screen::Bonus(b) = &game.screen {
             self.update_bonus(&b.screen, game.profile.shells, images);
             return;
@@ -621,6 +656,9 @@ impl Fonts {
             RoundFont::C14Back => self.message_fonts.as_ref().map(|f| &f[0]),
             RoundFont::C12o => self.outline12.as_ref(),
             RoundFont::C12 => self.font.as_ref(),
+            RoundFont::J15 => self.hatch_fonts.as_ref().map(|f| &f[1]),
+            RoundFont::J10 => self.hatch_fonts.as_ref().map(|f| &f[3]),
+            RoundFont::Tiny => self.tiny.as_ref(),
         };
         if let Some(f) = f {
             let img = f.render(key.1.as_bytes());
@@ -1016,6 +1054,15 @@ pub fn frame(
             cels: Vec::new(),
             texts: fonts.ending_text(e),
         },
+        Screen::Virtual(v) => vt_scene::frame(
+            v,
+            &game.virtual_tank,
+            game.profile.shells,
+            cursor,
+            mouse_down,
+            fonts,
+            images,
+        ),
         // Drawn by the app from `menus` (whole-screen layers).
         Screen::Menu(_) | Screen::PreviewEnd => Frame::default(),
     }
@@ -1030,6 +1077,11 @@ enum RoundFont {
     C14Back,
     C12o,
     C12,
+    /// JungleFever 15 / 10 outline and Pix118 (`FONT_TINY`): the Virtual
+    /// Tank's labels.
+    J15,
+    J10,
+    Tiny,
 }
 
 /// The ending's visible lines: font, text, centre x, glyph-top y, colour

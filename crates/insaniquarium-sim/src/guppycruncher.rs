@@ -43,6 +43,8 @@ pub struct Guppycruncher {
     pub widget_y: i32,
     /// The shadow's floor y (cosmetic).
     pub shadow_y: i32,
+    /// Virtual Tank: the owning `VtFish` record's id (0 = none).
+    pub vt_id: u32,
 }
 
 /// What a Guppycruncher's update asks the board to do.
@@ -95,6 +97,7 @@ impl Guppycruncher {
             widget_x: x,
             widget_y: 65,
             shadow_y: 410,
+            vt_id: 0,
         }
     }
 

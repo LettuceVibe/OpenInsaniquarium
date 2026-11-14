@@ -13,3 +13,4 @@ pub mod settings;
 pub mod setup;
 pub mod song;
 pub mod text;
+pub mod vt_save;

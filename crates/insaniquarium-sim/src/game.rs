@@ -10,6 +10,8 @@ use crate::hatch::{Hatch, HatchOut};
 use crate::music::MusicState;
 use crate::pet_screen::{PetInput, PetOutcome, PetScreen};
 use crate::profile::Profile;
+use crate::virtual_screen::{VirtualScreen, VtInput, VtOut};
+use crate::virtual_tank::VirtualTank;
 
 /// The last Adventure level this build plays; past it, the preview end card.
 /// Tanks 2 and 3 are built and replay-tested upstream; the remaster port
@@ -52,12 +54,17 @@ pub enum Screen {
     /// port, `tank5-and-bonus.md` §2.10; the original's InterludeScreen).
     /// A click or the end of the text returns to the menu.
     Ending(Box<crate::ending::Ending>),
+    /// The Virtual Tank (remaster port, `docs/remaster-port/virtual-tank.md`):
+    /// its tank, store and fish screens.
+    Virtual(Box<VirtualScreen>),
 }
 
 /// Main-menu buttons the preview acts on (`game-selector.md#buttons`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuButton {
     Adventure,
+    /// "Virtual Tank" (`game-selector.md`; always available).
+    VirtualTank,
     Options,
     Quit,
 }
@@ -110,6 +117,9 @@ pub enum MenuOut {
     /// Adventure was pressed: the app supplies fresh RNG streams
     /// ([`Game::start_adventure`]).
     StartAdventure,
+    /// Virtual Tank was pressed: the app supplies an RNG stream and the
+    /// local day ([`Game::open_virtual`]).
+    StartVirtual,
     Quit,
 }
 
@@ -165,6 +175,11 @@ pub struct Game {
     /// Pets lost in the final battle just won: the hatch screen's Continue
     /// opens the ending with it.
     pub final_pets_lost: Option<i32>,
+    /// The Virtual Tank's persistent state (the app loads and saves it;
+    /// `virtual_tank.rs`). Its shells are `profile.shells`.
+    pub virtual_tank: VirtualTank,
+    /// The Virtual Tank changed since the app last saved it.
+    pub vt_dirty: bool,
 }
 
 impl Game {
@@ -186,6 +201,8 @@ impl Game {
             last_level: LAST_BUILT_LEVEL,
             music: MusicState::default(),
             final_pets_lost: None,
+            virtual_tank: VirtualTank::new(0),
+            vt_dirty: false,
         };
         g.show_menu();
         g
@@ -237,6 +254,9 @@ impl Game {
                     match (m.quit_confirm, i) {
                         (false, MenuInput::Press(MenuButton::Adventure)) => {
                             out = MenuOut::StartAdventure;
+                        }
+                        (false, MenuInput::Press(MenuButton::VirtualTank)) => {
+                            out = MenuOut::StartVirtual;
                         }
                         (false, MenuInput::Press(MenuButton::Quit)) => m.quit_confirm = true,
                         (false, MenuInput::Press(MenuButton::Options)) => {
@@ -509,6 +529,37 @@ impl Game {
         self.music.update();
     }
 
+    /// Enter the Virtual Tank on local day `day`. Music: none
+    /// (`docs/re`: `PlayTankMusic` stops all music in mode 5; the remaster
+    /// plays Insaniq2 49→50, spec §5.8).
+    pub fn open_virtual(&mut self, rng: MtRand, day: i64) {
+        self.options = None;
+        let s = VirtualScreen::new(&mut self.virtual_tank, rng, day);
+        self.screen = Screen::Virtual(Box::new(s));
+        self.vt_dirty = true;
+        self.music.stop_all();
+    }
+
+    /// One tick of the Virtual Tank on local day `day`. BACK returns to
+    /// the main menu (the app saves on `vt_dirty`).
+    pub fn step_virtual(&mut self, inputs: &[VtInput], day: i64) {
+        let Screen::Virtual(v) = &mut self.screen else {
+            return;
+        };
+        // TODO(save): shells live in the Adventure profile; persisting the
+        // profile itself is being built separately (`save.rs`).
+        let out = v.step(&mut self.virtual_tank, &mut self.profile.shells, inputs, day);
+        if std::mem::take(&mut v.dirty) {
+            self.vt_dirty = true;
+        }
+        if out == VtOut::Leave {
+            self.vt_dirty = true;
+            self.show_menu();
+            return;
+        }
+        self.music.update();
+    }
+
     pub fn board(&self) -> Option<&Board> {
         match &self.screen {
             Screen::Tank(b) => Some(b),
@@ -585,6 +636,24 @@ mod tests {
         g.show_menu();
         g.step_menu(&[MenuInput::Press(MenuButton::Quit)]);
         assert_eq!(g.step_menu(&[MenuInput::QuitYes]), MenuOut::Quit);
+    }
+
+    #[test]
+    fn virtual_tank_from_the_menu_and_back() {
+        let mut g = Game::menu(Profile::default());
+        assert_eq!(
+            g.step_menu(&[MenuInput::Press(MenuButton::VirtualTank)]),
+            MenuOut::StartVirtual
+        );
+        g.open_virtual(MtRand::new(1), 20_000);
+        assert!(matches!(g.screen, Screen::Virtual(_)));
+        assert!(g.music.tracks.iter().all(|t| !t.playing), "silent");
+        g.vt_dirty = false;
+        use crate::virtual_screen::VtButton;
+        g.step_virtual(&[VtInput::DialogOk], 20_000);
+        g.step_virtual(&[VtInput::Bar(VtButton::Back)], 20_000);
+        assert!(matches!(g.screen, Screen::Menu(_)));
+        assert!(g.vt_dirty);
     }
 
     #[test]
