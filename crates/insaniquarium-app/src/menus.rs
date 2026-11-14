@@ -626,6 +626,24 @@ pub fn options_checkbox_rects() -> [Rect; 3] {
     CHECKBOXES.map(|(x, y, _)| to_screen((x, y, CHECKBOX_SIZE.0, CHECKBOX_SIZE.1)))
 }
 
+/// Custom Cursors' pointer art. `resources.xml` declares it as
+/// `CURSOR_POINTER` under `idprefix="IMAGE_"`.
+pub const CURSOR_IMAGE: &str = "IMAGE_CURSOR_POINTER";
+
+/// Custom Cursors: the game's pointer art centred on the mouse at `(x, y)`
+/// (game pixels; the images are 54×54 with the tip in the middle), above
+/// everything else.
+pub fn custom_cursor(img: &GameImages, (x, y): (i32, i32)) -> Option<crate::scene::Text> {
+    let image = std::sync::Arc::new(img.get(CURSOR_IMAGE)?.clone());
+    Some(crate::scene::Text {
+        x: (x - image.width as i32 / 2) as f32,
+        y: (y - image.height as i32 / 2) as f32,
+        image,
+        z: 1000.0,
+        colour: [255; 3],
+    })
+}
+
 pub const LEAVE_BODY: &str = "Do you want to return to the\nmain menu?\n\nYour game will be saved.";
 pub const QUIT_BODY: &str = "Stop the insanity?";
 pub const PAUSED_BODY: &str = "Click to resume game";

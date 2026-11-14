@@ -1067,23 +1067,6 @@ fn options_layer(cursor: &Cursor, settings: &Settings, from_menu: bool) -> Layer
     }
 }
 
-/// Custom Cursors: the game's pointer art, centred on the mouse (the
-/// images are 54×54 with the tip in the middle).
-fn custom_cursor(settings: &Settings, cursor: &Cursor, img: &GameImages) -> Option<scene::Text> {
-    if !settings.custom_cursors {
-        return None;
-    }
-    let (x, y) = cursor.pos?;
-    let image = Arc::new(img.get("CURSOR_POINTER")?.clone());
-    Some(scene::Text {
-        x: (x - image.width as i32 / 2) as f32,
-        y: (y - image.height as i32 / 2) as f32,
-        image,
-        z: 1000.0,
-        colour: [255; 3],
-    })
-}
-
 #[allow(clippy::too_many_arguments)] // Bevy system parameters.
 fn draw(
     sim: Res<Sim>,
@@ -1102,7 +1085,11 @@ fn draw(
     frame
         .texts
         .extend(menu_layers(&sim, &cursor, &prefs.s, &mut menus.0, &src.0));
-    frame.texts.extend(custom_cursor(&prefs.s, &cursor, &src.0));
+    if prefs.s.custom_cursors {
+        frame
+            .texts
+            .extend(cursor.pos.and_then(|p| menus::custom_cursor(&src.0, p)));
+    }
     if let Some(id) = margin_backdrop(&sim.game)
         && (layout.extra > 0 || (menus.0.backdrop_below && id == "IMAGE_SELECTORSCREEN"))
     {
