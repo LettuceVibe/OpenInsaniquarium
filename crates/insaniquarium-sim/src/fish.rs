@@ -209,6 +209,9 @@ pub struct Fish {
     /// Used by the boxing glove: a Presto-flagged pet younger than 30 updates
     /// can't be hit (pet-walter.md#the-boxing-glove, `0x004e0ed0`).
     pub age: i32,
+    /// Virtual Tank: the id of the `VtFish` record this board fish
+    /// animates (0 = not an owned VT fish). Not in the original.
+    pub vt_id: u32,
 }
 
 /// Board facts a guppy update reads.
@@ -378,6 +381,7 @@ impl Fish {
             missile: None,
             crosshair: 0,
             age: 0,
+            vt_id: 0,
             widget_x: x,
             widget_y: y,
         }

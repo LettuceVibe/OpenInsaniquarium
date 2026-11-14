@@ -48,7 +48,10 @@ pub const MENU_WIDGETS: [(MenuWidget, Rect); 8] = [
 
 /// The v0.1.0 preview acts only on these (`game-selector.md#deviations`).
 pub fn menu_widget_active(w: MenuWidget) -> bool {
-    matches!(w, MenuWidget::Adventure | MenuWidget::Options | MenuWidget::Quit)
+    matches!(
+        w,
+        MenuWidget::Adventure | MenuWidget::VirtualTank | MenuWidget::Options | MenuWidget::Quit
+    )
 }
 
 pub fn menu_widget_at(p: (i32, i32)) -> Option<MenuWidget> {
@@ -83,8 +86,12 @@ impl Btn {
 /// What a menus layer shows; also its cache key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Layer {
-    /// The main menu with one button hovered or pressed.
-    Menu { hot: Option<(MenuWidget, Btn)> },
+    /// The main menu with one button hovered or pressed; `shells` is the
+    /// profile's count ("N Shells" under Virtual Tank when > 0).
+    Menu {
+        hot: Option<(MenuWidget, Btn)>,
+        shells: i32,
+    },
     /// "Stop the insanity?" over the menu; the hovered button (0 QUIT, 1
     /// CANCEL).
     QuitConfirm { hot: Option<(usize, Btn)> },
@@ -102,6 +109,14 @@ pub enum Layer {
     Paused(Btn),
     /// The preview's end card.
     PreviewEnd,
+    /// A Virtual Tank dialog (remaster port, `virtual-tank.md` §4.6, §5.7):
+    /// one or two buttons, laid out like the board dialogs.
+    VtDialog {
+        header: String,
+        body: String,
+        labels: Vec<String>,
+        hot: Option<(usize, Btn)>,
+    },
 }
 
 /// Fonts and images for the menus, and rendered layers by state.
@@ -172,7 +187,7 @@ impl MenuArt {
             return Some(v.clone());
         }
         let v = match l {
-            Layer::Menu { hot } => (self.render_menu(img, *hot)?, (0, 0)),
+            Layer::Menu { hot, shells } => (self.render_menu(img, *hot, *shells)?, (0, 0)),
             Layer::QuitConfirm { hot } => {
                 let (im, _) = self.two_button_dialog(
                     img,
@@ -217,6 +232,21 @@ impl MenuArt {
                 )
             }
             Layer::PreviewEnd => (self.render_end(img)?, (0, 0)),
+            Layer::VtDialog {
+                header,
+                body,
+                labels,
+                hot,
+            } => {
+                let im = if let [a, b] = &labels[..] {
+                    self.two_button_dialog(img, header, body, [a.as_str(), b.as_str()], *hot)?
+                        .0
+                } else {
+                    let label = labels.first().map_or("OK", |l| l.as_str());
+                    self.one_button_dialog(img, header, body, label, *hot)?
+                };
+                (im, (DIALOG_X, DIALOG_Y))
+            }
         };
         let v = (Arc::new(v.0), v.1);
         self.cache.insert(l.clone(), v.clone());
@@ -226,7 +256,12 @@ impl MenuArt {
     /// `GameSelector::Draw`: the backdrop holds the mermaid, the panel and
     /// the purple pills; a hovered big button draws its over image, a
     /// pressed one its down image; small buttons are DialogButtons.
-    fn render_menu(&self, img: &GameImages, hot: Option<(MenuWidget, Btn)>) -> Option<Rgba> {
+    fn render_menu(
+        &self,
+        img: &GameImages,
+        hot: Option<(MenuWidget, Btn)>,
+        shells: i32,
+    ) -> Option<Rgba> {
         let (f15, f10, hint) = (self.f15.as_ref()?, self.f10.as_ref()?, self.hint.as_ref()?);
         let mut out = self.backdrop(img)?;
         for (w, r) in MENU_WIDGETS {
@@ -272,8 +307,18 @@ impl MenuArt {
                 } else {
                     [200, 200, 255]
                 };
+                // The Virtual Tank label sits 8 px up to leave room for
+                // "N Shells" (`MM 113–114`; the original shows the line only
+                // with shells, `virtual-tank.md` §1.1).
+                let vt_shells = w == MenuWidget::VirtualTank && shells > 0;
+                let r = if vt_shells { (r.0, r.1 - 8, r.2, r.3) } else { r };
                 let (lx, ly) = label_origin(f15, label.as_bytes(), r);
                 f15.draw(&mut out, label.as_bytes(), lx, ly, colour);
+                if vt_shells {
+                    let t = format!("{shells} Shells");
+                    let (sx, sy) = label_origin(f10, t.as_bytes(), (357, 322, 217, 20));
+                    f10.draw(&mut out, t.as_bytes(), sx, sy, [255, 255, 255]);
+                }
             } else {
                 let id = match w {
                     MenuWidget::HallOfFame => "IMAGE_MAINBUTTON",
@@ -456,6 +501,18 @@ impl MenuArt {
     pub fn two_button_screen_rects(&self, img: &GameImages, body: &str) -> Option<[Rect; 2]> {
         let h = self.dialog_height(img, body, 13)?;
         Some(two_button_rects(h).map(|(x, y, w, hh)| (x + DIALOG_X, y + DIALOG_Y, w, hh)))
+    }
+
+    /// Screen rects of a Virtual Tank dialog's buttons (one or two).
+    pub fn vt_dialog_rects(&self, img: &GameImages, body: &str, buttons: usize) -> Vec<Rect> {
+        if buttons == 2 {
+            self.two_button_screen_rects(img, body)
+                .map_or_else(Vec::new, |r| r.to_vec())
+        } else {
+            self.one_button_screen_rect(img, body)
+                .into_iter()
+                .collect()
+        }
     }
 
     /// Screen rect of a one-button dialog's button (Game Paused).

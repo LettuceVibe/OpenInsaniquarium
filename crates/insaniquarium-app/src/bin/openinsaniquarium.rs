@@ -6,7 +6,10 @@
 //! `[--hd-pack <dir>] [--wide] [--music original|remaster]` (HD art pack, `hd.rs`;
 //! 16:9 widescreen margins; how songs loop).
 //! Either can also come from `INSANIQUARIUM_HD_PACK` / `INSANIQUARIUM_WIDE=1`. F11: fullscreen.
-//! The Options dialog's settings persist in `<config dir>/openinsaniquarium/settings.txt`.
+//! The Options dialog's settings persist in `<config dir>/openinsaniquarium/settings.txt`,
+//! the Virtual Tank in `virtual-tank.txt` beside it (`vt_save.rs`).
+//! Dev: `--virtual` opens the Virtual Tank at start; `--shells N` sets the
+//! profile's shells (they aren't saved yet).
 //! (`--finish` puts the last egg piece up for sale, to reach the hatch screen.)
 //!
 //! What a frame shows comes from [`insaniquarium_app::scene`] (Bevy-free,
@@ -34,6 +37,7 @@ use insaniquarium_app::menus::{self, Btn, Layer, MenuArt};
 use insaniquarium_app::render::{View, render_view};
 use insaniquarium_app::scene::{self, Fonts, HATCH_CONTINUE};
 use insaniquarium_app::settings::Settings;
+use insaniquarium_app::vt_save;
 use insaniquarium_app::song::Song;
 use insaniquarium_sim::Board;
 use insaniquarium_sim::board::Input;
@@ -45,6 +49,7 @@ use insaniquarium_sim::pet_screen::{self, PetInput};
 use insaniquarium_sim::profile::Profile;
 use insaniquarium_sim::shop::Slot;
 use insaniquarium_sim::sound::{Played, Sound};
+use insaniquarium_sim::virtual_screen::{VtInput, VtView};
 use sexy_core::image::Rgba;
 use sexy_core::music::Openmpt;
 use sexy_core::rand::MtRand;
@@ -202,6 +207,18 @@ fn main() {
         }
     }
 
+    // The Virtual Tank (shells are the profile's; TODO(save): persisted
+    // with the profile once that save exists).
+    if let Some(n) = arg("--shells").and_then(|s| s.parse().ok()) {
+        game.profile.shells = n;
+    }
+    let vt_path = vt_save::file();
+    game.virtual_tank = vt_save::load(vt_path.as_deref(), global.next_u31());
+    if args.iter().any(|a| a == "--virtual") {
+        let rng = MtRand::new(global.next_u31());
+        game.open_virtual(rng, vt_save::today());
+    }
+
     let settings_path = Settings::file();
     let settings = settings_path
         .as_deref()
@@ -254,6 +271,9 @@ fn main() {
             hatch_sound: false,
             menu_inputs: Vec::new(),
             options_inputs: Vec::new(),
+            vt_inputs: Vec::new(),
+            vt_path,
+            vt_save_wait: 0,
             global,
         })
         .insert_resource(Menus({
@@ -302,6 +322,11 @@ struct Sim {
     hatch_sound: bool,
     menu_inputs: Vec<MenuInput>,
     options_inputs: Vec<OptionsInput>,
+    vt_inputs: Vec<VtInput>,
+    /// `virtual-tank.txt`, and ticks until the next save is allowed (saves
+    /// are throttled to one a second while in the tank).
+    vt_path: Option<PathBuf>,
+    vt_save_wait: u32,
     /// The app's global stream; Adventure from the menu seeds a level's
     /// streams from it (the sim never reads the clock).
     global: MtRand,
@@ -355,6 +380,9 @@ fn margin_backdrop(game: &Game) -> Option<&'static str> {
         Screen::Tank(_) | Screen::BonusRound(_) => None,
         // The ending crawl's blue fills the 640×480 frame only.
         Screen::Ending(_) => None,
+        Screen::Virtual(_) => Some(
+            scene::vt_scene::vt_backdrop_images(game.virtual_tank.selected_backdrop).0,
+        ),
         _ => Some(scene::backdrop_images(game.profile.tank).0),
     }
 }
@@ -544,7 +572,29 @@ fn setup(
     commands.insert_resource(ScreenImage(handle, dump.0.clone()));
 }
 
+/// Save the Virtual Tank when it changed: at most once a second while in
+/// it, at once after leaving it.
+fn save_virtual(sim: &mut Sim) {
+    sim.vt_save_wait = sim.vt_save_wait.saturating_sub(1);
+    let in_tank = matches!(sim.game.screen, Screen::Virtual(_));
+    if !sim.game.vt_dirty || (in_tank && sim.vt_save_wait > 0) {
+        return;
+    }
+    sim.game.vt_dirty = false;
+    sim.vt_save_wait = 36;
+    if let Some(p) = sim.vt_path.as_deref()
+        && let Err(e) = vt_save::save_atomic(p, &sim.game.virtual_tank.to_text())
+    {
+        eprintln!("couldn't save the virtual tank to {}: {e}", p.display());
+    }
+}
+
 fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>, auto_pets: Res<AutoPets>) {
+    step_screen(&mut sim, &mut exit, &auto_pets);
+    save_virtual(&mut sim);
+}
+
+fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &AutoPets) {
     for i in std::mem::take(&mut sim.options_inputs) {
         sim.game.options_input(i);
     }
@@ -579,6 +629,10 @@ fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>, auto_pets: Res<A
             let click = std::mem::take(&mut sim.menu_inputs).contains(&MenuInput::Click);
             sim.game.step_ending(click);
         }
+        Screen::Virtual(_) => {
+            let inputs = std::mem::take(&mut sim.vt_inputs);
+            sim.game.step_virtual(&inputs, vt_save::today());
+        }
         Screen::Menu(_) | Screen::PreviewEnd | Screen::Title { .. } => {
             let inputs = std::mem::take(&mut sim.menu_inputs);
             match sim.game.step_menu(&inputs) {
@@ -586,6 +640,10 @@ fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>, auto_pets: Res<A
                     let rng = MtRand::new(sim.global.next_u31());
                     let global = sim.global.clone();
                     sim.game.start_adventure(rng, global);
+                }
+                MenuOut::StartVirtual => {
+                    let rng = MtRand::new(sim.global.next_u31());
+                    sim.game.open_virtual(rng, vt_save::today());
                 }
                 MenuOut::Quit => {
                     exit.write(AppExit::Success);
@@ -613,6 +671,7 @@ fn play_sounds(
     });
     let sounds = match &sim.game.screen {
         Screen::BonusRound(r) => &r.round.sounds[..],
+        Screen::Virtual(v) => &v.board.sounds[..],
         _ => sim.board().map_or(&[][..], |b| &b.sounds[..]),
     };
     for p in sounds.iter().chain(&hatch) {
@@ -784,6 +843,9 @@ fn mouse(
                             Some(MenuInput::Press(MenuButton::Adventure))
                         }
                         Some(menus::MenuWidget::Quit) => Some(MenuInput::Press(MenuButton::Quit)),
+                        Some(menus::MenuWidget::VirtualTank) => {
+                            Some(MenuInput::Press(MenuButton::VirtualTank))
+                        }
                         Some(menus::MenuWidget::Options) => {
                             Some(MenuInput::Press(MenuButton::Options))
                         }
@@ -792,6 +854,40 @@ fn mouse(
                 };
                 sim.menu_inputs.extend(input);
             }
+            return;
+        }
+        Screen::Virtual(v) => {
+            let tank = &sim.game.virtual_tank;
+            let mut inputs = Vec::new();
+            if let Some(d) = &v.dialog {
+                // Dialog buttons act on release (`dialog.md`).
+                if released {
+                    let (_, body, labels) = scene::vt_scene::dialog_text(d, v, tank);
+                    let rects = menus.0.vt_dialog_rects(&src.0, &body, labels.len());
+                    match rects.iter().position(|&r| on(r)) {
+                        Some(0) => inputs.push(VtInput::DialogOk),
+                        Some(_) => inputs.push(VtInput::DialogCancel),
+                        None => {}
+                    }
+                }
+            } else {
+                if v.view == VtView::Store {
+                    let h = scene::vt_scene::store_slot_at(x, y);
+                    if h != v.hover {
+                        inputs.push(VtInput::StoreHover(h));
+                    }
+                }
+                let button = scene::vt_scene::button_at(v, tank, x, y);
+                if released && let Some(b) = button {
+                    inputs.push(b);
+                }
+                // The tank takes presses off the buttons (drops, pellets).
+                let on_bar = y < 68 || (v.feed_bar && y < 114);
+                if pressed && button.is_none() && !on_bar && v.view == VtView::Tank {
+                    inputs.push(VtInput::Click { x, y });
+                }
+            }
+            sim.vt_inputs.extend(inputs);
             return;
         }
         Screen::PreviewEnd | Screen::Title { .. } | Screen::Ending(_) => {
@@ -1000,7 +1096,10 @@ fn menu_layers(
                 })
             };
             let hot = hot.filter(|_| sim.game.options.is_none());
-            layers.push(Layer::Menu { hot });
+            layers.push(Layer::Menu {
+                hot,
+                shells: sim.game.profile.shells,
+            });
             if sim.game.options == Some(Options::FromMenu) {
                 layers.push(options_layer(cursor, settings, true));
             }
@@ -1010,6 +1109,25 @@ fn menu_layers(
             }
         }
         Screen::PreviewEnd => layers.push(Layer::PreviewEnd),
+        Screen::Virtual(v) => {
+            if let Some(d) = &v.dialog {
+                let (header, body, labels) =
+                    scene::vt_scene::dialog_text(d, v, &sim.game.virtual_tank);
+                let rects = menus.vt_dialog_rects(img, &body, labels.len());
+                let hot = rects.iter().enumerate().find_map(|(k, &r)| {
+                    match Btn::of(r, c, cursor.down) {
+                        Btn::Up => None,
+                        b => Some((k, b)),
+                    }
+                });
+                layers.push(Layer::VtDialog {
+                    header,
+                    body,
+                    labels,
+                    hot,
+                });
+            }
+        }
         Screen::Tank(b) => match sim.game.options {
             Some(Options::Open | Options::FromMenu) => {
                 layers.push(options_layer(cursor, settings, false));
@@ -1106,7 +1224,10 @@ fn draw(
         data.copy_from_slice(bytes);
     }
     if let Some(dir) = &screen.1 {
-        let tick = sim.board().map_or(0, |b| b.tick);
+        let tick = match &sim.game.screen {
+            Screen::Virtual(v) => v.ticks,
+            _ => sim.board().map_or(0, |b| b.tick),
+        };
         let _ = insaniquarium_app::framediff::save_png(&rgba, &dir.join(format!("{tick:08}.png")));
     }
     *last = Some(bytes.to_vec());

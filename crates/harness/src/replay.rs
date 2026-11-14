@@ -158,6 +158,7 @@ pub fn fish_from_raw(b: &[u8]) -> Fish {
         missile: (b.len() > 0x9c && rd_i32(b, 0x98) != 0).then_some(0),
         crosshair: 0,
         age: rd_i32(b, 0x28),
+        vt_id: 0,
         // Meryl's blink flag `+0x244`; Wadsworth's sheltering flag `+0x250`.
         blink: rd_i32(b, 0x8c) == 0x15
             && match rd_i32(b, 0x234) {
@@ -715,6 +716,7 @@ pub fn starcatcher_from_raw(b: &[u8]) -> insaniquarium_sim::starcatcher::Starcat
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
         shadow_y: 410,
+        vt_id: 0,
     }
 }
 

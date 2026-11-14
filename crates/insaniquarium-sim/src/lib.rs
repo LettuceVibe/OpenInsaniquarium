@@ -25,6 +25,10 @@ pub mod profile;
 pub mod shop;
 pub mod sound;
 pub mod starcatcher;
+pub mod virtual_screen;
+pub mod virtual_tank;
+pub mod vt_bio;
+pub mod vt_store;
 
 pub use board::Board;
 pub use coin::Coin;
