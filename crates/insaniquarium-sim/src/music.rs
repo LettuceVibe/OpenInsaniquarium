@@ -168,6 +168,18 @@ impl MusicState {
     /// current volume fading in at 0.002. Without: stop all and restart it
     /// with fade 1.0 (full volume after one update).
     pub fn tank(&mut self, tank: i32, fade: bool) {
+        if tank == 5 {
+            // remaster: tank 5 has no tank song (its "world5" isn't in the
+            // remaster's music table): silence before the warning and
+            // after Cyrax dies (tank5-and-bonus.md §2.12). The original's
+            // choice is unknown.
+            if fade {
+                self.fade_out(ALIEN, true, FADE_OUT);
+            } else {
+                self.stop_all();
+            }
+            return;
+        }
         let speed = if fade {
             self.fade_out(ALIEN, true, FADE_OUT);
             FADE_IN

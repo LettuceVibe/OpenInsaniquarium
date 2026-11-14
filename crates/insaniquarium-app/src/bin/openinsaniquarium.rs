@@ -3,6 +3,10 @@
 //! (tank 1 in v0.1.0; progress lasts for the session).
 //!
 //! Usage: `cargo run --bin openinsaniquarium -- --data <install> [--level N] [--seed N] [--no-music] [--finish]`
+//! `[--hd-pack <dir>] [--wide] [--music original|remaster]` (HD art pack, `hd.rs`;
+//! 16:9 widescreen margins; how songs loop).
+//! Either can also come from `INSANIQUARIUM_HD_PACK` / `INSANIQUARIUM_WIDE=1`. F11: fullscreen.
+//! The Options dialog's settings persist in `<config dir>/openinsaniquarium/settings.txt`.
 //! (`--finish` puts the last egg piece up for sale, to reach the hatch screen.)
 //!
 //! What a frame shows comes from [`insaniquarium_app::scene`] (Bevy-free,
@@ -23,11 +27,13 @@ use bevy::audio::{AddAudioSource, Volume};
 use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::window::{PrimaryWindow, WindowFocused};
+use bevy::window::{CursorOptions, PrimaryWindow, WindowFocused, WindowMode};
 use insaniquarium_app::assets::{ALIEN_SONG, GameImages, TANK1_SONG, load_sound_bytes};
+use insaniquarium_app::hd::{self, HdPack};
 use insaniquarium_app::menus::{self, Btn, Layer, MenuArt};
-use insaniquarium_app::render::render;
+use insaniquarium_app::render::{View, render_view};
 use insaniquarium_app::scene::{self, Fonts, HATCH_CONTINUE};
+use insaniquarium_app::settings::Settings;
 use insaniquarium_app::song::Song;
 use insaniquarium_sim::Board;
 use insaniquarium_sim::board::Input;
@@ -44,8 +50,6 @@ use sexy_core::music::Openmpt;
 use sexy_core::rand::MtRand;
 use sexy_core::resources::Manifest;
 
-const W: f32 = 640.0;
-const H: f32 = 480.0;
 /// The original's logic tick (docs/re/framework/timing.md).
 const TICK: Duration = Duration::from_millis(28);
 
@@ -71,6 +75,50 @@ fn main() {
         std::fs::read_to_string(data.join("properties/resources.xml")).expect("read resources.xml");
     let manifest = Manifest::parse(&src).expect("parse resources.xml");
     let images = GameImages::load(&data, &manifest).expect("load images");
+    // Presentation-only options: an HD art pack and widescreen margins.
+    let hd_dir = arg("--hd-pack")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("INSANIQUARIUM_HD_PACK").map(PathBuf::from));
+    let pack = hd_dir.and_then(|d| {
+        HdPack::load(&d)
+            .inspect_err(|e| eprintln!("hd pack not loaded: {e}"))
+            .ok()
+    });
+    let wide = args.iter().any(|a| a == "--wide")
+        || std::env::var("INSANIQUARIUM_WIDE").is_ok_and(|v| v == "1");
+    let layout = Layout {
+        scale: pack.as_ref().map_or(1, |p| p.scale),
+        // 16:9 at 480 lines is 853⅓ wide: 107 game pixels each side.
+        extra: if wide { 107 } else { 0 },
+        wide: if wide {
+            pack.as_ref().map(|p| p.wide.clone()).unwrap_or_default()
+        } else {
+            HashMap::new()
+        },
+    };
+    let mut sheet_map = scene::sheets(&images, &manifest);
+    // Backdrops for the widescreen margins of screens drawn without a
+    // full-screen cel (the menu is composited in `menus.rs`).
+    if !sheet_map.contains_key("IMAGE_SELECTORSCREEN")
+        && let Some(img) = images.get("IMAGE_SELECTORSCREEN")
+    {
+        sheet_map.insert(
+            "IMAGE_SELECTORSCREEN",
+            scene::Sheet {
+                image: Arc::new(img.clone()),
+                cel: (img.width, img.height),
+                grid: (1, 1),
+                hd: None,
+            },
+        );
+    }
+    if let Some(p) = &pack {
+        hd::attach(&mut sheet_map, p);
+    }
+    let (canvas_w, canvas_h) = layout.view().canvas_size();
+    let layout_hd_or_wide = layout.scale > 1 || layout.extra > 0;
+    // Window: the canvas at up to 2× the game's size, shrunk for HD scales above 2.
+    let win_k = 2.0_f32.min(layout.scale as f32).max(1.0) / layout.scale as f32;
     let sounds: HashMap<&'static str, Vec<u8>> = ALL_SOUNDS
         .iter()
         .filter_map(|s| Some((s.id(), load_sound_bytes(&data, &manifest, s.id())?)))
@@ -90,6 +138,10 @@ fn main() {
         bytes: [None, read(ALIEN_SONG.0), None, None, read(TANK1_SONG.0)],
         lib,
         players: [None; 5],
+        // `--music remaster`: songs restart from their first order at the
+        // loop (the Godot remaster's behaviour); default is the original's.
+        restart_whole: arg("--music").is_some_and(|m| m == "remaster")
+            || std::env::var("INSANIQUARIUM_MUSIC").is_ok_and(|m| m == "remaster"),
     };
 
     // The sim never reads the clock; the app picks the seed, as the
@@ -115,12 +167,30 @@ fn main() {
         // TODO(spec): the bonus round; skip to the next tank.
         profile.advance();
     }
+    // `--start T-L` (dev): jump to any level, as if every earlier level
+    // (and its bonus round) was won.
+    let start = arg("--start").and_then(|s| {
+        let (t, l) = s.split_once('-')?;
+        Some((t.parse::<i32>().ok()?, l.parse::<i32>().ok()?))
+    });
+    if let Some(target) = start {
+        profile = Profile::default();
+        while (profile.tank, profile.level) < target && profile.tank <= 5 {
+            if profile.is_bonus_round() {
+                profile.advance();
+            } else {
+                let (t, l) = (profile.tank, profile.level);
+                profile.finish_level(t, l);
+            }
+        }
+    }
     // The main menu first; `--level N` / `--finish` (dev) go straight in.
-    let direct = arg("--level").is_some() || args.iter().any(|a| a == "--finish");
+    let direct =
+        arg("--level").is_some() || start.is_some() || args.iter().any(|a| a == "--finish");
     let mut game = if direct {
         Game::new(profile, app_rng, global.clone())
     } else {
-        Game::menu(profile)
+        Game::title(profile)
     };
     if args.iter().any(|a| a == "--finish") {
         // Dev shortcut: the last egg piece is up and affordable (buy it to
@@ -132,19 +202,44 @@ fn main() {
         }
     }
 
+    let settings_path = Settings::file();
+    let settings = settings_path
+        .as_deref()
+        .map(Settings::load_from)
+        .unwrap_or_default();
+
     App::new()
         .add_plugins(
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "OpenInsaniquarium".into(),
-                        resolution: (W as u32, H as u32).into(),
-                        resizable: false,
+                        resolution: (
+                            (canvas_w as f32 * win_k) as u32,
+                            (canvas_h as f32 * win_k) as u32,
+                        )
+                            .into(),
+                        resizable: true,
+                        mode: if settings.fullscreen {
+                            WindowMode::BorderlessFullscreen(
+                                bevy::window::MonitorSelection::Current,
+                            )
+                        } else {
+                            WindowMode::Windowed
+                        },
+                        ..default()
+                    }),
+                    primary_cursor_options: Some(CursorOptions {
+                        visible: !settings.custom_cursors,
                         ..default()
                     }),
                     ..default()
                 })
-                .set(ImagePlugin::default_nearest()),
+                .set(if layout.scale > 1 {
+                    ImagePlugin::default_linear()
+                } else {
+                    ImagePlugin::default_nearest()
+                }),
         )
         .add_audio_source::<Song>()
         .insert_resource(Time::<Fixed>::from_duration(TICK))
@@ -153,6 +248,7 @@ fn main() {
             pending: Vec::new(),
             hatch_inputs: Vec::new(),
             bonus_inputs: Vec::new(),
+            round_clicks: Vec::new(),
             pet_inputs: Vec::new(),
             pet_hover: None,
             hatch_sound: false,
@@ -160,8 +256,14 @@ fn main() {
             options_inputs: Vec::new(),
             global,
         })
-        .insert_resource(Menus(MenuArt::load(&data)))
-        .insert_resource(Sheets(scene::sheets(&images, &manifest)))
+        .insert_resource(Menus({
+            let mut m = MenuArt::load(&data);
+            m.backdrop_below = layout_hd_or_wide;
+            m
+        }))
+        .insert_resource(Sheets(sheet_map))
+        .insert_resource(layout)
+        .insert_resource(AutoPets(args.iter().any(|a| a == "--auto-pets")))
         .insert_resource(Sources(images))
         .insert_resource(DumpDir(arg("--dump-frames").map(PathBuf::from).inspect(
             |d| {
@@ -169,11 +271,16 @@ fn main() {
             },
         )))
         .init_resource::<Cursor>()
+        .insert_resource(Prefs {
+            s: settings,
+            path: settings_path,
+            dragging: None,
+        })
         .insert_resource(SoundBytes(sounds))
         .insert_resource(songs)
         .insert_resource(Hud(Fonts::load(&data)))
         .add_systems(Startup, setup)
-        .add_systems(Update, (focus, mouse, draw, title).chain())
+        .add_systems(Update, (focus, fullscreen, fit, mouse, apply_settings, draw, title).chain())
         .add_systems(FixedUpdate, (step, play_sounds, play_music).chain())
         .run();
 }
@@ -186,6 +293,8 @@ struct Sim {
     pending: Vec<Input>,
     hatch_inputs: Vec<HatchInput>,
     bonus_inputs: Vec<BonusInput>,
+    /// Presses on the bonus round board (game pixels).
+    round_clicks: Vec<(i32, i32)>,
     pet_inputs: Vec<PetInput>,
     /// The pet bubble under the mouse last frame (enter/leave events).
     pet_hover: Option<i32>,
@@ -214,7 +323,119 @@ struct Sources(GameImages);
 #[derive(Resource)]
 struct DumpDir(Option<PathBuf>);
 
+/// `--auto-pets` (dev): skip the pet screen with the first three owned pets.
+#[derive(Resource)]
+struct AutoPets(bool);
+
+/// Presentation layout: HD scale, widescreen margin (game pixels per side)
+/// and the widescreen art (`render::View`).
+#[derive(Resource)]
+struct Layout {
+    scale: u32,
+    extra: u32,
+    wide: HashMap<String, Arc<Rgba>>,
+}
+
+impl Layout {
+    fn view(&self) -> View<'_> {
+        View {
+            scale: self.scale,
+            extra: self.extra,
+            wide: &self.wide,
+        }
+    }
+}
+
+/// What fills the widescreen margins behind screens that don't draw a
+/// full-screen cel of their own: the menu's backdrop, or the current tank.
+fn margin_backdrop(game: &Game) -> Option<&'static str> {
+    match game.screen {
+        Screen::Menu(_) | Screen::PreviewEnd => Some("IMAGE_SELECTORSCREEN"),
+        Screen::Title { .. } => None,
+        Screen::Tank(_) | Screen::BonusRound(_) => None,
+        // The ending crawl's blue fills the 640×480 frame only.
+        Screen::Ending(_) => None,
+        _ => Some(scene::backdrop_images(game.profile.tank).0),
+    }
+}
+
+/// The Options dialog's settings (`settings.rs`), where they're saved,
+/// and the volume slider being dragged (0 music, 1 sound).
+#[derive(Resource)]
+struct Prefs {
+    s: Settings,
+    path: Option<PathBuf>,
+    dragging: Option<usize>,
+}
+
+/// F11 toggles borderless fullscreen (the Options checkbox follows).
+fn fullscreen(keys: Res<ButtonInput<KeyCode>>, mut prefs: ResMut<Prefs>) {
+    if keys.just_pressed(KeyCode::F11) {
+        prefs.s.fullscreen ^= true;
+    }
+}
+
+/// Apply changed settings to the window (fullscreen, system cursor) and
+/// save them. Volumes are read where sounds and songs play. Saving waits
+/// for the end of a slider drag.
+fn apply_settings(
+    prefs: Res<Prefs>,
+    mut window: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut saved: Local<Option<Settings>>,
+) {
+    let s = prefs.s;
+    if let Ok((mut w, mut c)) = window.single_mut() {
+        let full = !matches!(w.mode, WindowMode::Windowed);
+        if full != s.fullscreen {
+            w.mode = if s.fullscreen {
+                WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Current)
+            } else {
+                WindowMode::Windowed
+            };
+        }
+        if c.visible == s.custom_cursors {
+            c.visible = !s.custom_cursors;
+        }
+    }
+    if saved.is_none() {
+        *saved = Some(s);
+    }
+    if prefs.dragging.is_none() && *saved != Some(s) {
+        if let Some(p) = prefs.path.as_deref()
+            && let Err(e) = s.save_to(p)
+        {
+            eprintln!("couldn't save settings to {}: {e}", p.display());
+        }
+        *saved = Some(s);
+    }
+}
+
+/// How the canvas sits in the window: scale to fit, centred (letterboxed).
+fn canvas_fit(layout: &Layout, w: &Window) -> (f32, f32, f32) {
+    let (cw, ch) = layout.view().canvas_size();
+    let (ww, wh) = (w.width(), w.height());
+    let k = (ww / cw as f32).min(wh / ch as f32);
+    (k, (ww - cw as f32 * k) / 2.0, (wh - ch as f32 * k) / 2.0)
+}
+
+/// Keep the screen sprite scaled to the window.
+fn fit(
+    layout: Res<Layout>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut sprite: Query<&mut Transform, With<Sprite>>,
+) {
+    let Ok(w) = window.single() else { return };
+    let (k, _, _) = canvas_fit(&layout, w);
+    for mut t in &mut sprite {
+        t.scale = Vec3::new(k, k, 1.0);
+    }
+}
+
 const ALL_SOUNDS: &[Sound] = &[
+    Sound::BonusCollect,
+    Sound::Rattle,
+    Sound::SplashBig,
+    Sound::Baby,
     Sound::Hatch,
     Sound::Bubbles,
     Sound::Awooga,
@@ -243,6 +464,15 @@ const ALL_SOUNDS: &[Sound] = &[
     Sound::Grow,
     Sound::Die,
     Sound::Buzzer,
+    // The final battle (tank 5) and the waves Cyrax summons.
+    Sound::EvilLaff,
+    Sound::Explosion4,
+    Sound::Roar2,
+    Sound::Roar3,
+    Sound::Guffaw,
+    Sound::Interfer,
+    Sound::Missle,
+    Sound::Unleash,
 ];
 
 #[derive(Resource)]
@@ -255,6 +485,7 @@ struct Songs {
     lib: Option<Arc<Openmpt>>,
     bytes: [Option<Arc<[u8]>>; 5],
     players: [Option<(Entity, u32)>; 5],
+    restart_whole: bool,
 }
 
 /// Uploaded audio, by sound id.
@@ -299,15 +530,21 @@ fn to_bevy(img: &Rgba) -> Image {
     )
 }
 
-fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, dump: Res<DumpDir>) {
+fn setup(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    dump: Res<DumpDir>,
+    layout: Res<Layout>,
+) {
     commands.spawn(Camera2d);
-    let blank = Rgba::new_transparent(W as u32, H as u32);
+    let (cw, ch) = layout.view().canvas_size();
+    let blank = Rgba::new_transparent(cw, ch);
     let handle = images.add(to_bevy(&blank));
     commands.spawn(Sprite::from_image(handle.clone()));
     commands.insert_resource(ScreenImage(handle, dump.0.clone()));
 }
 
-fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>) {
+fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>, auto_pets: Res<AutoPets>) {
     for i in std::mem::take(&mut sim.options_inputs) {
         sim.game.options_input(i);
     }
@@ -317,15 +554,32 @@ fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>) {
     match sim.game.screen {
         Screen::Tank(_) => sim.game.step_tank(&inputs),
         Screen::Hatch(_) => sim.hatch_sound = sim.game.step_hatch(&hatch_inputs).sound,
+        Screen::BonusRound(_) => {
+            let clicks = std::mem::take(&mut sim.round_clicks);
+            sim.game.step_bonus_round(&clicks);
+        }
         Screen::Bonus(_) => {
             let inputs = std::mem::take(&mut sim.bonus_inputs);
             sim.game.step_bonus(&inputs);
         }
         Screen::Pets(_) => {
-            let inputs = std::mem::take(&mut sim.pet_inputs);
+            let mut inputs = std::mem::take(&mut sim.pet_inputs);
+            if auto_pets.0 {
+                // `--auto-pets` (dev): take the first three owned pets.
+                inputs = (0..24)
+                    .filter(|&i| sim.game.profile.pets[i as usize])
+                    .take(3)
+                    .map(PetInput::Toggle)
+                    .chain([PetInput::Continue, PetInput::ConfirmYes])
+                    .collect();
+            }
             sim.game.step_pets(&inputs);
         }
-        Screen::Menu(_) | Screen::PreviewEnd => {
+        Screen::Ending(_) => {
+            let click = std::mem::take(&mut sim.menu_inputs).contains(&MenuInput::Click);
+            sim.game.step_ending(click);
+        }
+        Screen::Menu(_) | Screen::PreviewEnd | Screen::Title { .. } => {
             let inputs = std::mem::take(&mut sim.menu_inputs);
             match sim.game.step_menu(&inputs) {
                 MenuOut::StartAdventure => {
@@ -346,14 +600,21 @@ fn play_sounds(
     mut commands: Commands,
     sim: Res<Sim>,
     bytes: Res<SoundBytes>,
+    prefs: Res<Prefs>,
     mut handles: Local<SoundHandles>,
     mut audio: ResMut<Assets<AudioSource>>,
 ) {
+    if prefs.s.sound == 0 {
+        return;
+    }
     let hatch = sim.hatch_sound.then_some(Played {
         sound: Sound::Hatch,
         volume: 1.0,
     });
-    let sounds = sim.board().map_or(&[][..], |b| &b.sounds[..]);
+    let sounds = match &sim.game.screen {
+        Screen::BonusRound(r) => &r.round.sounds[..],
+        _ => sim.board().map_or(&[][..], |b| &b.sounds[..]),
+    };
     for p in sounds.iter().chain(&hatch) {
         let id = p.sound.id();
         let h = match handles.0.get(id) {
@@ -369,7 +630,8 @@ fn play_sounds(
         };
         commands.spawn((
             AudioPlayer::new(h),
-            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(p.volume as f32)),
+            PlaybackSettings::DESPAWN
+                .with_volume(Volume::Linear(p.volume as f32 * prefs.s.sound_volume())),
         ));
     }
 }
@@ -381,6 +643,7 @@ fn play_music(
     mut commands: Commands,
     sim: Res<Sim>,
     mut songs: ResMut<Songs>,
+    prefs: Res<Prefs>,
     mut assets: ResMut<Assets<Song>>,
     mut sinks: Query<&mut AudioSink>,
 ) {
@@ -393,7 +656,7 @@ fn play_music(
             }
             continue;
         }
-        let vol = Volume::Linear(t.volume as f32);
+        let vol = Volume::Linear(t.volume as f32 * prefs.s.music_volume());
         match current {
             Some((e, start)) if start == t.start => {
                 if let Ok(mut sink) = sinks.get_mut(e) {
@@ -407,6 +670,7 @@ fn play_music(
                 let Some(song) = songs.bytes[i]
                     .clone()
                     .and_then(|b| Song::new(&lib, b, t.order))
+                    .map(|s| s.restart_whole(songs.restart_whole))
                 else {
                     continue;
                 };
@@ -441,14 +705,62 @@ fn mouse(
     src: Res<Sources>,
     mut cursor: ResMut<Cursor>,
     mut sim: ResMut<Sim>,
+    mut prefs: ResMut<Prefs>,
+    layout: Res<Layout>,
 ) {
+    if !buttons.pressed(MouseButton::Left) {
+        prefs.dragging = None;
+    }
     let Ok(w) = window.single() else { return };
-    cursor.pos = w.cursor_position().map(|p| (p.x as i32, p.y as i32));
+    let (k, ox, oy) = canvas_fit(&layout, w);
+    cursor.pos = w
+        .cursor_position()
+        .map(|p| layout.view().to_game((p.x - ox) / k, (p.y - oy) / k));
     cursor.down = buttons.pressed(MouseButton::Left);
     let Some((x, y)) = cursor.pos else { return };
     let released = buttons.just_released(MouseButton::Left);
+    let pressed = buttons.just_pressed(MouseButton::Left);
     let on =
         |(rx, ry, rw, rh): menus::Rect| (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y);
+    if let Some(o) = sim.game.options {
+        // Options (`options-dialog.md#dialog`): sliders follow a press on
+        // their track and the drag after it; checkboxes flip on press;
+        // buttons act on release.
+        if matches!(o, Options::Open | Options::FromMenu) {
+            let thumb_w = src.0.get("IMAGE_SLIDERTHUMB").map_or(0, |t| t.width as i32);
+            let Prefs { s, dragging, .. } = &mut *prefs;
+            s.pointer(dragging, (x, y), pressed, thumb_w);
+        }
+        if released {
+            let input = match o {
+                Options::Open | Options::FromMenu => {
+                    let [_help, back, ok] =
+                        menus::options_screen_rects(matches!(o, Options::FromMenu));
+                    if back.is_some_and(on) {
+                        Some(OptionsInput::BackToMainMenu)
+                    } else if ok.is_some_and(on) {
+                        Some(OptionsInput::Ok)
+                    } else {
+                        None
+                    }
+                }
+                Options::LeaveConfirm => menus
+                    .0
+                    .two_button_screen_rects(&src.0, menus::LEAVE_BODY)
+                    .and_then(|[leave, cancel]| {
+                        if on(leave) {
+                            Some(OptionsInput::Leave)
+                        } else if on(cancel) {
+                            Some(OptionsInput::Cancel)
+                        } else {
+                            None
+                        }
+                    }),
+            };
+            sim.options_inputs.extend(input);
+        }
+        return;
+    }
     // Buttons act on release over them (ButtonWidget).
     match &sim.game.screen {
         Screen::Menu(m) => {
@@ -472,6 +784,9 @@ fn mouse(
                             Some(MenuInput::Press(MenuButton::Adventure))
                         }
                         Some(menus::MenuWidget::Quit) => Some(MenuInput::Press(MenuButton::Quit)),
+                        Some(menus::MenuWidget::Options) => {
+                            Some(MenuInput::Press(MenuButton::Options))
+                        }
                         _ => None,
                     }
                 };
@@ -479,43 +794,17 @@ fn mouse(
             }
             return;
         }
-        Screen::PreviewEnd => {
+        Screen::PreviewEnd | Screen::Title { .. } | Screen::Ending(_) => {
             if released {
-                sim.menu_inputs.push(MenuInput::Click);
+                let (px, py, pw, ph) = insaniquarium_sim::game::TITLE_PLAY_RECT;
+                let on_play = (px..px + pw).contains(&x) && (py..py + ph).contains(&y);
+                if on_play || matches!(sim.game.screen, Screen::PreviewEnd | Screen::Ending(_)) {
+                    sim.menu_inputs.push(MenuInput::Click);
+                }
             }
             return;
         }
         _ => {}
-    }
-    if let Some(o) = sim.game.options {
-        if released {
-            let input = match o {
-                Options::Open => {
-                    let [_help, back, ok] = menus::options_screen_rects();
-                    if on(back) {
-                        Some(OptionsInput::BackToMainMenu)
-                    } else if on(ok) {
-                        Some(OptionsInput::Ok)
-                    } else {
-                        None
-                    }
-                }
-                Options::LeaveConfirm => menus
-                    .0
-                    .two_button_screen_rects(&src.0, menus::LEAVE_BODY)
-                    .and_then(|[leave, cancel]| {
-                        if on(leave) {
-                            Some(OptionsInput::Leave)
-                        } else if on(cancel) {
-                            Some(OptionsInput::Cancel)
-                        } else {
-                            None
-                        }
-                    }),
-            };
-            sim.options_inputs.extend(input);
-        }
-        return;
     }
     if let Some(b) = sim.board()
         && b.focus_paused
@@ -582,6 +871,12 @@ fn mouse(
             }
         }
         sim.pet_inputs.extend(inputs);
+        return;
+    }
+    if let Screen::BonusRound(_) = &sim.game.screen {
+        if buttons.just_pressed(MouseButton::Left) {
+            sim.round_clicks.push((x, y));
+        }
         return;
     }
     if let Screen::Bonus(b) = &sim.game.screen {
@@ -680,6 +975,7 @@ fn title(sim: Res<Sim>, mut window: Query<&mut Window, With<PrimaryWindow>>) {
 fn menu_layers(
     sim: &Sim,
     cursor: &Cursor,
+    settings: &Settings,
     menus: &mut MenuArt,
     img: &GameImages,
 ) -> Vec<scene::Text> {
@@ -703,7 +999,11 @@ fn menu_layers(
                     (w, Btn::of(r, c, cursor.down))
                 })
             };
+            let hot = hot.filter(|_| sim.game.options.is_none());
             layers.push(Layer::Menu { hot });
+            if sim.game.options == Some(Options::FromMenu) {
+                layers.push(options_layer(cursor, settings, true));
+            }
             if m.quit_confirm {
                 let r = menus.two_button_screen_rects(img, menus::QUIT_BODY);
                 layers.push(Layer::QuitConfirm { hot: hot2(r) });
@@ -711,16 +1011,14 @@ fn menu_layers(
         }
         Screen::PreviewEnd => layers.push(Layer::PreviewEnd),
         Screen::Tank(b) => match sim.game.options {
-            Some(Options::Open) => {
-                let r = menus::options_screen_rects();
-                let hot = (0..3).find_map(|k| match Btn::of(r[k], c, cursor.down) {
-                    Btn::Up => None,
-                    s => Some((k, s)),
-                });
-                layers.push(Layer::Options { hot });
+            Some(Options::Open | Options::FromMenu) => {
+                layers.push(options_layer(cursor, settings, false));
             }
             Some(Options::LeaveConfirm) => {
-                layers.push(Layer::Options { hot: None });
+                layers.push(Layer::Options {
+                    hot: None,
+                    view: settings.view(false),
+                });
                 let r = menus.two_button_screen_rects(img, menus::LEAVE_BODY);
                 layers.push(Layer::Leave { hot: hot2(r) });
             }
@@ -756,6 +1054,36 @@ fn menu_layers(
         .collect()
 }
 
+/// The Options dialog layer with its hovered button and the settings.
+fn options_layer(cursor: &Cursor, settings: &Settings, from_menu: bool) -> Layer {
+    let r = menus::options_screen_rects(from_menu);
+    let hot = (0..3).find_map(|k| match Btn::of(r[k]?, cursor.pos, cursor.down) {
+        Btn::Up => None,
+        s => Some((k, s)),
+    });
+    Layer::Options {
+        hot,
+        view: settings.view(from_menu),
+    }
+}
+
+/// Custom Cursors: the game's pointer art, centred on the mouse (the
+/// images are 54×54 with the tip in the middle).
+fn custom_cursor(settings: &Settings, cursor: &Cursor, img: &GameImages) -> Option<scene::Text> {
+    if !settings.custom_cursors {
+        return None;
+    }
+    let (x, y) = cursor.pos?;
+    let image = Arc::new(img.get("CURSOR_POINTER")?.clone());
+    Some(scene::Text {
+        x: (x - image.width as i32 / 2) as f32,
+        y: (y - image.height as i32 / 2) as f32,
+        image,
+        z: 1000.0,
+        colour: [255; 3],
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // Bevy system parameters.
 fn draw(
     sim: Res<Sim>,
@@ -764,6 +1092,8 @@ fn draw(
     mut hud: ResMut<Hud>,
     mut menus: ResMut<Menus>,
     cursor: Res<Cursor>,
+    prefs: Res<Prefs>,
+    layout: Res<Layout>,
     screen: Res<ScreenImage>,
     mut images: ResMut<Assets<Image>>,
     mut last: Local<Option<Vec<u8>>>,
@@ -771,8 +1101,14 @@ fn draw(
     let mut frame = scene::frame(&sim.game, cursor.pos, cursor.down, &mut hud.0, &src.0);
     frame
         .texts
-        .extend(menu_layers(&sim, &cursor, &mut menus.0, &src.0));
-    let rgba = render(&frame, &sheets.0);
+        .extend(menu_layers(&sim, &cursor, &prefs.s, &mut menus.0, &src.0));
+    frame.texts.extend(custom_cursor(&prefs.s, &cursor, &src.0));
+    if let Some(id) = margin_backdrop(&sim.game)
+        && (layout.extra > 0 || (menus.0.backdrop_below && id == "IMAGE_SELECTORSCREEN"))
+    {
+        frame.cels.push(scene::Cel::new(id, 0, 0, 0, 0, f32::MIN));
+    }
+    let rgba = render_view(&frame, &sheets.0, &layout.view());
     let bytes = rgba.as_bytes();
     if last.as_deref() == Some(bytes) {
         return;

@@ -48,7 +48,7 @@ pub const MENU_WIDGETS: [(MenuWidget, Rect); 8] = [
 
 /// The v0.1.0 preview acts only on these (`game-selector.md#deviations`).
 pub fn menu_widget_active(w: MenuWidget) -> bool {
-    matches!(w, MenuWidget::Adventure | MenuWidget::Quit)
+    matches!(w, MenuWidget::Adventure | MenuWidget::Options | MenuWidget::Quit)
 }
 
 pub fn menu_widget_at(p: (i32, i32)) -> Option<MenuWidget> {
@@ -91,8 +91,11 @@ pub enum Layer {
     /// The tank's Menu button hovered/pressed (over the menu bar).
     TankMenuButton(Btn),
     /// The Options dialog; hot = button index (0 Help, 1 Back to Main Menu,
-    /// 2 OK).
-    Options { hot: Option<(usize, Btn)> },
+    /// 2 OK); `view` = the settings it shows.
+    Options {
+        hot: Option<(usize, Btn)>,
+        view: OptionsView,
+    },
     /// Leave Game?; hot = 0 LEAVE, 1 CANCEL.
     Leave { hot: Option<(usize, Btn)> },
     /// Game Paused; Resume Game hovered or not.
@@ -110,6 +113,9 @@ pub struct MenuArt {
     f12: Option<ImageFont>,
     hint: Option<ImageFont>,
     cache: HashMap<Layer, (Arc<Rgba>, (i32, i32))>,
+    /// The app draws `IMAGE_SELECTORSCREEN` (HD / widescreen) under the
+    /// menu itself, so the menu layers start transparent.
+    pub backdrop_below: bool,
 }
 
 /// Dialog geometry the app hit-tests against (`framework/dialog.md`).
@@ -119,6 +125,31 @@ const OPTIONS_POS: (i32, i32) = (143, 26);
 const OPTIONS_W: i32 = 348;
 /// Options' height (slot 73 `0x00530e60`): 0x148 + 0x22 for the Help row.
 const OPTIONS_H: i32 = 0x148 + 0x22;
+/// Slider tracks relative to the dialog: x, y (music, sound), width, height.
+const SLIDER_X: i32 = 0x98;
+const SLIDER_YS: [i32; 2] = [0x3a, 0x5a];
+const SLIDER_W: i32 = OPTIONS_W - 0xc0;
+const SLIDER_H: i32 = 33;
+/// Checkboxes relative to the dialog (46×45): Fullscreen, Custom Cursors,
+/// Hardware Acceleration.
+const CHECKBOXES: [(i32, i32, &str); 3] = [
+    (0x21, 0x80, "Fullscreen"),
+    (0xa1, 0x80, "Custom Cursors"),
+    (0x21, 0xac, "Hardware Acceleration"),
+];
+const CHECKBOX_SIZE: (i32, i32) = (46, 45);
+
+/// The settings the Options dialog shows (`options-dialog.md#dialog`).
+/// Volumes are 0..=100 so the layer cache can hash them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OptionsView {
+    pub music: u8,
+    pub sound: u8,
+    /// Fullscreen, Custom Cursors, Hardware Acceleration.
+    pub checks: [bool; 3],
+    /// Opened from the main menu: Back to Main Menu is hidden.
+    pub from_menu: bool,
+}
 const INSETS: (i32, i32, i32, i32) = (36, 15, 36, 36);
 const BTN_H: i32 = 33;
 
@@ -131,6 +162,7 @@ impl MenuArt {
             f12: f("data/JungleFever12outline.txt"),
             hint: f("data/BlambotPro8.txt"),
             cache: HashMap::new(),
+            backdrop_below: false,
         }
     }
 
@@ -160,7 +192,7 @@ impl MenuArt {
                 let im = img.get(id)?.clone();
                 (im, (TANK_MENU_BUTTON.0, TANK_MENU_BUTTON.1))
             }
-            Layer::Options { hot } => (self.render_options(img, *hot)?, OPTIONS_POS),
+            Layer::Options { hot, view } => (self.render_options(img, *hot, view)?, OPTIONS_POS),
             Layer::Leave { hot } => {
                 let (im, _) = self.two_button_dialog(
                     img,
@@ -196,7 +228,7 @@ impl MenuArt {
     /// pressed one its down image; small buttons are DialogButtons.
     fn render_menu(&self, img: &GameImages, hot: Option<(MenuWidget, Btn)>) -> Option<Rgba> {
         let (f15, f10, hint) = (self.f15.as_ref()?, self.f10.as_ref()?, self.hint.as_ref()?);
-        let mut out = img.get("IMAGE_SELECTORSCREEN")?.clone();
+        let mut out = self.backdrop(img)?;
         for (w, r) in MENU_WIDGETS {
             let state = hot.filter(|h| h.0 == w).map_or(Btn::Up, |h| h.1);
             let big = matches!(w, MenuWidget::Adventure | MenuWidget::VirtualTank);
@@ -438,12 +470,17 @@ impl MenuArt {
         ))
     }
 
-    /// The Options dialog (`options-dialog.md#dialog`): sliders and
-    /// checkboxes drawn (inactive in v0.1.0), then Help, Back to Main Menu
-    /// and OK stacked upward from the bottom.
-    fn render_options(&self, img: &GameImages, hot: Option<(usize, Btn)>) -> Option<Rgba> {
+    /// The Options dialog (`options-dialog.md#dialog`): the two volume
+    /// sliders and three checkboxes, then Help, Back to Main Menu (hidden
+    /// from the main menu) and OK stacked upward from the bottom.
+    fn render_options(
+        &self,
+        img: &GameImages,
+        hot: Option<(usize, Btn)>,
+        view: &OptionsView,
+    ) -> Option<Rgba> {
         let f10 = self.f10.as_ref()?;
-        let (w, h) = (OPTIONS_W, OPTIONS_H);
+        let (w, h) = (OPTIONS_W, options_height(view.from_menu));
         let mut out = self.panel(img, w, h, "Options", "")?;
         let line = [255, 255, 255];
         f10.draw(&mut out, b"Music", 0x30, 0x4e, line);
@@ -451,26 +488,21 @@ impl MenuArt {
         if let (Some(track), Some(thumb)) =
             (img.get("IMAGE_SLIDERTRACK"), img.get("IMAGE_SLIDERTHUMB"))
         {
-            for y in [0x3a, 0x5a] {
-                let sw = w - 0xc0;
-                let ty = y + (33 - track.height as i32) / 2;
-                out.draw_image_box(track, (0x98, ty, sw, track.height as i32));
-                // Thumbs at full volume (the original's defaults here).
-                let tx = 0x98 + sw - thumb.width as i32;
+            for (y, v) in SLIDER_YS.into_iter().zip([view.music, view.sound]) {
+                let ty = y + (SLIDER_H - track.height as i32) / 2;
+                out.draw_image_box(track, (SLIDER_X, ty, SLIDER_W, track.height as i32));
+                let travel = SLIDER_W - thumb.width as i32;
+                let tx = SLIDER_X + travel * v as i32 / 100;
                 out.blit(
                     thumb,
                     (0, 0, thumb.width as i32, thumb.height as i32),
-                    (tx, y + (33 - thumb.height as i32) / 2),
+                    (tx, y + (SLIDER_H - thumb.height as i32) / 2),
                     [255; 3],
                     (0, 0, w, h),
                 );
             }
         }
-        for (x, y, label, on) in [
-            (0x21, 0x80, "Fullscreen", false),
-            (0xa1, 0x80, "Custom Cursors", false),
-            (0x21, 0xac, "Hardware Acceleration", true),
-        ] {
+        for ((x, y, label), on) in CHECKBOXES.into_iter().zip(view.checks) {
             if let Some(c) = img.get(if on {
                 "IMAGE_CHECKED"
             } else {
@@ -486,23 +518,35 @@ impl MenuArt {
             }
             f10.draw(&mut out, label.as_bytes(), x + 0x2b, y + 0x18, line);
         }
-        for (k, (r, label)) in options_buttons().iter().enumerate() {
+        for (k, (r, label)) in options_buttons(view.from_menu).iter().enumerate() {
+            let Some(r) = r else { continue };
             let s = hot.filter(|h| h.0 == k).map_or(Btn::Up, |h| h.1);
             self.button(img, &mut out, *r, label, s)?;
         }
         Some(out)
     }
 
+    /// The selector backdrop, or a transparent canvas its size when the app
+    /// draws the backdrop underneath (`backdrop_below`).
+    fn backdrop(&self, img: &GameImages) -> Option<Rgba> {
+        let b = img.get("IMAGE_SELECTORSCREEN")?;
+        Some(if self.backdrop_below {
+            Rgba::new_transparent(b.width, b.height)
+        } else {
+            b.clone()
+        })
+    }
+
     fn render_end(&self, img: &GameImages) -> Option<Rgba> {
         let f15 = self.f15.as_ref()?;
         let f10 = self.f10.as_ref()?;
-        let mut out = img.get("IMAGE_SELECTORSCREEN")?.clone();
+        let mut out = self.backdrop(img)?;
         let (pw, ph) = (420, 200);
         let mut p = self.panel(img, pw, ph, "End of the Preview", "")?;
         let lines = [
             "Thanks for playing the OpenInsaniquarium v0.1.0 preview!",
-            "Tank 1 is all this build plays.",
-            "Tanks 2-5 and the other modes are coming.",
+            "Tanks 1-4 are all this build plays.",
+            "Tank 5 and the other modes are coming.",
             "",
             "Click to return to the main menu.",
         ];
@@ -532,22 +576,54 @@ fn two_button_rects(h: i32) -> [Rect; 2] {
     [(left, by, bw, BTN_H), (left + bw + 8, by, bw, BTN_H)]
 }
 
-/// Options' buttons relative to the dialog: Help, Back to Main Menu, OK,
-/// 34 px apart upward from the footer (`OptionsDialog::Resize`).
-fn options_buttons() -> [(Rect, &'static str); 3] {
-    let (left, _, right, bottom) = INSETS;
-    let inner = OPTIONS_W - left - right;
-    let ok_y = OPTIONS_H - bottom - BTN_H;
-    [
-        ((left, ok_y - 0x44, inner, BTN_H), "Help"),
-        ((left, ok_y - 0x22, inner, BTN_H), "Back to Main Menu"),
-        ((left, ok_y, inner, BTN_H), "OK"),
-    ]
+/// Options' height: one button row shorter from the main menu, where Back
+/// to Main Menu is hidden (`guess`: assumes slot 73 counts visible rows).
+fn options_height(from_menu: bool) -> i32 {
+    if from_menu { OPTIONS_H - 0x22 } else { OPTIONS_H }
 }
 
-/// Options' buttons in screen pixels: Help, Back to Main Menu, OK.
-pub fn options_screen_rects() -> [Rect; 3] {
-    options_buttons().map(|((x, y, w, h), _)| (x + OPTIONS_POS.0, y + OPTIONS_POS.1, w, h))
+/// Options' buttons relative to the dialog: Help, Back to Main Menu, OK,
+/// 34 px apart upward from the footer (`OptionsDialog::Resize`), skipping
+/// hidden ones.
+fn options_buttons(from_menu: bool) -> [(Option<Rect>, &'static str); 3] {
+    let (left, _, right, bottom) = INSETS;
+    let inner = OPTIONS_W - left - right;
+    let ok_y = options_height(from_menu) - bottom - BTN_H;
+    let row = |n: i32| Some((left, ok_y - 0x22 * n, inner, BTN_H));
+    if from_menu {
+        [(row(1), "Help"), (None, "Back to Main Menu"), (row(0), "OK")]
+    } else {
+        [(row(2), "Help"), (row(1), "Back to Main Menu"), (row(0), "OK")]
+    }
+}
+
+fn to_screen((x, y, w, h): Rect) -> Rect {
+    (x + OPTIONS_POS.0, y + OPTIONS_POS.1, w, h)
+}
+
+/// Options' buttons in screen pixels: Help, Back to Main Menu (None when
+/// hidden), OK.
+pub fn options_screen_rects(from_menu: bool) -> [Option<Rect>; 3] {
+    options_buttons(from_menu).map(|(r, _)| r.map(to_screen))
+}
+
+/// Options' slider tracks (music, sound) in screen pixels.
+pub fn options_slider_rects() -> [Rect; 2] {
+    SLIDER_YS.map(|y| to_screen((SLIDER_X, y, SLIDER_W, SLIDER_H)))
+}
+
+/// A slider's value (0..=100) for the mouse at screen x, centring the
+/// thumb under it (`thumb_w` = `IMAGE_SLIDERTHUMB`'s width).
+pub fn options_slider_value(x: i32, thumb_w: i32) -> u8 {
+    let left = SLIDER_X + OPTIONS_POS.0 + thumb_w / 2;
+    let travel = (SLIDER_W - thumb_w).max(1);
+    ((x - left) * 100 / travel).clamp(0, 100) as u8
+}
+
+/// Options' checkboxes (Fullscreen, Custom Cursors, Hardware
+/// Acceleration) in screen pixels.
+pub fn options_checkbox_rects() -> [Rect; 3] {
+    CHECKBOXES.map(|(x, y, _)| to_screen((x, y, CHECKBOX_SIZE.0, CHECKBOX_SIZE.1)))
 }
 
 pub const LEAVE_BODY: &str = "Do you want to return to the\nmain menu?\n\nYour game will be saved.";
@@ -562,4 +638,36 @@ fn label_origin(f: &ImageFont, label: &[u8], (x, y, w, h): Rect) -> (i32, i32) {
         x + (w - f.width(label)) / 2 - 2,
         y + (h - a / 6 - f.ascent_padding() - 1 + a) / 2,
     )
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+
+    #[test]
+    fn slider_value_spans_the_track() {
+        let [music, _] = options_slider_rects();
+        let thumb = 30;
+        assert_eq!(options_slider_value(music.0, thumb), 0);
+        assert_eq!(options_slider_value(music.0 + music.2, thumb), 100);
+        let mid = music.0 + music.2 / 2;
+        assert!((45..=55).contains(&options_slider_value(mid, thumb)));
+    }
+
+    #[test]
+    fn from_menu_hides_back_to_main_menu() {
+        let [help, back, ok] = options_screen_rects(true);
+        assert!(back.is_none());
+        assert_eq!(help.unwrap().1 + 0x22, ok.unwrap().1);
+        let [_, back, ok] = options_screen_rects(false);
+        assert_eq!(back.unwrap().1 + 0x22, ok.unwrap().1);
+    }
+
+    #[test]
+    fn controls_sit_inside_the_dialog() {
+        let d = (OPTIONS_POS.0, OPTIONS_POS.1, OPTIONS_W, OPTIONS_H);
+        for (x, y, w, h) in options_checkbox_rects().into_iter().chain(options_slider_rects()) {
+            assert!(inside(d, (x, y)) && inside(d, (x + w - 1, y + h - 1)));
+        }
+    }
 }

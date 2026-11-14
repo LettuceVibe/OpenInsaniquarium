@@ -41,5 +41,6 @@ Contents, top to bottom (`OptionsDialog::Resize` slot 40 @ `0x00531030`, `Draw` 
 
 ## Deviations
 
-- v0.1.0: the sliders and checkboxes are drawn but inactive (no settings are stored yet); Help is inactive. OK, Back to Main Menu (with Leave Game? when a fish has eaten) and LEAVE / CANCEL work.
+- The sliders and checkboxes work: Music / Sound Fx scale the music and sound-effect volume at once (a press on a track jumps the thumb under the mouse, then it follows the drag), Fullscreen switches borderless fullscreen (F11 does the same and the box follows), Custom Cursors draws `CURSOR_POINTER` centred on the mouse in place of the system cursor. Hardware Acceleration is stored and shown but changes nothing (the engine always draws through the GPU). Settings persist in `<config dir>/openinsaniquarium/settings.txt` (`settings.rs`), not the original's registry. Defaults: both volumes full, Hardware Acceleration on, the rest off. Slider click-to-jump and the cursor's centred hotspot are `guess`. Help is still inactive.
+- The main menu's Options button opens the dialog without Back to Main Menu, one button row shorter (`guess`: that slot 73 counts only visible rows).
 - No saves: LEAVE doesn't save the level. The body text still says "Your game will be saved." in the original; we say so in the release notes rather than change the text.

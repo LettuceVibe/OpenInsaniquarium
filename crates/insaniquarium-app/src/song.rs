@@ -22,6 +22,7 @@ pub struct Song {
     lib: Arc<Openmpt>,
     bytes: Arc<[u8]>,
     order: i32,
+    restart_whole: bool,
 }
 
 impl Song {
@@ -32,7 +33,16 @@ impl Song {
             lib: Arc::clone(lib),
             bytes,
             order,
+            restart_whole: false,
         })
+    }
+
+    /// Optional "remaster" style (not the original's): when the module
+    /// jumps back to its loop point, restart from this song's first order
+    /// instead, replaying the intro like the remaster's pre-rendered tracks.
+    pub fn restart_whole(mut self, on: bool) -> Self {
+        self.restart_whole = on;
+        self
     }
 }
 
@@ -42,6 +52,8 @@ pub struct SongDecoder {
     module: Arc<Mutex<Module>>,
     buf: Vec<i16>,
     pos: usize,
+    /// `Some(start order)` in restart-whole mode, with the last order seen.
+    restart: Option<(i32, i32)>,
 }
 
 impl Decodable for Song {
@@ -58,6 +70,7 @@ impl Decodable for Song {
             module: Arc::new(Mutex::new(m)),
             buf: Vec::new(),
             pos: 0,
+            restart: self.restart_whole.then_some((self.order, self.order)),
         }
     }
 }
@@ -68,10 +81,19 @@ impl Iterator for SongDecoder {
     fn next(&mut self) -> Option<Sample> {
         if self.pos >= self.buf.len() {
             self.buf.resize(CHUNK * 2, 0);
-            let frames = self
-                .module
-                .lock()
-                .map_or(0, |mut m| m.read_stereo(RATE, &mut self.buf));
+            let restart = &mut self.restart;
+            let frames = self.module.lock().map_or(0, |mut m| {
+                if let Some((start, last)) = restart {
+                    let now = m.current_order();
+                    if now < *last && now != *start {
+                        m.seek_order(*start);
+                        *last = *start;
+                    } else {
+                        *last = now;
+                    }
+                }
+                m.read_stereo(RATE, &mut self.buf)
+            });
             if frames == 0 {
                 return None;
             }

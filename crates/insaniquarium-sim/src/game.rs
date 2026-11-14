@@ -11,6 +11,18 @@ use crate::music::MusicState;
 use crate::pet_screen::{PetInput, PetOutcome, PetScreen};
 use crate::profile::Profile;
 
+/// The last Adventure level this build plays; past it, the preview end card.
+/// Tanks 2 and 3 are built and replay-tested upstream; the remaster port
+/// adds tank 4 and the final battle (5-1), so the whole Adventure is in.
+pub const LAST_BUILT_LEVEL: (i32, i32) = (5, 1);
+
+/// Ticks for the title screen's loader bar to fill (the remaster fills it
+/// at 0.9/s; the original fills it as resources load).
+pub const TITLE_LOAD_TICKS: u32 = 40;
+
+/// The title screen's play button (the loader bar), x, y, w, h.
+pub const TITLE_PLAY_RECT: (i32, i32, i32, i32) = (180, 415, 250, 31);
+
 #[derive(Debug, Clone)]
 pub enum Screen {
     Tank(Box<Board>),
@@ -19,20 +31,34 @@ pub enum Screen {
     /// The bonus screen after a bonus round (`bonus-screen.md`). No RNG:
     /// the streams wait here.
     Bonus(Box<BonusScreenState>),
+    /// The bonus round board (level 6 after tanks 1–3; remaster port,
+    /// `docs/remaster-port/tank5-and-bonus.md` §1).
+    BonusRound(Box<BonusRoundState>),
     /// Choosing pets for the next level (`pet-screen.md`). No RNG: the
     /// streams wait here for `StartLevel`.
     Pets(Box<PetsScreen>),
     /// The main menu (`screens/game-selector.md`).
     Menu(MenuScreen),
+    /// The title screen before the menu: the loader bar fills, then "Click
+    /// here to play!" (remaster port; layout from the remaster's title
+    /// screen, music measured from Deluxe: Insaniq2 from order 37).
+    Title {
+        ticks: u32,
+    },
     /// The v0.1.0 preview's end card, after the last built level's hatch
     /// screen (not in the original; any click returns to the menu).
     PreviewEnd,
+    /// The ending crawl after the final battle's hatch screen (remaster
+    /// port, `tank5-and-bonus.md` §2.10; the original's InterludeScreen).
+    /// A click or the end of the text returns to the menu.
+    Ending(Box<crate::ending::Ending>),
 }
 
 /// Main-menu buttons the preview acts on (`game-selector.md#buttons`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuButton {
     Adventure,
+    Options,
     Quit,
 }
 
@@ -61,6 +87,9 @@ pub enum MenuInput {
 pub enum Options {
     Open,
     LeaveConfirm,
+    /// Opened from the main menu's Options button (`App::ShowOptions(1)`):
+    /// no Back to Main Menu.
+    FromMenu,
 }
 
 /// Options-dialog inputs.
@@ -87,6 +116,13 @@ pub enum MenuOut {
 #[derive(Debug, Clone)]
 pub struct PetsScreen {
     pub screen: PetScreen,
+    pub rng: MtRand,
+    pub global_rng: MtRand,
+}
+
+#[derive(Debug, Clone)]
+pub struct BonusRoundState {
+    pub round: crate::bonus_round::BonusRound,
     pub rng: MtRand,
     pub global_rng: MtRand,
 }
@@ -126,6 +162,9 @@ pub struct Game {
     /// The music interface's state (`music.rs`); presentation, but kept
     /// here so it's deterministic and comparable with captures.
     pub music: MusicState,
+    /// Pets lost in the final battle just won: the hatch screen's Continue
+    /// opens the ending with it.
+    pub final_pets_lost: Option<i32>,
 }
 
 impl Game {
@@ -144,10 +183,22 @@ impl Game {
             profile,
             screen: Screen::Menu(MenuScreen::default()),
             options: None,
-            last_level: (1, 5),
+            last_level: LAST_BUILT_LEVEL,
             music: MusicState::default(),
+            final_pets_lost: None,
         };
         g.show_menu();
+        g
+    }
+
+    /// The title screen, with its music: requested (2, 0x2d), remapped to
+    /// track 4 order 37 (measured from a Deluxe recording: orders 37–44
+    /// loop on the title screen; `docs/remaster-port/music-fixes.md`).
+    pub fn title(profile: Profile) -> Self {
+        let mut g = Game::menu(profile);
+        g.screen = Screen::Title { ticks: 0 };
+        g.music.stop_all();
+        g.music.play(2, 0x2d, 1.0);
         g
     }
 
@@ -163,7 +214,14 @@ impl Game {
     /// at 1-1 with a fresh session profile.
     pub fn start_adventure(&mut self, rng: MtRand, global_rng: MtRand) {
         if (self.profile.tank, self.profile.level) > self.last_level {
-            self.profile = Profile::default();
+            if self.profile.completed {
+                // remaster: after the game is beaten, Adventure starts over
+                // at 1-1 keeping pets, shells and the completed flag (the
+                // original's replay mode isn't in docs/re).
+                (self.profile.tank, self.profile.level) = (1, 1);
+            } else {
+                self.profile = Profile::default();
+            }
         }
         self.next_level(rng, global_rng);
     }
@@ -172,6 +230,8 @@ impl Game {
     pub fn step_menu(&mut self, inputs: &[MenuInput]) -> MenuOut {
         let mut out = MenuOut::Stay;
         match &mut self.screen {
+            // The Options dialog takes the menu's input while it's up.
+            Screen::Menu(_) if self.options.is_some() => {}
             Screen::Menu(m) => {
                 for &i in inputs {
                     match (m.quit_confirm, i) {
@@ -179,6 +239,10 @@ impl Game {
                             out = MenuOut::StartAdventure;
                         }
                         (false, MenuInput::Press(MenuButton::Quit)) => m.quit_confirm = true,
+                        (false, MenuInput::Press(MenuButton::Options)) => {
+                            self.options = Some(Options::FromMenu);
+                            break;
+                        }
                         (true, MenuInput::QuitYes) => out = MenuOut::Quit,
                         (true, MenuInput::QuitNo) => m.quit_confirm = false,
                         _ => {}
@@ -186,6 +250,12 @@ impl Game {
                 }
             }
             Screen::PreviewEnd if inputs.contains(&MenuInput::Click) => self.show_menu(),
+            Screen::Title { ticks } => {
+                *ticks += 1;
+                if *ticks >= TITLE_LOAD_TICKS && inputs.contains(&MenuInput::Click) {
+                    self.show_menu();
+                }
+            }
             _ => {}
         }
         self.music.update();
@@ -195,6 +265,10 @@ impl Game {
     /// The tank's Menu button and the Options dialog
     /// (`options-dialog.md#buttons`). Applied before the tick's board step.
     pub fn options_input(&mut self, i: OptionsInput) {
+        if let (Some(Options::FromMenu), OptionsInput::Ok) = (self.options, i) {
+            self.options = None;
+            return;
+        }
         let Screen::Tank(b) = &self.screen else {
             return;
         };
@@ -235,6 +309,7 @@ impl Game {
         // TODO(spec): bonus rounds (`0x00537e20`) after each tank's 5th level.
         let mut b = Board::start_level(rng, global_rng, p.tank, p.level, &p.level_pets());
         b.owned = p.pets;
+        b.times_beaten = p.times_beaten;
         b
     }
 
@@ -242,16 +317,16 @@ impl Game {
     /// pet screen when more than 3 are owned, else straight into the level.
     fn next_level(&mut self, rng: MtRand, global_rng: MtRand) {
         if self.profile.is_bonus_round() {
-            // The bonus round board isn't built yet; advance past it and
-            // show the bonus screen (`bonus-screen.md`). In the original,
-            // the profile is already advanced by the time the screen opens.
-            self.profile.advance();
-            self.screen = Screen::Bonus(Box::new(BonusScreenState {
-                screen: BonusScreen::new(&self.profile),
+            // The bonus round board (remaster port), with Insaniq2 order 58
+            // (requested (0, 0x0d)).
+            let round = crate::bonus_round::BonusRound::new(self.profile.tank, MtRand::new(rng.clone().next_u31()));
+            self.screen = Screen::BonusRound(Box::new(BonusRoundState {
+                round,
                 rng,
                 global_rng,
             }));
-            self.music.bonus();
+            self.music.stop_all();
+            self.music.play(0, 0x0d, 1.0);
             return;
         }
         self.profile.chosen = Default::default();
@@ -285,6 +360,34 @@ impl Game {
             }
             PetOutcome::Menu => self.show_menu(),
         }
+    }
+
+    /// One tick of the bonus round; `clicks` are game-frame presses. When
+    /// it is over, the shells go to the profile and the bonus screen opens
+    /// (`bonus-screen.md`). In the original, the profile is already
+    /// advanced by the time the screen opens.
+    pub fn step_bonus_round(&mut self, clicks: &[(i32, i32)]) {
+        let Screen::BonusRound(b) = &mut self.screen else {
+            return;
+        };
+        for &(x, y) in clicks {
+            b.round.click(x, y);
+        }
+        let held = std::mem::take(&mut b.round.sounds);
+        b.round.step();
+        b.round.sounds.splice(0..0, held);
+        if b.round.done() {
+            let (shells, rng, global_rng) = (b.round.shells, b.rng.clone(), b.global_rng.clone());
+            self.profile.shells += shells;
+            self.profile.advance();
+            self.screen = Screen::Bonus(Box::new(BonusScreenState {
+                screen: BonusScreen::new(&self.profile),
+                rng,
+                global_rng,
+            }));
+            self.music.bonus();
+        }
+        self.music.update();
     }
 
     /// One tick of the bonus screen. No RNG. Continue removes the screen
@@ -344,6 +447,9 @@ impl Game {
         self.music.cue(board.music, board.tank);
         self.music.update();
         if board.level_complete {
+            if board.tank == 5 {
+                self.final_pets_lost = Some(board.pets_lost.len() as i32);
+            }
             let pet = self.profile.finish_level(board.tank, board.level);
             let (rng, global_rng) = (board.rng.clone(), board.global_rng.clone());
             self.screen = Screen::Hatch(Box::new(HatchScreen {
@@ -367,6 +473,13 @@ impl Game {
             global_rng,
         } = &mut **h;
         if inputs.contains(&HatchInput::Continue) && hatch.can_continue() {
+            if let Some(lost) = self.final_pets_lost.take() {
+                // Presto's hatch screen after the final battle → the ending.
+                let p = &self.profile.pets;
+                let store = [p[20], p[21], p[22], p[23]];
+                self.screen = Screen::Ending(Box::new(crate::ending::Ending::new(lost, store)));
+                return HatchOut::default();
+            }
             let (rng, global_rng) = (rng.clone(), global_rng.clone());
             let (t, l) = self.last_level;
             // A bonus round (level 6) is part of the tank's content: show
@@ -381,6 +494,19 @@ impl Game {
         let out = hatch.update(rng, inputs.contains(&HatchInput::Held));
         self.music.update();
         out
+    }
+
+    /// One tick of the ending crawl; `click` skips it. Its music is the
+    /// hatch screen's, left playing. Then the main menu.
+    pub fn step_ending(&mut self, click: bool) {
+        let Screen::Ending(e) = &mut self.screen else {
+            return;
+        };
+        if e.step(click) {
+            self.show_menu();
+            return;
+        }
+        self.music.update();
     }
 
     pub fn board(&self) -> Option<&Board> {
@@ -414,11 +540,13 @@ mod tests {
         assert_eq!((g.profile.tank, g.profile.level), (1, 2));
         // Continue is ignored until it's clickable.
         g.step_hatch(&[HatchInput::Continue]);
+        play_bonus_round(&mut g);
         assert!(g.board().is_none());
         while !matches!(&g.screen, Screen::Hatch(h) if h.hatch.can_continue()) {
             g.step_hatch(&[]);
         }
         g.step_hatch(&[HatchInput::Continue]);
+        play_bonus_round(&mut g);
         let b = g.board().expect("level 1-2");
         assert_eq!((b.tank, b.level, b.money), (1, 2, 200));
         assert_eq!(b.pets.len(), 1);
@@ -457,6 +585,26 @@ mod tests {
         g.show_menu();
         g.step_menu(&[MenuInput::Press(MenuButton::Quit)]);
         assert_eq!(g.step_menu(&[MenuInput::QuitYes]), MenuOut::Quit);
+    }
+
+    #[test]
+    fn options_from_the_main_menu_take_its_input_until_ok() {
+        let mut g = Game::menu(Profile::default());
+        g.step_menu(&[MenuInput::Press(MenuButton::Options)]);
+        assert_eq!(g.options, Some(Options::FromMenu));
+        // Covered by the dialog: the menu's buttons don't act.
+        assert_eq!(
+            g.step_menu(&[MenuInput::Press(MenuButton::Adventure)]),
+            MenuOut::Stay
+        );
+        g.options_input(OptionsInput::BackToMainMenu);
+        assert_eq!(g.options, Some(Options::FromMenu), "hidden from the menu");
+        g.options_input(OptionsInput::Ok);
+        assert_eq!(g.options, None);
+        assert_eq!(
+            g.step_menu(&[MenuInput::Press(MenuButton::Adventure)]),
+            MenuOut::StartAdventure
+        );
     }
 
     #[test]
@@ -517,6 +665,8 @@ mod tests {
             p.finish_level(1, l);
         }
         let mut g = Game::new(p, MtRand::new(1), MtRand::new(2));
+        // The mechanism under test, with the cut-off at 1-5.
+        g.last_level = (1, 5);
         if let Screen::Pets(_) = g.screen {
             g.step_pets(&[PetInput::Continue]);
             g.step_pets(&[PetInput::ConfirmYes]);
@@ -532,6 +682,7 @@ mod tests {
             g.step_hatch(&[]);
         }
         g.step_hatch(&[HatchInput::Continue]);
+        play_bonus_round(&mut g);
         // After 1-5's hatch, the bonus screen appears (profile advanced to 2-1).
         assert!(matches!(g.screen, Screen::Bonus(_)));
         assert_eq!((g.profile.tank, g.profile.level), (2, 1));
@@ -542,6 +693,13 @@ mod tests {
         // Adventure starts over at 1-1.
         g.start_adventure(MtRand::new(3), MtRand::new(4));
         assert_eq!(g.board().map(|b| (b.tank, b.level)), Some((1, 1)));
+    }
+
+    /// Wait out a bonus round (no clicks) if one is up.
+    fn play_bonus_round(g: &mut Game) {
+        while matches!(g.screen, Screen::BonusRound(_)) {
+            g.step_bonus_round(&[]);
+        }
     }
 
     #[test]
@@ -569,6 +727,7 @@ mod tests {
             g.step_hatch(&[]);
         }
         g.step_hatch(&[HatchInput::Continue]);
+        play_bonus_round(&mut g);
         // The bonus screen is up, offering Brinkley for 20 000 shells.
         let Screen::Bonus(b) = &g.screen else {
             panic!("expected bonus screen")
@@ -606,6 +765,7 @@ mod tests {
             g.step_hatch(&[]);
         }
         g.step_hatch(&[HatchInput::Continue]);
+        play_bonus_round(&mut g);
         assert!(matches!(g.screen, Screen::Bonus(_)));
         g.step_bonus(&[BonusInput::Continue]);
         // With 5 pets owned, the pet screen appears first.
@@ -615,6 +775,86 @@ mod tests {
         }
         let b = g.board().expect("level 2-1");
         assert_eq!((b.tank, b.level), (2, 1));
+    }
+
+    /// A profile at 5-1, as after 4-5's boss reveal.
+    fn final_battle_game() -> Game {
+        let mut p = Profile::default();
+        while (p.tank, p.level) < (5, 1) {
+            if p.is_bonus_round() {
+                p.advance();
+            } else {
+                let (t, l) = (p.tank, p.level);
+                p.finish_level(t, l);
+            }
+        }
+        Game::new(p, MtRand::new(1), MtRand::new(2))
+    }
+
+    #[test]
+    fn after_4_5_comes_the_final_battle_without_a_pet_screen() {
+        let g = final_battle_game();
+        let b = g.board().expect("5-1 straight away");
+        assert_eq!((b.tank, b.level, b.pets.len() + b.fish_pets.len()), (5, 1, 18));
+        // No tank song on tank 5.
+        assert!(g.music.tracks.iter().all(|t| !t.playing));
+    }
+
+    #[test]
+    fn winning_5_1_unlocks_presto_then_the_ending_then_the_menu() {
+        let mut g = final_battle_game();
+        let shells = g.profile.shells;
+        let Screen::Tank(b) = &mut g.screen else {
+            unreachable!()
+        };
+        b.pets_lost = vec![3, 7];
+        b.shop.reveal(Slot::EggPiece, false);
+        g.step_tank(&[Input::Buy(Slot::EggPiece)]);
+        let Screen::Hatch(h) = &g.screen else {
+            panic!("expected the hatch screen")
+        };
+        assert_eq!(h.hatch.pet, crate::profile::PRESTO);
+        assert!(g.profile.pets[crate::profile::PRESTO as usize]);
+        assert_eq!(g.profile.shells, shells + 5000);
+        assert!(g.profile.completed);
+        assert_eq!(g.profile.times_beaten, 1);
+        while !matches!(&g.screen, Screen::Hatch(h) if h.hatch.can_continue()) {
+            g.step_hatch(&[]);
+        }
+        g.step_hatch(&[HatchInput::Continue]);
+        let Screen::Ending(e) = &g.screen else {
+            panic!("expected the ending")
+        };
+        assert_eq!(e.pets_lost, 2);
+        g.step_ending(false);
+        assert!(matches!(g.screen, Screen::Ending(_)));
+        g.step_ending(true);
+        assert!(matches!(g.screen, Screen::Menu(_)));
+        // Adventure again: 1-1, keeping the pets and the completed flag.
+        g.start_adventure(MtRand::new(3), MtRand::new(4));
+        assert_eq!((g.profile.tank, g.profile.level), (1, 1));
+        assert!(g.profile.completed && g.profile.pets[crate::profile::PRESTO as usize]);
+    }
+
+    #[test]
+    fn losing_every_pet_in_5_1_is_game_over() {
+        let mut g = final_battle_game();
+        for _ in 0..300 {
+            g.step_tank(&[]);
+        }
+        let Screen::Tank(b) = &mut g.screen else {
+            unreachable!()
+        };
+        assert!(b.boss.is_some());
+        b.pets.clear();
+        b.fish_pets.clear();
+        g.step_tank(&[]);
+        assert_eq!(g.board().unwrap().dialog, Some(crate::board::Dialog::GameOver));
+        for _ in 0..crate::board::DIALOG_BUTTON_DELAY {
+            g.step_tank(&[]);
+        }
+        g.step_tank(&[Input::DismissDialog]);
+        assert!(matches!(g.screen, Screen::Menu(_)));
     }
 
     #[test]
@@ -640,6 +880,7 @@ mod tests {
             g.step_hatch(&[]);
         }
         g.step_hatch(&[HatchInput::Continue]);
+        play_bonus_round(&mut g);
         assert!(matches!(g.screen, Screen::Bonus(_)));
         g.step_bonus(&[BonusInput::Menu]);
         assert!(matches!(g.screen, Screen::Menu(_)));

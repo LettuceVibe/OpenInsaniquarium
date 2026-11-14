@@ -81,6 +81,13 @@ pub enum FishKind {
     Walter,
     /// `Sexy::Gekko` (type 7): eats Larvæ, drops kind 6 coins ($500).
     Beetlemuncher,
+    /// `Sexy::Breeder` (type 0x0a, list `+0xc0`): eats food, grows three
+    /// stages and gives birth to small guppies (remaster-port/tank4.md §2).
+    /// `coin_timer`/`coin_interval` are its birth counter and threshold.
+    Breeder,
+    /// `Sexy::Ultra` (type 6, list `+0xd4`): 160 × 160, eats carnivores,
+    /// drops $2000 treasure chests (remaster-port/tank4.md §3).
+    Ultravore,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -266,6 +273,9 @@ pub struct World<'a> {
     /// Set when any fish eats (`board+0x4ee`, "level in progress";
     /// `0x004d6a30`, screens/options-dialog.md#buttons).
     pub fed: bool,
+    /// Guppies Breeders gave birth to this tick (constructed, shadow drawn);
+    /// the board adds them to the guppy list.
+    pub babies: &'a mut Vec<Fish>,
 }
 
 impl World<'_> {
@@ -294,7 +304,22 @@ impl World<'_> {
 impl Fish {
     /// `Fish::Init` (`0x004de370`): 6 app-RNG draws, in this order.
     pub fn new(x: i32, y: i32, rng: &mut MtRand) -> Self {
-        let mut f = Fish {
+        let mut f = Fish::blank(x, y);
+        if rng.next_u31() & 1 == 0 {
+            f.vx = -0.1;
+            f.facing = -1.0;
+        }
+        f.divisor = [2.0, 1.8, 1.6][rng.next_range(3) as usize];
+        f.hunger = rng.next_range(200) as i32 + 400;
+        f.growth_needed = rng.next_range(3) as i32 + 4;
+        f.mode = rng.next_range(10) as i32;
+        f.coin_interval = rng.next_range(200) as i32 + 150;
+        f
+    }
+
+    /// The guppy's fields before `Fish::Init`'s draws.
+    fn blank(x: i32, y: i32) -> Self {
+        Fish {
             kind: FishKind::Guppy,
             x: f64::from(x),
             y: f64::from(y),
@@ -355,17 +380,56 @@ impl Fish {
             age: 0,
             widget_x: x,
             widget_y: y,
-        };
+        }
+    }
+
+    /// `Breeder` ctor (remaster-port/tank4.md §2.1): the guppy's fields, 6
+    /// draws: facing, divisor, hunger, growth threshold `(r & 1) + 4`, swim
+    /// mode, birth threshold `r % 400 + 1000` (in `coin_interval`).
+    pub fn new_breeder(x: i32, y: i32, rng: &mut MtRand) -> Self {
+        let mut f = Fish::blank(x, y);
+        f.kind = FishKind::Breeder;
+        f.announces = false;
         if rng.next_u31() & 1 == 0 {
             f.vx = -0.1;
             f.facing = -1.0;
         }
         f.divisor = [2.0, 1.8, 1.6][rng.next_range(3) as usize];
         f.hunger = rng.next_range(200) as i32 + 400;
-        f.growth_needed = rng.next_range(3) as i32 + 4;
+        f.growth_needed = (rng.next_u31() & 1) as i32 + 4;
         f.mode = rng.next_range(10) as i32;
-        f.coin_interval = rng.next_range(200) as i32 + 150;
+        f.coin_interval = rng.next_range(400) as i32 + 1000;
         f
+    }
+
+    /// `Ultra` ctor (remaster-port/tank4.md §3.1): `Fish::Init` (6 draws),
+    /// stage 6, 160 × 160, bounds x 0..480 / y 75..310, then hunger
+    /// `r % 200 + 600` and coin interval `r % 250 + 200`. 8 draws.
+    pub fn new_ultravore(x: i32, y: i32, rng: &mut MtRand) -> Self {
+        let mut f = Fish::new(x, y, rng);
+        f.kind = FishKind::Ultravore;
+        f.stage = 6;
+        f.ceil_y = 75;
+        f.floor_y = 310;
+        f.min_x = 0;
+        f.max_x = 480;
+        f.announces = false;
+        f.hunger = rng.next_range(200) as i32 + 600;
+        f.coin_interval = rng.next_range(250) as i32 + 200;
+        f
+    }
+
+    pub fn is_breeder(&self) -> bool {
+        self.kind == FishKind::Breeder
+    }
+
+    pub fn is_ultravore(&self) -> bool {
+        self.kind == FishKind::Ultravore
+    }
+
+    /// Widget size: 160 for an Ultravore, else 80.
+    pub fn size(&self) -> i32 {
+        if self.is_ultravore() { 160 } else { 80 }
     }
 
     /// `Oscar::Oscar` (`0x004efda0`): `Fish::Init` (6 draws), then
@@ -424,8 +488,9 @@ impl Fish {
         }
         // Sheltered by Wadsworth (`0x004f69a2`): small and medium guppies
         // home on him and skip hunger and the swim modes.
+        // Only guppies: not Breeders (remaster-port/tank4.md §5).
         let sheltered = match w.shelter {
-            Some((wx, wy)) if !self.is_carnivore() && self.stage < 2 => {
+            Some((wx, wy)) if self.kind == FishKind::Guppy && self.stage < 2 => {
                 self.home_on(wx, wy);
                 true
             }
@@ -433,15 +498,19 @@ impl Fish {
         };
         let chasing = if sheltered {
             true
-        } else if self.is_carnivore() || self.is_beetlemuncher() {
+        } else if self.is_carnivore() || self.is_beetlemuncher() || self.is_ultravore() {
             self.update_hunger_carnivore(env, w)
+        } else if self.is_breeder() {
+            self.update_hunger_breeder(env, w)
         } else {
             self.update_hunger(env, w)
         };
         // Gumbo's lure (`0x004f6b72`, pet-gumbo.md#effect-on-guppies): with
         // an alien in, guppies not chasing food head for his lantern.
         let lured = match w.lure {
-            Some((gx, gy)) if !chasing && !self.is_carnivore() && env.has_aliens => {
+            Some((gx, gy))
+                if !chasing && !self.is_carnivore() && !self.is_ultravore() && env.has_aliens =>
+            {
                 self.steer_to_lantern(gx, gy);
                 true
             }
@@ -464,6 +533,10 @@ impl Fish {
                 self.drop_diamond(w);
             } else if self.is_beetlemuncher() {
                 self.drop_beetle_coin(w);
+            } else if self.is_breeder() {
+                self.breeder_births(w);
+            } else if self.is_ultravore() {
+                self.drop_chest(w);
             } else {
                 self.update_coin(w);
             }
@@ -692,6 +765,8 @@ impl Fish {
         if self.hunger < 500 {
             return if self.is_beetlemuncher() {
                 self.chase_larva(w)
+            } else if self.is_ultravore() {
+                self.chase_carnivore(w)
             } else {
                 self.chase_prey(w)
             };
@@ -1028,6 +1103,258 @@ impl Fish {
         }
     }
 
+    /// Breeder hunger (remaster `_breeder_hunger`, tank4.md §2.2 step 1):
+    /// calm ticks −1 (floor −1000), starves below 1, seeks food below 500
+    /// unless Gus is first. No messages.
+    fn update_hunger_breeder(&mut self, env: FishEnv, w: &mut World<'_>) -> bool {
+        if self.fade > 0 {
+            if self.fade_to_hungry {
+                self.fade += 1;
+                if self.fade > 5 {
+                    self.fade = 0;
+                }
+            } else {
+                self.fade -= 1;
+            }
+        }
+        if !env.has_aliens {
+            self.hunger -= 1;
+            if self.hunger == self.hungry_at + 4 {
+                self.start_fade(true);
+            } else if self.hunger < -1000 {
+                self.hunger = -1000;
+            }
+        }
+        if self.hunger < 1 {
+            self.die(w);
+            return false;
+        }
+        if self.hunger < 500 && !env.gus_first {
+            return self.chase_food(w);
+        }
+        false
+    }
+
+    /// Breeder eat test (remaster `_breeder_eat_test`, tank4.md §2.2 step
+    /// 3): mouth (x + 40, y + 35); never a potion.
+    fn eat_check_breeder(&mut self, w: &mut World<'_>) {
+        let sx = self.x + 40.0;
+        let sy = self.y + 35.0;
+        let mut i = 0;
+        while i < w.foods.len() {
+            let f = &w.foods[i];
+            let (fx, fy) = (f64::from(f.widget_x), f64::from(f.widget_y));
+            if sx < fx + 40.0 && fx < sx && sy < fy + 35.0 && fy < sy && f.kind != 2 && f.delay == 0
+            {
+                let food = w.foods.remove(i);
+                self.feed_breeder(&food, w);
+                if self.eat_timer == 0 {
+                    self.eat_timer = 8;
+                }
+                return;
+            }
+            if self.eat_timer == 0
+                && sx < fx + 55.0
+                && fx - 15.0 < sx
+                && sy < fy + 40.0
+                && fy - 5.0 < sy
+                && f.delay == 0
+            {
+                self.eat_timer = 20;
+            }
+            i += 1;
+        }
+    }
+
+    /// Breeder feed (remaster `_feed` + `_breeder_growth`, tank4.md §2.2
+    /// step 4 and §2.3): a star potion counts as level 2.
+    fn feed_breeder(&mut self, food: &Food, w: &mut World<'_>) {
+        let was_hungry = self.looks_hungry();
+        w.play_slurp();
+        self.timer_f8 = 0;
+        w.fed = true;
+        let (gain, cap, growth) = match food.level {
+            0 => (500, 800, 1),
+            1 => (700, 1000, 2),
+            _ => (1100, 1400, 3),
+        };
+        self.hunger = (self.hunger + gain).min(cap);
+        self.growth += growth;
+        if self.growth >= self.growth_needed && self.stage < 2 {
+            self.stage += 1;
+            if self.stage == 1 {
+                // The first baby comes 100..499 calm ticks later.
+                self.coin_timer = 900;
+                self.growth_needed = w.rng.next_range(5) as i32 + 5;
+            } else {
+                self.coin_interval = w.rng.next_range(200) as i32 + 500;
+            }
+            self.growth = 0;
+            self.pulse_timer = 10;
+            if w.sample_ready(0x122, 3) {
+                w.sounds.push(Sound::Grow.into());
+            }
+        }
+        if was_hungry && !self.looks_hungry() {
+            self.start_fade(false);
+        }
+    }
+
+    /// Births (remaster `_breeder_births`, tank4.md §2.2 step 6): from
+    /// stage 1, every `coin_interval` calm ticks a small guppy at
+    /// (ix + 5, iy + 10), in place (6 ctor draws + its shadow).
+    fn breeder_births(&mut self, w: &mut World<'_>) {
+        if self.stage <= 0 {
+            return;
+        }
+        self.coin_timer += 1;
+        if self.coin_timer < self.coin_interval {
+            return;
+        }
+        self.coin_timer = 0;
+        let mut baby = Fish::new(self.widget_x + 5, self.widget_y + 10, w.rng);
+        baby.announces = w.tutorial;
+        w.rng.next_range(5);
+        w.babies.push(baby);
+        // remaster: the birth sample is a placeholder ("punch" → sfx.ogg);
+        // the original's is unknown. BABY, as Prego's births.
+        if w.sample_ready(0x108, 3) {
+            w.sounds.push(Sound::Baby.into());
+        }
+    }
+
+    /// Ultravore coin (remaster `_timed_drop`, tank4.md §3.2 step 6): a
+    /// $2000 chest (kind 7) at (ix + 40, iy + 90) every `coin_interval`
+    /// calm ticks.
+    fn drop_chest(&mut self, w: &mut World<'_>) {
+        self.coin_timer += 1;
+        if self.coin_timer < self.coin_interval {
+            return;
+        }
+        self.coin_timer = 0;
+        w.coins
+            .push(Coin::new(self.widget_x + 40, self.widget_y + 90, 7));
+    }
+
+    /// Ultravore hunt (remaster `_ultra_seek`, tank4.md §3.2 steps 2–4):
+    /// `w.guppies` is the carnivore list here. Returns true while a target
+    /// exists.
+    fn chase_carnivore(&mut self, w: &mut World<'_>) -> bool {
+        let gx = (self.x + 80.0) as i32;
+        let gy = (self.y + 90.0) as i32;
+        let mut best = 100_000_000;
+        let mut target = None;
+        for (i, c) in w.guppies.iter().enumerate() {
+            if c.dead || w.eaten.contains(&i) {
+                continue;
+            }
+            let dx = c.widget_x + 40 - gx;
+            let dy = c.widget_y + 40 - gy;
+            let d = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
+            if d < best {
+                best = d;
+                target = Some(i);
+            }
+        }
+        if self.mode_timer > 2 {
+            let Some(t) = target else { return false };
+            self.mode_timer = 0;
+            let (tx, ty) = (w.guppies[t].widget_x, w.guppies[t].widget_y);
+            self.steer_to_carnivore(gx, gy, tx, ty);
+            if self.anim_frame < 5 {
+                self.anim_frame += 1;
+            }
+        }
+        if target.is_none() {
+            return false;
+        }
+        // Contact (`_ultra_contact`): mouth as floats.
+        let (mx, my) = (self.x + 80.0, self.y + 90.0);
+        for i in 0..w.guppies.len() {
+            let c = &w.guppies[i];
+            if c.dead || w.eaten.contains(&i) {
+                continue;
+            }
+            let (cx, cy) = (f64::from(c.widget_x), f64::from(c.widget_y));
+            if cx - 40.0 < mx && mx < cx + 120.0 && cy < my && my < cy + 80.0 {
+                w.eaten.push(i);
+                // remaster: no sound of its own; the original's eat path is
+                // unknown. The carnivore's (chomp + gore, hunger +900 cap
+                // 1300) is used.
+                self.eat_guppy(w, i);
+                if self.eat_timer == 0 {
+                    self.eat_timer = 8;
+                }
+                return true;
+            }
+            if self.eat_timer == 0
+                && cx - 70.0 < mx
+                && mx < cx + 150.0
+                && cy - 20.0 < my
+                && my < cy + 100.0
+            {
+                self.eat_timer = 20;
+                return true;
+            }
+        }
+        true
+    }
+
+    /// `_ultra_seek` steering bands toward carnivore widget (`tx`, `ty`).
+    fn steer_to_carnivore(&mut self, gx: i32, gy: i32, tx: i32, ty: i32) {
+        let hungry = self.hunger < 301;
+        let (cap, fine) = if hungry { (5.0, 0.05) } else { (4.0, 0.1) };
+        let (dec, inc) = if tx + 44 < gx {
+            (Some(1.5), None)
+        } else if gx < tx + 36 {
+            (None, Some(1.5))
+        } else if tx + 42 < gx {
+            (Some(0.2), None)
+        } else if gx < tx + 38 {
+            (None, Some(0.2))
+        } else if tx + 40 < gx {
+            (Some(fine), None)
+        } else if gx < tx + 40 {
+            (None, Some(fine))
+        } else {
+            (None, None)
+        };
+        if let Some(d) = dec
+            && -cap < self.vx
+        {
+            self.vx -= d;
+        }
+        if let Some(i) = inc
+            && self.vx < cap
+        {
+            self.vx += i;
+        }
+        if hungry {
+            let ty = ty + 40;
+            if ty < gy {
+                if -3.0 < self.vy {
+                    self.vy -= 1.3;
+                }
+            } else if gy < ty && self.vy < 4.0 {
+                self.vy += 1.3;
+            }
+        } else if ty + 43 < gy {
+            if -3.0 < self.vy {
+                self.vy -= 0.8;
+            }
+        } else if gy < ty + 37 {
+            if self.vy < 4.0 {
+                self.vy += 1.3;
+            }
+        } else if ty + 40 < gy {
+            if -3.0 < self.vy {
+                self.vy -= 0.3;
+            }
+        } else if gy < ty + 40 && self.vy < 4.0 {
+            self.vy += 0.5;
+        }
+    }
+
     /// `0x004d6920`: start the hungry (true) or fed (false) colour fade.
     fn start_fade(&mut self, to_hungry: bool) {
         self.fade_to_hungry = to_hungry;
@@ -1043,7 +1370,7 @@ impl Fish {
     fn chase_food(&mut self, w: &mut World<'_>) -> bool {
         let target = self.find_food(w.foods);
         let fx = (self.x + 40.0) as i32;
-        let fy = (self.y + 40.0) as i32;
+        let fy = (self.y + self.seek_y()) as i32;
         let Some(ti) = target else {
             return false;
         };
@@ -1056,8 +1383,18 @@ impl Fish {
                 self.anim_frame += 1;
             }
         }
-        self.eat_check(w);
+        if self.is_breeder() {
+            self.eat_check_breeder(w);
+        } else {
+            self.eat_check(w);
+        }
         true
+    }
+
+    /// The mouth's y offset for the food chase: 45 for a Breeder, else 40
+    /// (remaster `_seek_y_offset`).
+    fn seek_y(&self) -> f64 {
+        if self.is_breeder() { 45.0 } else { 40.0 }
     }
 
     fn steer_to(&mut self, fx: i32, fy: i32, tx: i32, ty: i32) {
@@ -1122,7 +1459,7 @@ impl Fish {
         let mut found = None;
         for (i, f) in foods.iter().enumerate() {
             let dx = (f64::from(f.widget_x + 20) - (self.x + 40.0)) as i32;
-            let dy = (f64::from(f.widget_y + 20) - (self.y + 40.0)) as i32;
+            let dy = (f64::from(f.widget_y + 20) - (self.y + self.seek_y())) as i32;
             let d = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
             if f.edible_by(self.stage, self.hunger) && d < best {
                 best = d;
@@ -1519,9 +1856,15 @@ impl Fish {
             }
             rng.next_range(30);
             rng.next_range(30);
+        } else if self.is_ultravore() {
+            // Stage 6 offsets `125 − r % 120`, `105 − r % 80`
+            // (fish-guppy.md step 10). remaster: draw count not recovered;
+            // three (x, y) pairs assumed.
+            for _ in 0..3 {
+                rng.next_range(120);
+                rng.next_range(80);
+            }
         } else {
-            // (Object type 6 uses a 3-pair %120/%80/%80 pattern; guppies are
-            // type 0 so it never applies here.)
             rng.next_range(60);
             rng.next_range(60);
             rng.next_range(40);
@@ -1585,7 +1928,13 @@ impl DeadFish {
             vx: f.vx,
             vy,
             divisor: f.divisor,
-            kind: f.stage,
+            // A Breeder's corpse is class 10 + stage (tank4.md §2.5); an
+            // Ultravore's is its stage, 6.
+            kind: if f.is_breeder() {
+                10 + f.stage
+            } else {
+                f.stage
+            },
             facing_right: f.vx > 0.0,
             cel: 0,
             turn: 100,
@@ -1670,8 +2019,13 @@ impl DeadFish {
         if self.turn < 1 {
             return false;
         }
-        // Kind 8 (Starcatcher) counts its life below y 365 (starcatcher.md).
-        let floor = if self.kind == 8 { 365.0 } else { 370.0 };
+        // Kind 8 (Starcatcher) counts its life below y 365 (starcatcher.md);
+        // kind 6 (Ultravore) below 300 (tank4.md §3.4).
+        let floor = match self.kind {
+            8 => 365.0,
+            6 => 300.0,
+            _ => 370.0,
+        };
         if self.y > floor || self.life > 105 {
             self.life -= 1;
         }
@@ -1685,9 +2039,14 @@ impl DeadFish {
         }
         self.y += self.vy / self.divisor;
         self.x += self.vx / self.divisor;
-        self.y = self
-            .y
-            .clamp(85.0, if self.kind == 8 { 370.0 } else { 380.0 });
+        self.y = self.y.clamp(
+            85.0,
+            match self.kind {
+                8 => 370.0,
+                6 => 310.0,
+                _ => 380.0,
+            },
+        );
         self.x = self.x.clamp(10.0, 540.0);
         self.widget_x = self.x as i32;
         self.widget_y = self.y as i32;

@@ -6,6 +6,9 @@
 //! does (Bevy blends in linear space, so its tinted/translucent pixels can
 //! differ slightly from these).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use sexy_core::image::Rgba;
 
 use crate::scene::{Cel, Frame, HEIGHT, Sheets, Text, WIDTH};
@@ -38,6 +41,158 @@ pub fn render(frame: &Frame, sheets: &Sheets) -> Rgba {
         }
     }
     out
+}
+
+/// How the HD renderer lays the 640×480 frame out on its canvas.
+pub struct View<'a> {
+    /// Canvas pixels per game pixel (an HD pack's scale; 1 without one).
+    pub scale: u32,
+    /// Game pixels added on each side (widescreen); the frame's x = 0 is
+    /// drawn at canvas x = `extra` × `scale`.
+    pub extra: u32,
+    /// Widescreen variants by sheet id (`hd.rs`, `wide/`), 1120 game pixels
+    /// wide, centred on the 640-wide original.
+    pub wide: &'a HashMap<String, Arc<Rgba>>,
+}
+
+impl View<'_> {
+    pub fn canvas_size(&self) -> (u32, u32) {
+        ((WIDTH + 2 * self.extra) * self.scale, HEIGHT * self.scale)
+    }
+
+    /// Canvas pixel → game pixel (for the mouse).
+    pub fn to_game(&self, cx: f32, cy: f32) -> (i32, i32) {
+        let s = self.scale as f32;
+        (
+            (cx / s).floor() as i32 - self.extra as i32,
+            (cy / s).floor() as i32,
+        )
+    }
+}
+
+/// [`render`] at `view.scale` with widescreen margins: sheets with an HD
+/// image draw from it, others are upscaled nearest-neighbour; a sheet with
+/// a `wide` variant drawn whole at its usual spot is swapped for the wider
+/// art. Presentation only; the 640×480 [`render`] stays the reference.
+pub fn render_view(frame: &Frame, sheets: &Sheets, view: &View) -> Rgba {
+    let (cw, ch) = view.canvas_size();
+    let mut out = Rgba {
+        width: cw,
+        height: ch,
+        pixels: vec![[0, 0, 0, 255]; (cw * ch) as usize],
+    };
+    let mut items: Vec<(f32, Item)> = frame
+        .cels
+        .iter()
+        .map(|c| (c.z, Item::Cel(c)))
+        .chain(frame.texts.iter().map(|t| (t.z, Item::Text(t))))
+        .collect();
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let s = view.scale as i32;
+    let ox = view.extra as i32;
+    for (_, item) in items {
+        match item {
+            Item::Cel(c) => {
+                let Some(sheet) = sheets.get(c.sheet) else {
+                    continue;
+                };
+                let Some((sx, sy, sw, sh)) = sheet.cel_rect(c.col, c.row) else {
+                    continue;
+                };
+                let whole = (sw, sh) == (sheet.image.width, sheet.image.height);
+                if whole
+                    && c.size.is_none()
+                    && !c.mirror
+                    && let Some(w) = view.wide.get(c.sheet)
+                {
+                    let margin = (crate::hd::WIDE_W as i32 - WIDTH as i32) / 2;
+                    let dx = (c.x - margin + ox) * s;
+                    let (ww, wh) = (w.width as i32, w.height as i32);
+                    draw_scaled(
+                        &mut out,
+                        w,
+                        (0, 0, w.width, w.height),
+                        (dx, c.y * s, ww, wh),
+                        c,
+                    );
+                    continue;
+                }
+                let (dw, dh) = c.size.unwrap_or((sw as i32, sh as i32));
+                let dest = ((c.x + ox) * s, c.y * s, dw * s, dh * s);
+                match &sheet.hd {
+                    Some(hd) => {
+                        let k = view.scale;
+                        draw_scaled(&mut out, hd, (sx * k, sy * k, sw * k, sh * k), dest, c);
+                    }
+                    None => draw_scaled(&mut out, &sheet.image, (sx, sy, sw, sh), dest, c),
+                }
+            }
+            Item::Text(t) => {
+                let img = &t.image;
+                let dest = (
+                    (t.x.round() as i32 + ox) * s,
+                    t.y.round() as i32 * s,
+                    img.width as i32 * s,
+                    img.height as i32 * s,
+                );
+                let mut tinted = Cel::new("", 0, 0, 0, 0, 0.0);
+                tinted.tint = t.colour;
+                draw_scaled(&mut out, img, (0, 0, img.width, img.height), dest, &tinted);
+            }
+        }
+    }
+    out
+}
+
+/// Draw `src`'s rect into the `dest` rect (nearest-neighbour when sizes
+/// differ) with `c`'s mirror, tint, alpha and blend mode, clipped.
+fn draw_scaled(
+    out: &mut Rgba,
+    src: &Rgba,
+    (sx, sy, sw, sh): (u32, u32, u32, u32),
+    (dx, dy, dw, dh): (i32, i32, i32, i32),
+    c: &Cel,
+) {
+    if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    if (dw as u32, dh as u32) == (sw, sh)
+        && !c.mirror
+        && !c.additive
+        && c.tint == [255; 3]
+        && c.alpha == 255
+    {
+        blit_rows(out, src, (sx, sy, sw, sh), (dx, dy));
+        return;
+    }
+    let (ow, oh) = (out.width as i32, out.height as i32);
+    let (j0, j1) = ((-dy).max(0), dh.min(oh - dy));
+    let (i0, i1) = ((-dx).max(0), dw.min(ow - dx));
+    if i0 >= i1 || j0 >= j1 {
+        return;
+    }
+    // Source column per destination column, computed once.
+    let cols: Vec<u32> = (i0..i1)
+        .map(|i| {
+            let u = (i as u32 * sw) / dw as u32;
+            sx + if c.mirror { sw - 1 - u } else { u }
+        })
+        .collect();
+    for j in j0..j1 {
+        let v = sy + (j as u32 * sh) / dh as u32;
+        if v >= src.height {
+            continue;
+        }
+        let row = &src.pixels[(v * src.width) as usize..][..src.width as usize];
+        let base = ((dy + j) as u32 * out.width) as usize;
+        for (i, &u) in (i0..i1).zip(&cols) {
+            if u >= src.width {
+                continue;
+            }
+            let d = &mut out.pixels[base + (dx + i) as usize];
+            blend(d, row[u as usize], c.tint, c.alpha, c.additive);
+        }
+    }
 }
 
 /// `DrawImageCel` semantics: an unknown sheet or out-of-range cel draws
@@ -196,6 +351,7 @@ mod tests {
                 image: Arc::new(image),
                 cel: (2, 2),
                 grid: (2, 1),
+                hd: None,
             },
         )])
     }

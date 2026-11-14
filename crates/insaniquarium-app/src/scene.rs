@@ -15,6 +15,7 @@ use std::sync::Arc;
 use insaniquarium_sim::alien::{Alien, DeadAlien, Shot};
 use insaniquarium_sim::board::Dialog;
 use insaniquarium_sim::bonus::BonusScreen;
+use insaniquarium_sim::bonus_round::BonusRound;
 use insaniquarium_sim::fish::FishKind;
 use insaniquarium_sim::game::{Game, Screen};
 use insaniquarium_sim::hatch::Hatch;
@@ -36,7 +37,28 @@ pub const HEIGHT: u32 = 480;
 
 /// Every sheet the tank and hatch screens draw cels from.
 pub const SHEETS: &[&str] = &[
+    "IMAGE_TITLEPAGE",
+    "IMAGE_BONUSBUCKET",
+    "IMAGE_BONUS1",
+    "IMAGE_BONUS2",
+    "IMAGE_BONUS3",
+    "IMAGE_SHELLS",
+    "IMAGE_MONEYBAG",
+    "IMAGE_LOADERBAR",
+    "IMAGE_LOADERBAROVER",
+    "IMAGE_LOADERBARLOADING",
+    "IMAGE_LOADERPLAY",
     "IMAGE_AQUARIUM1",
+    "IMAGE_AQUARIUM2",
+    "IMAGE_AQUARIUM3",
+    "IMAGE_AQUARIUM4",
+    "IMAGE_AQUARIUM5",
+    "IMAGE_AQUARIUM6",
+    "IMAGE_TANKMASK2",
+    "IMAGE_TANKMASK3",
+    "IMAGE_TANKMASK4",
+    "IMAGE_TANKMASK5",
+    "IMAGE_TANKMASK6",
     "IMAGE_SMALLSWIM",
     "IMAGE_SMALLTURN",
     "IMAGE_SMALLEAT",
@@ -110,6 +132,27 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_PEARL",
     "IMAGE_SCL_OSCAR",
     "IMAGE_LASERUPGRADES",
+    // Tank 4 (remaster-port/tank4.md §§1.7, 2.6, 3.5, 4.7).
+    "IMAGE_BREEDER",
+    "IMAGE_HUNGRYBREEDER",
+    "IMAGE_ULTRA",
+    "IMAGE_BILATERUS",
+    "IMAGE_SCL_BREEDER",
+    "IMAGE_SCL_ULTRA",
+    // Tank 5 (remaster-port/tank5-and-bonus.md §2.11).
+    "IMAGE_BOSS",
+    "IMAGE_MINISYLV",
+    "IMAGE_HEALTHBARTUBE",
+    // Pets 10–18 (all in the final battle's tank).
+    "IMAGE_SEYMOUR",
+    "IMAGE_SHRAPNEL",
+    "IMAGE_GUMBO",
+    "IMAGE_BLIP",
+    "IMAGE_RHUBARB",
+    "IMAGE_NIMBUS",
+    "IMAGE_AMP",
+    "IMAGE_GASH",
+    "IMAGE_ANGIE",
 ];
 
 /// A sheet cels are cut from: the image, one cel's size and the grid
@@ -119,6 +162,9 @@ pub struct Sheet {
     pub image: Arc<Rgba>,
     pub cel: (u32, u32),
     pub grid: (u32, u32),
+    /// HD replacement (`hd.rs`), exactly the pack's scale × `image`; only
+    /// the HD renderer (`render::render_view`) uses it.
+    pub hd: Option<Arc<Rgba>>,
 }
 
 impl Sheet {
@@ -161,6 +207,7 @@ pub fn sheets(images: &GameImages, manifest: &Manifest) -> Sheets {
                 | "IMAGE_SMALLDIE"
                 | "IMAGE_FOOD"
                 | "IMAGE_MONEY"
+                | "IMAGE_HUNGRYBREEDER"
         );
         // Sheets whose grid the manifest omits: 17 warp frames, 20 smoke.
         let (cols, rows) = match id {
@@ -183,6 +230,7 @@ pub fn sheets(images: &GameImages, manifest: &Manifest) -> Sheets {
                 image: Arc::new(img.clone()),
                 cel,
                 grid,
+                hd: None,
             },
         );
     }
@@ -319,6 +367,13 @@ pub struct Fonts {
     bonus_shells: Option<(i32, Arc<Rgba>)>,
     /// The Buy button layer (only shown when an offer is active).
     bonus_buy: Option<Arc<Rgba>>,
+    /// Bonus-round labels by (font, text): image and the font's ascent.
+    /// The ending crawl's lines share it.
+    round_labels: HashMap<(RoundFont, String), (Arc<Rgba>, i32)>,
+    /// Cyrax's health bar, `IMAGE_HEALTHBAR` cropped to its width.
+    boss_bar: Option<(i32, Arc<Rgba>)>,
+    /// The ending's solid background.
+    ending_bg: Option<Arc<Rgba>>,
 }
 
 impl Fonts {
@@ -374,6 +429,9 @@ impl Fonts {
             bonus_offer: None,
             bonus_shells: None,
             bonus_buy: None,
+            round_labels: HashMap::new(),
+            boss_bar: None,
+            ending_bg: None,
         }
     }
 
@@ -405,6 +463,9 @@ impl Fonts {
             bonus_offer: None,
             bonus_shells: None,
             bonus_buy: None,
+            round_labels: HashMap::new(),
+            boss_bar: None,
+            ending_bg: None,
         }
     }
 
@@ -431,6 +492,24 @@ impl Fonts {
                 && let Some(imgs) = render_hatch_text(images, fonts, hatch.pet)
             {
                 self.hatch = Some((hatch.pet, imgs.map(Arc::new)));
+            }
+            return;
+        }
+        if let Screen::BonusRound(r) = &game.screen {
+            for (font, text, ..) in round_labels(&r.round) {
+                self.round_label(font, text);
+            }
+            return;
+        }
+        if let Screen::Ending(e) = &game.screen {
+            if self.ending_bg.is_none() {
+                let [r, g, b] = insaniquarium_sim::ending::BACKGROUND;
+                let mut bg = Rgba::new_transparent(WIDTH, HEIGHT);
+                bg.pixels.fill([r, g, b, 255]);
+                self.ending_bg = Some(Arc::new(bg));
+            }
+            for (font, text, ..) in ending_labels(e) {
+                self.round_label(font, text);
             }
             return;
         }
@@ -473,8 +552,23 @@ impl Fonts {
         if self.tank_label.as_ref().is_none_or(|l| l.0 != tl)
             && let Some(f) = &self.font
         {
-            let text = format!("Tank {}-{}", b.tank, b.level);
+            // Tank 5 reads "Final Battle" (remaster, §2.1).
+            let text = if b.tank == 5 {
+                "Final Battle".to_string()
+            } else {
+                format!("Tank {}-{}", b.tank, b.level)
+            };
             self.tank_label = Some((tl, Arc::new(f.render(text.as_bytes()))));
+        }
+        // Cyrax's health bar (§2.11): 127 px wide at full health.
+        if let Some(boss) = &b.boss {
+            let w = boss_bar_width(boss);
+            if self.boss_bar.as_ref().is_none_or(|x| x.0 != w)
+                && let Some(img) = images.get("IMAGE_HEALTHBAR")
+            {
+                let crop = img.crop(0, 0, w.max(1) as u32, img.height);
+                self.boss_bar = Some((w, Arc::new(crop)));
+            }
         }
         let money = b.money;
         if self.money.as_ref().is_none_or(|m| m.0 != money)
@@ -512,6 +606,56 @@ impl Fonts {
             }
             _ => {}
         }
+    }
+
+    /// Render and cache a bonus-round or ending label.
+    fn round_label(&mut self, font: RoundFont, text: String) {
+        let key = (font, text);
+        if self.round_labels.contains_key(&key) {
+            return;
+        }
+        let f = match font {
+            RoundFont::J17 => self.hatch_fonts.as_ref().map(|f| &f[0]),
+            RoundFont::J12 => self.hatch_fonts.as_ref().map(|f| &f[2]),
+            RoundFont::C14 => self.message_fonts.as_ref().map(|f| &f[1]),
+            RoundFont::C14Back => self.message_fonts.as_ref().map(|f| &f[0]),
+            RoundFont::C12o => self.outline12.as_ref(),
+            RoundFont::C12 => self.font.as_ref(),
+        };
+        if let Some(f) = f {
+            let img = f.render(key.1.as_bytes());
+            self.round_labels.insert(key, (Arc::new(img), f.ascent()));
+        }
+    }
+
+    /// The ending crawl (`ending_screen.gd`): the blue screen, then each
+    /// line centred at x 325, its glyph tops at the line's y; body lines
+    /// over a shadow.
+    fn ending_text(&self, e: &insaniquarium_sim::ending::Ending) -> Vec<Text> {
+        let mut out = Vec::new();
+        if let Some(bg) = &self.ending_bg {
+            out.push(Text {
+                image: bg.clone(),
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                colour: [255; 3],
+            });
+        }
+        for (font, text, x, y, colour) in ending_labels(e) {
+            let Some((img, _)) = self.round_labels.get(&(font, text)) else {
+                continue;
+            };
+            let w = img.width as f32 - 8.0;
+            out.push(Text {
+                image: img.clone(),
+                x: x as f32 - w / 2.0 - 4.0,
+                y: y as f32 - 4.0,
+                z: if font == RoundFont::C14Back { 1.0 } else { 1.1 },
+                colour,
+            });
+        }
+        out
     }
 
     fn tank_text(&self, b: &Board) -> Vec<Text> {
@@ -590,6 +734,13 @@ impl Fonts {
                 hud_z(0.5),
                 colour,
             );
+        }
+        if let (Some(boss), Some((_, img))) = (&b.boss, &self.boss_bar)
+            && boss.warp <= 9
+            && boss_bar_width(boss) > 0
+        {
+            let z = boss_z() + 0.01;
+            text(img, (boss.widget_x + 10) as f32, (boss.widget_y + 157) as f32, z, [255; 3]);
         }
         if b.message.drawn()
             && let Some((_, img)) = &self.message
@@ -754,6 +905,24 @@ impl Fonts {
         }
     }
 
+    fn bonus_round_text(&self, r: &BonusRound) -> Vec<Text> {
+        round_labels(r)
+            .into_iter()
+            .filter_map(|(font, text, x, y, colour, centred)| {
+                let (img, ascent) = self.round_labels.get(&(font, text))?;
+                let w = img.width as i32 - 8;
+                let x = if centred { x - w / 2 } else { x };
+                Some(Text {
+                    image: img.clone(),
+                    x: (x - 4) as f32,
+                    y: (y - ascent - 4) as f32,
+                    z: if font == RoundFont::C14Back { 9.9 } else { 10.0 },
+                    colour,
+                })
+            })
+            .collect()
+    }
+
     fn bonus_text(&self, bs: &BonusScreen) -> Vec<Text> {
         let at = |image: &Arc<Rgba>, z: f32| Text {
             image: image.clone(),
@@ -835,9 +1004,170 @@ pub fn frame(
             cels: Vec::new(),
             texts: fonts.bonus_text(&b.screen),
         },
+        Screen::BonusRound(b) => Frame {
+            cels: bonus_round_cels(&b.round),
+            texts: fonts.bonus_round_text(&b.round),
+        },
+        Screen::Title { ticks } => Frame {
+            cels: title_cels(*ticks, cursor),
+            texts: Vec::new(),
+        },
+        Screen::Ending(e) => Frame {
+            cels: Vec::new(),
+            texts: fonts.ending_text(e),
+        },
         // Drawn by the app from `menus` (whole-screen layers).
         Screen::Menu(_) | Screen::PreviewEnd => Frame::default(),
     }
+}
+
+/// Fonts the bonus round's labels use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RoundFont {
+    J17,
+    J12,
+    C14,
+    C14Back,
+    C12o,
+    C12,
+}
+
+/// The ending's visible lines: font, text, centre x, glyph-top y, colour
+/// (`ending_screen.gd` `_draw`; body lines get a ContinuumBold14outback
+/// shadow in (0, 25, 102)).
+fn ending_labels(
+    e: &insaniquarium_sim::ending::Ending,
+) -> Vec<(RoundFont, String, i32, i32, [u8; 3])> {
+    use insaniquarium_sim::ending::LineKind as K;
+    const BODY: [u8; 3] = [215, 255, 255];
+    const GOLD: [u8; 3] = [255, 199, 0];
+    let mut v = Vec::new();
+    for (text, kind, y) in e.visible() {
+        let y = y as i32;
+        match kind {
+            K::Heading => v.push((RoundFont::J17, text.to_string(), 325, y, GOLD)),
+            K::Accent | K::Role => v.push((RoundFont::J12, text.to_string(), 325, y, GOLD)),
+            K::Body | K::Cast | K::Name => {
+                v.push((RoundFont::C14Back, text.to_string(), 325, y, [0, 25, 102]));
+                v.push((RoundFont::C14, text.to_string(), 325, y, BODY));
+            }
+        }
+    }
+    v
+}
+
+/// Cyrax's health bar width: `clamp(trunc(127·hp/hp0), 0, 127)`.
+fn boss_bar_width(a: &Alien) -> i32 {
+    ((127.0 * a.health / a.max_health) as i32).clamp(0, 127)
+}
+
+/// Cyrax's z: behind the minis and the other aliens (remaster draws him
+/// first).
+fn boss_z() -> f32 {
+    2.45
+}
+
+/// The bonus round's labels (`tank5-and-bonus.md` §1.6): font, text,
+/// x (left, or centre when `centred`), baseline y, colour.
+fn round_labels(r: &BonusRound) -> Vec<(RoundFont, String, i32, i32, [u8; 3], bool)> {
+    use RoundFont::*;
+    const WHITE: [u8; 3] = [255; 3];
+    let sub = "Collect as many shells as you can!".to_string();
+    let mut v = vec![
+        (C12, "Bonus Round".into(), 15, 454, WHITE, false),
+        (J17, "BONUS ROUND".into(), 320, 209, [255, 255, 0], true),
+        (C14Back, sub.clone(), 320, 240, [0, 38, 0], true),
+        (C14, sub, 320, 240, [180, 250, 90], true),
+    ];
+    let slide = if r.tick < 16 { 520 * (16 - r.tick as i32) / 16 } else { 0 };
+    for (i, n) in [1, 2, 5, 10, 20].into_iter().enumerate() {
+        v.push((J12, n.to_string(), 179 + 60 * i as i32 + 16 + slide, 318, WHITE, true));
+    }
+    if r.tick >= 150 {
+        v.push((J17, r.shells.to_string(), 321, 394, [240, 163, 59], true));
+    }
+    let left = r.seconds_left();
+    v.push((C12o, format!("Time Remaining: {}:{:02}", left / 60, left % 60), 461, 458, WHITE, false));
+    v
+}
+
+/// The bonus round board: the tank's backdrop and bar, the bucket, the
+/// legend, the falling shells and the 3-2-1 countdown.
+fn bonus_round_cels(r: &BonusRound) -> Vec<Cel> {
+    use insaniquarium_sim::bonus_round::COUNTDOWN;
+    let mut cels = vec![
+        Cel::new(backdrop_images(r.tank).0, 0, 0, 0, 0, 0.0),
+        Cel::new("IMAGE_MENUBAR", 0, 0, 0, 0, hud_z(-0.1)),
+    ];
+    let t = r.tick as i32;
+    if t >= 130 {
+        let rise = if t < 150 { 176 * (150 - t) / 20 } else { 0 };
+        cels.push(Cel::new("IMAGE_BONUSBUCKET", 0, 0, 321 - 61, 349 + rise - 88, 1.0));
+    }
+    let slide = if t < 16 { 520 * (16 - t) / 16 } else { 0 };
+    for i in 0..5 {
+        let cx = 179 + 60 * i + 16 + slide;
+        if i < 4 {
+            cels.push(Cel::new("IMAGE_SHELLS", 0, i, cx - 16, 281 - 16, 1.1));
+        } else {
+            cels.push(bag_cel(cx, 281, 1.1));
+        }
+    }
+    for c in &r.coins {
+        let z = 2.0 + c.iy as f32 / 1000.0;
+        match c.kind {
+            7 => cels.push(bag_cel(c.ix + 16, c.iy + 16, z)),
+            k => {
+                let row = match k {
+                    1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    _ => 3,
+                };
+                cels.push(Cel::new("IMAGE_SHELLS", (c.anim / 2) % 20, row, c.ix, c.iy, z));
+            }
+        }
+    }
+    if r.tick < COUNTDOWN {
+        let step = (t / 54).min(2);
+        let ph = t - 54 * step;
+        let a = ((54 - ph) as f32 / 20.0).min(1.0) * ((ph + 4) as f32 / 8.0).min(1.0);
+        let (sheet, w) = [("IMAGE_BONUS3", 87), ("IMAGE_BONUS2", 94), ("IMAGE_BONUS1", 59)][step as usize];
+        cels.push(Cel::new(sheet, 0, 0, 316 - w / 2, 148 - 56, 9.0).alpha((a * 255.0) as i32));
+    }
+    cels
+}
+
+/// The money bag (36×44) drawn 32 high, centred on (cx, cy).
+fn bag_cel(cx: i32, cy: i32, z: f32) -> Cel {
+    let mut c = Cel::new("IMAGE_MONEYBAG", 0, 0, cx - 13, cy - 16, z);
+    c.size = Some((26, 32));
+    c
+}
+
+/// The title screen (remaster port): the title page, then the loader bar
+/// at (180, 415) filling pink over the blue with "Loading…", and once full
+/// "Click here to play!" over the blue bar (pink while hovered).
+fn title_cels(ticks: u32, cursor: Option<(i32, i32)>) -> Vec<Cel> {
+    use insaniquarium_sim::game::{TITLE_LOAD_TICKS, TITLE_PLAY_RECT};
+    let (x, y, w, h) = TITLE_PLAY_RECT;
+    let mut cels = vec![Cel::new("IMAGE_TITLEPAGE", 0, 0, 0, 0, 0.0)];
+    if ticks >= TITLE_LOAD_TICKS {
+        let hover = cursor.is_some_and(|(cx, cy)| (x..x + w).contains(&cx) && (y..y + h).contains(&cy));
+        let bar = if hover { "IMAGE_LOADERBAROVER" } else { "IMAGE_LOADERBAR" };
+        cels.push(Cel::new(bar, 0, 0, x, y, 1.0));
+        cels.push(Cel::new("IMAGE_LOADERPLAY", 0, 0, x, y, 2.0));
+    } else {
+        cels.push(Cel::new("IMAGE_LOADERBAR", 0, 0, x, y, 1.0));
+        let filled = w * ticks as i32 / TITLE_LOAD_TICKS as i32;
+        if filled > 0 {
+            let mut over = Cel::new("IMAGE_LOADERBAROVER", 0, 0, x, y, 1.5);
+            over.size = Some((filled, h));
+            cels.push(over);
+        }
+        cels.push(Cel::new("IMAGE_LOADERBARLOADING", 0, 0, x + 47, y + 1, 2.0));
+    }
+    cels
 }
 
 /// Guppy sheet, cel, row and mirroring (fish-guppy.md#animation-and-drawing).
@@ -873,6 +1203,82 @@ fn guppy_cel_as(f: &Fish, hungry: bool) -> (&'static str, i32, i32, bool) {
         _ => f.vx > 0.0 || (f.vx == 0.0 && f.facing > 0.0),
     };
     (sheet, f.cel, row, mirror)
+}
+
+/// A fish's mirroring: by the turn direction while turning, else by vx
+/// (facing when vx is 0). Art faces left.
+fn fish_mirror(f: &Fish) -> bool {
+    match f.turn_timer {
+        t if t > 0 => true,
+        t if t < 0 => false,
+        _ => f.vx > 0.0 || (f.vx == 0.0 && f.facing > 0.0),
+    }
+}
+
+/// A Breeder's sheet and row (tank4.md §2.6, remaster `breeder_sprite`):
+/// rows 3s / 3s + 1 / 3s + 2 swim / turn / "eating" (the 10 ticks after a
+/// stage-up); hungry "eating" is row 9 + s of the hungry sheet.
+/// remaster: the third row may be the original's birth pose; unverified.
+fn breeder_cel(f: &Fish, hungry: bool) -> (&'static str, i32, Option<[u8; 3]>) {
+    let s = f.stage.clamp(0, 2);
+    let posing = f.pulse_timer > 0 || f.timer_108 > 100;
+    let sheet = if hungry {
+        "IMAGE_HUNGRYBREEDER"
+    } else {
+        "IMAGE_BREEDER"
+    };
+    let row = if f.turn_timer != 0 {
+        3 * s + 1
+    } else if posing {
+        if hungry { 9 + s } else { 3 * s + 2 }
+    } else {
+        3 * s
+    };
+    (sheet, row, None)
+}
+
+/// An Ultravore's row (tank4.md §3.5): 2 turning, 1 eating, else 0. No
+/// hungry art: tinted (250, 215, 95) while hungry (remaster; the
+/// original's look is unknown).
+fn ultravore_cel(f: &Fish, hungry: bool) -> (&'static str, i32, Option<[u8; 3]>) {
+    let row = if f.turn_timer != 0 {
+        2
+    } else if f.eat_timer > 0 || f.timer_108 > 100 {
+        1
+    } else {
+        0
+    };
+    ("IMAGE_ULTRA", row, hungry.then_some([250, 215, 95]))
+}
+
+/// The Bilaterus (tank4.md §4.7): back to front `head_b` (row 0), bones 5
+/// → 0 (row 6), `head_a` (row 3); heads one row down while hit. Column 9
+/// facing right, else 0; never mirrored. remaster: the original's cels
+/// and animation are not recovered.
+fn bilaterus_cels(b: &insaniquarium_sim::bilaterus::Bilaterus, z: f32, cels: &mut Vec<Cel>) {
+    use insaniquarium_sim::bilaterus::Part;
+    let mut parts: Vec<(&Part, i32)> = Vec::new();
+    if let Some(h) = &b.head_b {
+        parts.push((h, 0));
+    }
+    for bone in b.bones.iter().rev() {
+        parts.push((bone, 6));
+    }
+    if let Some(h) = &b.head_a {
+        parts.push((h, 3));
+    }
+    for (k, (p, row)) in parts.into_iter().enumerate() {
+        let row = row + i32::from(row != 6 && p.hit_cd > 0);
+        let col = if p.face > 0.0 { 9 } else { 0 };
+        cels.push(Cel::new(
+            "IMAGE_BILATERUS",
+            col,
+            row,
+            p.widget_x,
+            p.widget_y,
+            z + k as f32 * 0.0001,
+        ));
+    }
 }
 
 /// Shop buttons, help arrows and money flash (shop-bar.md#button-art).
@@ -924,6 +1330,24 @@ fn shop_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool, cels: &mut Vec<C
                     0,
                     bx + 8,
                     by + 3,
+                    hud_z(0.1),
+                )),
+                // Breeder and Ultravore: `IMAGE_SCL_BREEDER` at (8, 2),
+                // `IMAGE_SCL_ULTRA` at (10, 2), animated (shop-bar.md#button-art).
+                Slot::Breeder => cels.push(Cel::new(
+                    "IMAGE_SCL_BREEDER",
+                    (b.level_ticks / 2) % 10,
+                    0,
+                    bx + 8,
+                    by + 2,
+                    hud_z(0.1),
+                )),
+                Slot::Ultravore => cels.push(Cel::new(
+                    "IMAGE_SCL_ULTRA",
+                    (b.level_ticks / 2) % 10,
+                    0,
+                    bx + 10,
+                    by + 2,
                     hud_z(0.1),
                 )),
                 // Weapon: the next laser (col = laser − 2), MAX at 12.
@@ -1026,6 +1450,13 @@ fn shadow_cels(b: &Board, cels: &mut Vec<Cel>) {
             moving(a.widget_x, a.widget_y, true);
         }
     }
+    // Tank 4: Breeders type 0, Ultravores type 2 (at ix + 40).
+    for f in &b.breeders {
+        moving(f.widget_x, f.widget_y, false);
+    }
+    for f in &b.ultravores {
+        moving(f.widget_x, f.widget_y, true);
+    }
     // Type 1 (Stinky): fixed floor y, unstretched. Niko has none.
     for p in b.pets.iter().filter(|p| p.id != NIKO) {
         let dark = (p.widget_y - 50) / 2;
@@ -1085,6 +1516,28 @@ fn fish_pet_cel(f: &Fish, z: f32) -> Cel {
         FishKind::Wadsworth => ("IMAGE_WADSWORTH", f.cel, i32::from(f.turn_timer != 0)),
         FishKind::Brinkley => ("IMAGE_BRINKLEY", f.cel, i32::from(f.turn_timer != 0)),
         FishKind::Nostradamus => ("IMAGE_NOSTRADAMUS", f.cel, i32::from(f.turn_timer != 0)),
+        // remaster: pets 10–18 were drawn as Vert; a guess at their sheets'
+        // layout: row 0 swim, row 1 turn (their ability rows aren't drawn).
+        k @ (FishKind::Seymour
+        | FishKind::Shrapnel
+        | FishKind::Gumbo
+        | FishKind::Blip
+        | FishKind::Nimbus
+        | FishKind::Amp
+        | FishKind::Gash
+        | FishKind::Angie) => {
+            let sheet = match k {
+                FishKind::Seymour => "IMAGE_SEYMOUR",
+                FishKind::Shrapnel => "IMAGE_SHRAPNEL",
+                FishKind::Gumbo => "IMAGE_GUMBO",
+                FishKind::Blip => "IMAGE_BLIP",
+                FishKind::Nimbus => "IMAGE_NIMBUS",
+                FishKind::Amp => "IMAGE_AMP",
+                FishKind::Gash => "IMAGE_GASH",
+                _ => "IMAGE_ANGIE",
+            };
+            (sheet, f.cel, i32::from(f.turn_timer != 0))
+        }
         _ => ("IMAGE_VERT", f.cel, i32::from(f.turn_timer != 0)),
     };
     let mirror = if row == 1 && f.turn_timer != 0 {
@@ -1297,9 +1750,15 @@ fn pet_cels(p: &Pet, z: f32, cels: &mut Vec<Cel>) {
     } else {
         0
     };
+    // remaster: Rhubarb was drawn as Stinky; a guess: his row 0 only.
+    let (sheet, row) = if p.id == insaniquarium_sim::pet::RHUBARB {
+        ("IMAGE_RHUBARB", 0)
+    } else {
+        ("IMAGE_STINKY", row)
+    };
     cels.push(
         Cel::new(
-            "IMAGE_STINKY",
+            sheet,
             p.cel,
             row,
             p.widget_x,
@@ -1318,6 +1777,9 @@ fn alien_sheet(kind: i32) -> &'static str {
         3 => "IMAGE_BALROG",
         4 => "IMAGE_GUS",
         5 => "IMAGE_DESTRUCTOR",
+        // Tank 5 (remaster `ALIEN_SHEET`): the minis and Cyrax.
+        20 => "IMAGE_MINISYLV",
+        21 => "IMAGE_BOSS",
         _ => "IMAGE_SYLV",
     }
 }
@@ -1335,20 +1797,22 @@ fn alien_cels(a: &Alien, z: f32, cels: &mut Vec<Cel>) {
         (0, a.cel, a.vx >= 0.0)
     };
     let base = Cel::new(alien_sheet(a.kind), col, row, a.widget_x, a.widget_y, z).mirror(mirror);
+    let size = a.size();
     if a.warp > 0 {
         if a.warp > 9 {
             return;
         }
-        let s = (160.0 * a.warp as f32 / 10.0) as i32;
+        let s = (size as f32 * a.warp as f32 / 10.0) as i32;
         let mut c = base;
         c.x += s / 2;
         c.y += s / 2;
-        c.size = Some((160 - s, 160 - s));
+        c.size = Some((size - s, size - s));
         cels.push(c);
         return;
     }
     cels.push(base.clone());
-    if a.cooldown > 0 && a.kind != 4 {
+    // A mini has no hit flash (remaster §2.11).
+    if a.cooldown > 0 && !matches!(a.kind, 4 | 20) {
         cels.push(
             Cel {
                 z: z + 0.0001,
@@ -1656,7 +2120,8 @@ const DIALOG_POS: (f32, f32) = (143.0, 142.0);
 /// `Board::DrawBackdrop` (`board.md#backdrop`): the tank image, the wave
 /// strip, the three light bands and the foreground cut-out over them.
 fn backdrop_cels(b: &Board, cels: &mut Vec<Cel>) {
-    cels.push(Cel::new("IMAGE_AQUARIUM1", 0, 0, 0, 0, 0.0));
+    let (aquarium, mask) = backdrop_images(b.tank);
+    cels.push(Cel::new(aquarium, 0, 0, 0, 0, 0.0));
     // Wave strip at y = 88, additive: side, two centres, mirrored side.
     // The cel comes from IMAGE_WAVE's animation (rows 12, ping-pong,
     // framedelay 4, begindelay 6) at the level tick.
@@ -1698,7 +2163,19 @@ fn backdrop_cels(b: &Board, cels: &mut Vec<Cel>) {
             );
         }
     }
-    cels.push(Cel::new("IMAGE_TANKMASK1", 0, 0, 0, 365, 0.03));
+    cels.push(Cel::new(mask, 0, 0, 0, 365, 0.03));
+}
+
+/// The backdrop `+0x3e8` SetupShop picks per tank (`0x00541200`): tanks
+/// 1, 2 → 1, 2; 3 → 4; 4 → 5; 5 → 6 (as the sim's Niko uses it). `static`.
+pub fn backdrop_images(tank: i32) -> (&'static str, &'static str) {
+    match tank {
+        2 => ("IMAGE_AQUARIUM2", "IMAGE_TANKMASK2"),
+        3 => ("IMAGE_AQUARIUM4", "IMAGE_TANKMASK4"),
+        4 => ("IMAGE_AQUARIUM5", "IMAGE_TANKMASK5"),
+        5 => ("IMAGE_AQUARIUM6", "IMAGE_TANKMASK6"),
+        _ => ("IMAGE_AQUARIUM1", "IMAGE_TANKMASK1"),
+    }
 }
 
 /// The tank: back to front as in `Board::RebuildZOrder` (board.md).
@@ -1711,11 +2188,19 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
     // Dead fish (`fish-guppy.md#dead-fish`): IMAGE_SMALLDIE, row = stage
     // (stages above 2 shift down one), sinking (90 − life)/2 as it fades.
     for (i, d) in b.dead_fish.iter().enumerate() {
-        let row = if d.kind > 2 { d.kind - 1 } else { d.kind };
+        // Tank 4 corpses (tank4.md §§2.6, 3.5): an Ultravore (kind 6) is
+        // row 3 of its sheet, a Breeder (10 + stage) row 3s + 2 of the
+        // hungry sheet.
+        let (sheet, row) = match d.kind {
+            6 => ("IMAGE_ULTRA", 3),
+            10..=12 => ("IMAGE_HUNGRYBREEDER", 3 * (d.kind - 10) + 2),
+            k if k > 2 => ("IMAGE_SMALLDIE", k - 1),
+            k => ("IMAGE_SMALLDIE", k),
+        };
         let sink = if d.life < 90 { (90 - d.life) / 2 } else { 0 };
         cels.push(
             Cel::new(
-                "IMAGE_SMALLDIE",
+                sheet,
                 d.cel,
                 row,
                 d.widget_x,
@@ -1794,8 +2279,51 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             );
         }
     }
+    // Ultravores (`+0xd4`), then Breeders (`+0xc0`), after the carnivores.
+    let n = b.guppies.len() + b.carnivores.len();
+    for (i, f) in b.ultravores.iter().chain(&b.breeders).enumerate() {
+        let z = 2.0 + (n + i) as f32 * 0.001;
+        let cel = |hungry: bool| {
+            let (sheet, row, tint) = if f.is_ultravore() {
+                ultravore_cel(f, hungry)
+            } else {
+                breeder_cel(f, hungry)
+            };
+            let mut c =
+                Cel::new(sheet, f.cel, row, f.widget_x, f.widget_y, z).mirror(fish_mirror(f));
+            if let Some(t) = tint {
+                c = c.tint(t);
+            }
+            c
+        };
+        cels.push(cel(f.looks_hungry()));
+        if f.fade > 0 {
+            let mut c = cel(true).alpha(f.fade.clamp(0, 5) * 255 / 5);
+            c.z += 0.0005;
+            cels.push(c);
+        }
+    }
+    // Cyrax (tank 5) and his health bar's tube; the bar itself is a text
+    // layer (`Fonts::tank_text`).
+    if let Some(boss) = &b.boss {
+        alien_cels(boss, boss_z(), &mut cels);
+        if boss.warp <= 9 {
+            cels.push(Cel::new(
+                "IMAGE_HEALTHBARTUBE",
+                0,
+                0,
+                boss.widget_x + 10,
+                boss.widget_y + 157,
+                boss_z() + 0.02,
+            ));
+        }
+    }
     for (i, a) in b.aliens.iter().enumerate() {
         alien_cels(a, 2.5 + i as f32 * 0.001, &mut cels);
+    }
+    // Bilateruses (`+0xf4`) after the aliens.
+    for (i, bil) in b.bilaterus.iter().enumerate() {
+        bilaterus_cels(bil, 2.6 + i as f32 * 0.01, &mut cels);
     }
     for (i, p) in b.pets.iter().enumerate() {
         pet_cels(p, 2.7 + i as f32 * 0.001, &mut cels);
@@ -1878,6 +2406,8 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
         .guppies
         .iter()
         .chain(&b.carnivores)
+        .chain(&b.ultravores)
+        .chain(&b.breeders)
         .filter(|f| f.missile.is_some())
     {
         cels.push(
@@ -1892,6 +2422,13 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             .additive(),
         );
     }
+    // Tank 5: the crosshair over a pet a missile homes on.
+    for &(_, pid) in &b.pet_targets {
+        if let Some((x, y)) = b.pet_position(pid) {
+            let col = (b.level_ticks % 20) / 4;
+            cels.push(Cel::new("IMAGE_CROSSHAIR", col, 0, x, y, 2.79).additive());
+        }
+    }
     for (i, s) in b.shots.iter().enumerate() {
         shot_cels(s, b.laser, 2.8 + i as f32 * 0.001, &mut cels);
     }
@@ -1903,6 +2440,8 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             2 | 9 => 1,
             3 | 10 => 2,
             4 | 5 | 11 | 12 => 3,
+            // The Ultravore's treasure chest (tank4.md §3.2).
+            7 | 14 => 4,
             _ => continue,
         };
         cels.push(Cel::new(
@@ -1980,6 +2519,17 @@ fn pet_text(pet: i32) -> (&'static str, &'static [&'static str]) {
         4 => (
             "ZORF the Sea Horse",
             &["ZORF gives you a hand in", "keeping your fish fed."],
+        ),
+        // The final battle's reward (hatch-screen.md: the original also
+        // writes "You have been awarded 5000 shells for defeating the
+        // Final Boss!", not drawn here yet).
+        19 => (
+            "PRESTO the Tadpole",
+            &[
+                "PRESTO has the ability to",
+                "metamorph into any of",
+                "your other pets.",
+            ],
         ),
         _ => ("", &[]),
     }
@@ -2363,6 +2913,7 @@ fn pet_sheet(pet: i32) -> Option<&'static str> {
         2 => "IMAGE_ITCHY",
         3 => "IMAGE_PREGO",
         4 => "IMAGE_ZORF",
+        19 => "IMAGE_PRESTO",
         _ => return None,
     })
 }

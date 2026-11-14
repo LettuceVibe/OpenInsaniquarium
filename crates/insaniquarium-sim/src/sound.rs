@@ -51,10 +51,20 @@ pub enum Sound {
     Eel3,
     TapGlass,
     Treasure,
+    /// The bag on a bonus round.
+    BonusCollect,
     Sfx,
     Guffaw,
     Missle,
     Interfer,
+    /// The Bilaterus's rattle (spawn and head swap; remaster tank 4).
+    Rattle,
+    /// After buying an Ultravore (shop-bar.md#per-slot-behaviour).
+    SplashBig,
+    /// Cyrax arrives (remaster tank 5; also the hatch screen's boss reveal).
+    EvilLaff,
+    /// A mini (alien kind 20) dies (remaster tank 5).
+    Explosion4,
 }
 
 impl Sound {
@@ -108,10 +118,15 @@ impl Sound {
             Sound::Eel3 => 0x11b,
             Sound::TapGlass => 0x141,
             Sound::Treasure => 0x142,
+            Sound::BonusCollect => 0x10f,
             Sound::Sfx => 0x136,
             Sound::Guffaw => 0x123,
             Sound::Missle => 0x128,
             Sound::Interfer => 0x127,
+            Sound::Rattle => 0x131,
+            Sound::SplashBig => 0x140,
+            Sound::EvilLaff => 0x11c,
+            Sound::Explosion4 => 0x11f,
         }
     }
 
@@ -135,7 +150,8 @@ impl Sound {
             | Sound::Hatch
             | Sound::TapGlass
             | Sound::Guffaw
-            | Sound::Interfer => None,
+            | Sound::Interfer
+            | Sound::EvilLaff => None,
             s => Some(s.sample_id()),
         }
     }
@@ -189,10 +205,15 @@ impl Sound {
             Sound::Eel3 => "SOUND_EEL3",
             Sound::TapGlass => "SOUND_TAPGLASS",
             Sound::Treasure => "SOUND_TREASURE",
+            Sound::BonusCollect => "SOUND_BONUSCOLLECT",
             Sound::Sfx => "SOUND_SFX",
             Sound::Guffaw => "SOUND_GUFFAW",
             Sound::Missle => "SOUND_MISSLE",
             Sound::Interfer => "SOUND_INTERFER",
+            Sound::Rattle => "SOUND_RATTLE",
+            Sound::SplashBig => "SOUND_SPLASHBIG",
+            Sound::EvilLaff => "SOUND_EVILLAFF",
+            Sound::Explosion4 => "SOUND_EXPLOSION4",
         }
     }
 

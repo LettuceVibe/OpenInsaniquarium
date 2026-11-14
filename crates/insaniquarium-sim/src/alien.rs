@@ -102,9 +102,20 @@ impl Alien {
             5 => (1.2, 150.0),
             6 => (3.5, 220.0),
             7 => (0.5, 260.0),
+            // remaster: the final battle's minis and Cyrax (`ALIEN_STATS`
+            // 20 and 21, tank5-and-bonus.md §§2.5–2.6).
+            20 => (0.8, 1.0),
+            21 => (2.0, 5000.0),
             _ => (2.0, 50.0),
         };
         let right = rng.next_u31() & 1 != 0;
+        // remaster: a mini draws its speed divisor between the facing and
+        // the wander mode, (r % 5) / 10 + 0.8.
+        let divisor = if kind == 20 {
+            f64::from(rng.next_range(5)) / 10.0 + 0.8
+        } else {
+            divisor
+        };
         let mode = rng.next_range(10) as i32;
         let mut a = Alien {
             kind,
@@ -115,7 +126,8 @@ impl Alien {
             vy: 0.0,
             tvx: 0.0,
             tvy: 0.0,
-            eat_delay: 100,
+            // remaster: a mini can't eat for 40 ticks or be shot for 30.
+            eat_delay: if kind == 20 { 40 } else { 100 },
             anim: 0,
             turn: 0,
             cel: 1,
@@ -126,7 +138,7 @@ impl Alien {
             reroll: 20,
             health,
             max_health: health,
-            cooldown: 0,
+            cooldown: if kind == 20 { 30 } else { 0 },
             fire_timer: 0,
             fire_interval: 75,
             fire_anim: 0,
@@ -247,21 +259,7 @@ impl Alien {
                 }
             }
         }
-        // Explicit compares in the original's order (§3 step 4).
-        #[allow(clippy::manual_clamp)]
-        if self.x < MIN_X {
-            self.x = MIN_X;
-        }
-        if self.x > MAX_X {
-            self.x = MAX_X;
-        }
-        #[allow(clippy::manual_clamp)]
-        if self.y < MIN_Y {
-            self.y = MIN_Y;
-        }
-        if self.y > MAX_Y {
-            self.y = MAX_Y;
-        }
+        self.clamp();
         // Kind 6 vx manipulation (`0x004fd560` lines 172–205): keyed on
         // cel%5 when fire_anim==0 (normal swim), or clamped to [-0.1, 0.1]
         // when fire_anim>0 (slow loop / pre-fire).
@@ -474,7 +472,74 @@ impl Alien {
     }
 
     fn centre(&self) -> (i32, i32) {
-        (self.widget_x + 80, self.widget_y + 80)
+        let h = self.size() / 2;
+        (self.widget_x + h, self.widget_y + h)
+    }
+
+    /// Widget size: 160, or 80 for a mini (kind 20, remaster).
+    pub fn size(&self) -> i32 {
+        if self.kind == 20 { 80 } else { 160 }
+    }
+
+    /// The clamp box (§3 step 4); a mini's is the 80-px fish box
+    /// (remaster: x 10..540, y 95..370).
+    fn clamp(&mut self) {
+        let (min_x, max_x, min_y, max_y) = if self.kind == 20 {
+            (10.0, 540.0, 95.0, 370.0)
+        } else {
+            (MIN_X, MAX_X, MIN_Y, MAX_Y)
+        };
+        // Explicit compares in the original's order (§3 step 4).
+        #[allow(clippy::manual_clamp)]
+        if self.x < min_x {
+            self.x = min_x;
+        }
+        if self.x > max_x {
+            self.x = max_x;
+        }
+        #[allow(clippy::manual_clamp)]
+        if self.y < min_y {
+            self.y = min_y;
+        }
+        if self.y > max_y {
+            self.y = max_y;
+        }
+    }
+
+    /// The warp-in freeze shared by every alien's update: `None` while
+    /// frozen (the rest of the update is skipped), else the lunge to add
+    /// to this tick's x step.
+    pub fn warp_step(&mut self) -> Option<f64> {
+        let mut lunge = 0.0;
+        if self.warp != 0 {
+            if self.warp <= 10 {
+                lunge = if self.vx >= 0.0 { 3.0 } else { -3.0 };
+            }
+            self.warp -= 1;
+            if self.warp > 8 {
+                return None;
+            }
+        }
+        Some(lunge)
+    }
+
+    /// Cyrax's update after his summons (remaster `update_alien` for type
+    /// 21, tank5-and-bonus.md §2.5): he only wanders, then the clamp, the
+    /// move, the timers and the animation. No prey, no attack.
+    pub fn boss_tail(&mut self, lunge: f64, rng: &mut MtRand) {
+        self.wander(rng);
+        self.clamp();
+        self.x = self.x + self.vx / self.divisor + lunge;
+        self.y += self.vy / self.divisor;
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+        if self.eat_delay > 0 {
+            self.eat_delay -= 1;
+        }
+        self.widget_x = self.x as i32;
+        self.widget_y = self.y as i32;
+        self.animate();
     }
 
     /// `0x004e8b60`: nearest guppy by widget centre.
@@ -491,8 +556,9 @@ impl Alien {
                 continue;
             }
             let g = guppies[i];
-            let dx = cx - (g.widget_x + 40);
-            let dy = cy - (g.widget_y + 40);
+            let h = g.size() / 2;
+            let dx = cx - (g.widget_x + h);
+            let dy = cy - (g.widget_y + h);
             let d = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
             if d < best {
                 best = d;
@@ -505,18 +571,19 @@ impl Alien {
     /// `0x004ed460`, default branch.
     fn steer(&mut self, t: &Fish) {
         let (tx, ty) = (f64::from(t.widget_x + 40), f64::from(t.widget_y + 40));
-        if self.x + 80.0 > tx {
+        let half = f64::from(self.size() / 2);
+        if self.x + half > tx {
             if self.vx > -1.8 {
                 self.vx -= 0.1;
             }
-        } else if self.x + 80.0 < tx && self.vx < 1.8 {
+        } else if self.x + half < tx && self.vx < 1.8 {
             self.vx += 0.1;
         }
-        if self.y + 80.0 > ty {
+        if self.y + half > ty {
             if self.vy > -1.8 {
                 self.vy -= 0.1;
             }
-        } else if self.y + 80.0 < ty && self.vy < 1.8 {
+        } else if self.y + half < ty && self.vy < 1.8 {
             self.vy += 0.1;
         }
     }
@@ -525,10 +592,20 @@ impl Alien {
     fn eat_test(&self, guppies: &[&Fish], hidden: &[bool], prefer: Option<usize>) -> Option<usize> {
         let (cx, cy) = self.centre();
         let open = |i: usize| hidden.get(i) != Some(&true);
+        // An Ultravore (160 px) is centred at + 80, box 70 × 85
+        // (alien-kind7.md, remaster-port/tank4.md §3.3).
         let inside = |g: &Fish| {
-            let dx = cx - (g.widget_x + 40);
-            let dy = cy - (g.widget_y + 40);
-            dx.abs() < 45 && dy.abs() < 65
+            let h = g.size() / 2;
+            let dx = cx - (g.widget_x + h);
+            let dy = cy - (g.widget_y + h);
+            if g.is_ultravore() {
+                dx.abs() < 70 && dy.abs() < 85
+            } else if self.kind == 20 {
+                // remaster: a mini's box is ±30 × ±30.
+                dx.abs() < 30 && dy.abs() < 30
+            } else {
+                dx.abs() < 45 && dy.abs() < 65
+            }
         };
         prefer
             .filter(|&p| p < guppies.len() && open(p) && inside(guppies[p]))
@@ -638,7 +715,7 @@ impl Alien {
             let inc = if self.vx < -8.0 || self.vx > 8.0 { 2 } else { 1 };
             self.anim = (self.anim + inc) % 80;
             self.cel = self.anim / 8;
-        } else if matches!(self.kind, 5 | 7) || (-1.6..=1.6).contains(&self.vx) {
+        } else if matches!(self.kind, 5 | 7 | 21) || (-1.6..=1.6).contains(&self.vx) {
             self.anim += 1;
             if self.anim > 19 {
                 self.anim = 0;
@@ -679,8 +756,9 @@ impl Alien {
     /// The widget rect test (`Widget` slot 68 @ `0x0046e800`): the 160×160
     /// widget contains the point (integer, half-open).
     pub fn contains(&self, x: i32, y: i32) -> bool {
-        (self.widget_x..self.widget_x + 160).contains(&x)
-            && (self.widget_y..self.widget_y + 160).contains(&y)
+        let s = self.size();
+        (self.widget_x..self.widget_x + s).contains(&x)
+            && (self.widget_y..self.widget_y + s).contains(&y)
     }
 
     /// `Alien::Hit(cx, cy)` (`0x004fa6f0`): returns `Some(killed)` if hit.
@@ -693,7 +771,10 @@ impl Alien {
         rng: &mut MtRand,
     ) -> Option<bool> {
         let (cx, cy) = (f64::from(cx), f64::from(cy));
-        if !(self.x < cx && cx < self.x + 160.0 && self.y < cy && cy < self.y + 160.0) {
+        // remaster: every alien's hit box is 160 there, a mini's too; the
+        // port uses a mini's drawn 80 px.
+        let size = f64::from(self.size());
+        if !(self.x < cx && cx < self.x + size && self.y < cy && cy < self.y + size) {
             return None;
         }
         if self.cooldown > 0 {

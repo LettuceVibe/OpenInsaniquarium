@@ -148,6 +148,37 @@ impl Shop {
                 s.position[Slot::Beetlemuncher as usize] = None;
                 s.position[Slot::Weapon as usize] = None;
             }
+        } else if tank == 4 {
+            // `SetupShop` tank 4 (shop-bar.md#shop-setup, remaster-port/
+            // tank4.md §1.3): no guppy slot; 4-1 unmaps Ultravore and weapon.
+            let mut set = |slot: Slot, pos: usize, price: i32| {
+                s.position[slot as usize] = Some(pos);
+                s.price[slot as usize] = price;
+            };
+            set(Slot::Breeder, 0, 200);
+            set(Slot::FoodQuality, 1, 200);
+            set(Slot::FoodQuantity, 2, 300);
+            set(Slot::Carnivore, 3, 1000);
+            set(Slot::Ultravore, 4, 10000);
+            set(Slot::Weapon, 5, 5000);
+            let egg = match level {
+                1 => 3000,
+                2 => 25000,
+                3 => 50000,
+                4 => 75000,
+                _ => 99999,
+            };
+            set(Slot::EggPiece, 6, egg);
+            if level == 1 {
+                s.position[Slot::Ultravore as usize] = None;
+                s.position[Slot::Weapon as usize] = None;
+            }
+        } else if tank == 5 {
+            // The final battle (remaster `SHOP[5]`, tank5-and-bonus.md
+            // §2.2): only the egg piece, free, in slot 6; hidden until
+            // Cyrax dies.
+            s.position[Slot::EggPiece as usize] = Some(6);
+            s.price[Slot::EggPiece as usize] = 0;
         }
         s
     }

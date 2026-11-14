@@ -313,6 +313,16 @@ impl Fish {
         out
     }
 
+    /// A fish-shaped pet on tank 5 (remaster `_hunger_slot82` false and
+    /// `_fpet_ability` off there, tank5-and-bonus.md §2.8): it only swims,
+    /// no chase and no ability. remaster: every pet uses the plain
+    /// cycle / 2 swim animation here, not its own cycle shape.
+    pub fn update_final_pet(&mut self, rng: &mut MtRand) {
+        self.age += 1;
+        self.swim_and_reroll(rng);
+        self.swim_tail(2, 19, 1);
+    }
+
     fn update_fish_pet_kind(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         let aliens = ctx.aliens;
         match self.kind {
@@ -1219,7 +1229,8 @@ impl Fish {
     fn update_gash(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         let mut out = PetFishOut::default();
         self.pre_update();
-        let aliens = !ctx.aliens.is_empty();
+        // An alien or a Bilaterus is in (`0x004da780`).
+        let aliens = !ctx.aliens.is_empty() || !ctx.heads.is_empty();
         let hungry = self.coin_timer > self.coin_interval && !ctx.guppies.is_empty();
         if aliens || hungry {
             self.gash_hunt(ctx, aliens, &mut out);
@@ -1258,6 +1269,15 @@ impl Fish {
         let mut best = 10_000;
         let mut target: Option<(i32, i32)> = None;
         if aliens {
+            // Bilaterus heads first (centre + 40; remaster `_gash_target`).
+            for &(hx, hy) in ctx.heads {
+                let c = (hx + 40, hy + 40);
+                let dd = d(c.0, c.1);
+                if dd < best {
+                    best = dd;
+                    target = Some(c);
+                }
+            }
             for a in ctx.aliens {
                 let c = (a.widget_x.wrapping_add(80), a.widget_y.wrapping_add(80));
                 let dd = d(c.0, c.1);
@@ -1304,6 +1324,17 @@ impl Fish {
             (px - f64::from(cx)).abs() < r && (py - f64::from(cy)).abs() < r
         };
         if aliens {
+            for (i, &(hx, hy)) in ctx.heads.iter().enumerate() {
+                let (cx, cy) = (hx + 40, hy + 40);
+                if close(cx, cy, 20.0) {
+                    out.bite_head = Some(i);
+                    return;
+                }
+                if close(cx, cy, 30.0) && self.eat_timer == 0 {
+                    self.eat_timer = 10;
+                    return;
+                }
+            }
             for (i, a) in ctx.aliens.iter().enumerate() {
                 let (cx, cy) = (a.widget_x.wrapping_add(80), a.widget_y.wrapping_add(80));
                 if close(cx, cy, 20.0) {
@@ -1432,7 +1463,10 @@ impl Fish {
         if self.mode_timer >= 5 {
             self.mode_timer = 0;
             let c = &ctx.corpses[t];
-            let (tx, ty) = (f64::from(c.widget_x + 40), f64::from(c.widget_y + 40));
+            // A kind-6 (Ultravore, 160 px) corpse is aimed at + 80
+            // (pet-angie.md, steering).
+            let h = if c.kind == 6 { 80 } else { 40 };
+            let (tx, ty) = (f64::from(c.widget_x + h), f64::from(c.widget_y + h));
             let mut step_x = |hi: bool, lo: bool, v: f64| -> bool {
                 if hi {
                     if self.vx > -3.0 {
@@ -1473,9 +1507,11 @@ impl Fish {
         // Attack (`0x004fe740`, id 0x12): the first fresh corpse touched.
         let (px, py) = (self.x + 40.0, self.y + 40.0);
         if let Some(i) = ctx.corpses.iter().position(|c| {
+            // remaster: + 80 for an Ultravore corpse (radius 60 there).
+            let (h, r) = if c.kind == 6 { (80, 60.0) } else { (40, 30.0) };
             c.life > 95
-                && (px - f64::from(c.widget_x + 40)).abs() < 30.0
-                && (py - f64::from(c.widget_y + 40)).abs() < 30.0
+                && (px - f64::from(c.widget_x + h)).abs() < r
+                && (py - f64::from(c.widget_y + h)).abs() < r
         }) {
             out.revive = Some(i);
         }
@@ -1658,6 +1694,8 @@ pub struct PetFishOut {
     /// Gash bites alien `i` (3 HP; dies at 0) / swallows guppy `i`.
     pub bite: Option<usize>,
     pub swallow: Option<usize>,
+    /// Gash bites Bilaterus `i`'s leading head (3 HP; tank4.md §4.5).
+    pub bite_head: Option<usize>,
     /// Angie touches corpse `i`: its revival countdown starts.
     pub revive: Option<usize>,
     /// Nimbus tosses coin `i` up to widget y `y` (removed, re-added as
@@ -1698,6 +1736,8 @@ pub struct PetCtx<'a> {
     pub balled: &'a [usize],
     /// Missiles Stanley can shoot down.
     pub missiles: &'a [MissileView],
+    /// Each Bilaterus's leading-head widget position (`+0xf4`), for Gash.
+    pub heads: &'a [(i32, i32)],
 }
 
 /// What Stanley sees of a missile (pet-stanley.md#shooting-down-missiles-0x004e55d0).

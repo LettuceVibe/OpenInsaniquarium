@@ -2,9 +2,12 @@
 //! state advances only via fixed ticks and input events.
 
 pub mod alien;
+pub mod bilaterus;
 pub mod board;
 pub mod bonus;
+pub mod bonus_round;
 pub mod coin;
+pub mod ending;
 pub mod fish;
 pub mod food;
 pub mod game;
