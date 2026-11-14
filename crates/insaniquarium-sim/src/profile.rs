@@ -1,6 +1,7 @@
 //! Adventure progress (the parts of the player profile the game flow needs).
 //! Spec: `docs/re/screens/hatch-screen.md#1-from-the-last-egg-piece-to-the-hatch-screen`.
-//! Session-only for now: TODO(M4) our own save format and the `.dat` importer.
+//! Saved as `key=value` text ([`Profile::to_text`] / [`Profile::parse`]);
+//! TODO(M4): the original's `.dat` importer.
 
 /// Pets in profile order (id = index). Ids 20–23 aren't won from eggs.
 pub const PET_COUNT: usize = 24;
@@ -115,6 +116,58 @@ impl Profile {
         }
     }
 
+    /// The save file's text: `key=value` lines; pet lists are 0/1 strings
+    /// in id order.
+    pub fn to_text(&self) -> String {
+        let bits = |a: &[bool; PET_COUNT]| a.iter().map(|&b| if b { '1' } else { '0' }).collect::<String>();
+        format!(
+            "# OpenInsaniquarium adventure save.\n\
+             tank={}\nlevel={}\npets={}\nshells={}\ntimes_beaten={}\ncompleted={}\n\
+             chosen={}\nbonus_purchases={}\npet_slots={}\n",
+            self.tank,
+            self.level,
+            bits(&self.pets),
+            self.shells,
+            self.times_beaten,
+            self.completed as u8,
+            bits(&self.chosen),
+            self.bonus_purchases,
+            self.pet_slots,
+        )
+    }
+
+    /// Read [`Profile::to_text`]. Unknown or bad lines keep the defaults;
+    /// `None` if there's no valid tank/level (not a save).
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut p = Profile::default();
+        let (mut tank, mut level) = (None, None);
+        let bits = |v: &str, out: &mut [bool; PET_COUNT]| {
+            for (o, c) in out.iter_mut().zip(v.chars()) {
+                *o = c == '1';
+            }
+        };
+        for line in text.lines() {
+            let Some((k, v)) = line.trim().split_once('=') else { continue };
+            let v = v.trim();
+            let int = v.parse::<i32>().ok();
+            match k.trim() {
+                "tank" => tank = int.filter(|t| (1..=6).contains(t)),
+                "level" => level = int.filter(|l| (1..=6).contains(l)),
+                "pets" => bits(v, &mut p.pets),
+                "shells" => p.shells = int.unwrap_or(0).clamp(0, 9_999_999),
+                "times_beaten" => p.times_beaten = int.unwrap_or(0).max(0),
+                "completed" => p.completed = v == "1",
+                "chosen" => bits(v, &mut p.chosen),
+                "bonus_purchases" => p.bonus_purchases = int.unwrap_or(0).max(0),
+                "pet_slots" => p.pet_slots = int.unwrap_or(3).clamp(3, PET_COUNT as i32),
+                _ => {}
+            }
+        }
+        p.tank = tank?;
+        p.level = level?;
+        Some(p)
+    }
+
     /// `App::IsBonusRound` (`0x0054b2a0`), Adventure.
     pub fn is_bonus_round(&self) -> bool {
         self.level == 6
@@ -124,6 +177,21 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_text_round_trips() {
+        let mut p = Profile::default();
+        for l in 1..=5 {
+            p.finish_level(1, l);
+        }
+        p.advance();
+        p.shells = 1234;
+        p.chosen[2] = true;
+        p.bonus_purchases = 2;
+        p.pet_slots = 4;
+        assert_eq!(Profile::parse(&p.to_text()), Some(p));
+        assert_eq!(Profile::parse("junk"), None);
+    }
 
     #[test]
     fn tank_1_awards_and_advance() {

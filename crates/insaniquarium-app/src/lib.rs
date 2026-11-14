@@ -7,6 +7,7 @@ pub mod framediff;
 pub mod hd;
 pub mod menus;
 pub mod render;
+pub mod save;
 pub mod scene;
 pub mod settings;
 pub mod setup;

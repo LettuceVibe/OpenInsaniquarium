@@ -1,6 +1,6 @@
 //! OpenInsaniquarium: the game. Starts at the main menu; Adventure runs
 //! `insaniquarium-sim` at the original's 28 ms tick and draws its state
-//! (tank 1 in v0.1.0; progress lasts for the session).
+//! (progress is saved in `<config dir>/openinsaniquarium/profile.txt`).
 //!
 //! Usage: `cargo run --bin openinsaniquarium -- --data <install> [--level N] [--seed N] [--no-music] [--finish]`
 //! `[--hd-pack <dir>] [--wide] [--music original|remaster]` (HD art pack, `hd.rs`;
@@ -32,6 +32,7 @@ use insaniquarium_app::assets::{ALIEN_SONG, GameImages, TANK1_SONG, load_sound_b
 use insaniquarium_app::hd::{self, HdPack};
 use insaniquarium_app::menus::{self, Btn, Layer, MenuArt};
 use insaniquarium_app::render::{View, render_view};
+use insaniquarium_app::save;
 use insaniquarium_app::scene::{self, Fonts, HATCH_CONTINUE};
 use insaniquarium_app::settings::Settings;
 use insaniquarium_app::song::Song;
@@ -155,15 +156,22 @@ fn main() {
         });
     let mut global = MtRand::new(seed);
     let app_rng = MtRand::new(global.next_u31());
-    // Session-only progress (TODO(M4): profiles and saves). `--level N`
-    // starts at 1-N as if the earlier tank-1 levels were won; 6 means all
-    // of tank 1 (five pets, so the pet screen comes first).
+    // `--level N` starts at 1-N as if the earlier tank-1 levels were won;
+    // 6 means all of tank 1 (five pets, so the pet screen comes first).
+    // Without a dev flag, progress loads from (and saves to) `save::file()`.
+    let dev_start = arg("--level").is_some()
+        || arg("--start").is_some()
+        || args.iter().any(|a| a == "--finish" || a == "--no-save");
+    let save_path = if dev_start { None } else { save::file() };
     let level: i32 = arg("--level").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let mut profile = Profile::default();
+    let mut profile = save_path
+        .as_deref()
+        .and_then(save::load_from)
+        .unwrap_or_default();
     for l in 1..level.clamp(1, 6) {
         profile.finish_level(1, l);
     }
-    if profile.is_bonus_round() {
+    if arg("--level").is_some() && profile.is_bonus_round() {
         // TODO(spec): the bonus round; skip to the next tank.
         profile.advance();
     }
@@ -276,12 +284,13 @@ fn main() {
             path: settings_path,
             dragging: None,
         })
+        .insert_resource(SaveFile(save_path))
         .insert_resource(SoundBytes(sounds))
         .insert_resource(songs)
         .insert_resource(Hud(Fonts::load(&data)))
         .add_systems(Startup, setup)
         .add_systems(Update, (focus, fullscreen, fit, mouse, apply_settings, draw, title).chain())
-        .add_systems(FixedUpdate, (step, play_sounds, play_music).chain())
+        .add_systems(FixedUpdate, (step, autosave, play_sounds, play_music).chain())
         .run();
 }
 
@@ -356,6 +365,27 @@ fn margin_backdrop(game: &Game) -> Option<&'static str> {
         // The ending crawl's blue fills the 640×480 frame only.
         Screen::Ending(_) => None,
         _ => Some(scene::backdrop_images(game.profile.tank).0),
+    }
+}
+
+/// Where Adventure progress is saved (`None`: dev starts don't touch it).
+#[derive(Resource)]
+struct SaveFile(Option<PathBuf>);
+
+/// Save the profile whenever it changes (a level won, a bonus bought,
+/// pets chosen), so leaving or quitting at any point keeps progress.
+fn autosave(sim: Res<Sim>, file: Res<SaveFile>, mut saved: Local<Option<Profile>>) {
+    let Some(path) = file.0.as_deref() else { return };
+    let p = &sim.game.profile;
+    match saved.as_ref() {
+        None => *saved = Some(p.clone()),
+        Some(s) if s == p => {}
+        Some(_) => {
+            if let Err(e) = save::save_to(p, path) {
+                eprintln!("couldn't save progress to {}: {e}", path.display());
+            }
+            *saved = Some(p.clone());
+        }
     }
 }
 
