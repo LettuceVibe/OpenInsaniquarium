@@ -537,7 +537,10 @@ impl Game {
         let s = VirtualScreen::new(&mut self.virtual_tank, rng, day);
         self.screen = Screen::Virtual(Box::new(s));
         self.vt_dirty = true;
+        // remaster: Insaniq2 from order 49 (running into 50), as the
+        // remaster plays; docs/re has the original stop all music here.
         self.music.stop_all();
+        self.music.play(2, 0x36, 1.0);
     }
 
     /// One tick of the Virtual Tank on local day `day`. BACK returns to
@@ -646,7 +649,9 @@ mod tests {
         );
         g.open_virtual(MtRand::new(1), 20_000);
         assert!(matches!(g.screen, Screen::Virtual(_)));
-        assert!(g.music.tracks.iter().all(|t| !t.playing), "silent");
+        // Insaniq2 from order 49 (request (2, 0x36)), as the remaster plays.
+        let main = &g.music.tracks[crate::music::remap(2, 0x36).0 as usize];
+        assert!(main.playing && main.order == 0x31, "virtual tank song");
         g.vt_dirty = false;
         use crate::virtual_screen::VtButton;
         g.step_virtual(&[VtInput::DialogOk], 20_000);

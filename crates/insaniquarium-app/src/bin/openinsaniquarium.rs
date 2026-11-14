@@ -122,7 +122,6 @@ fn main() {
         hd::attach(&mut sheet_map, p);
     }
     let (canvas_w, canvas_h) = layout.view().canvas_size();
-    let layout_hd_or_wide = layout.scale > 1 || layout.extra > 0;
     // Window: the canvas at up to 2× the game's size, shrunk for HD scales above 2.
     let win_k = 2.0_f32.min(layout.scale as f32).max(1.0) / layout.scale as f32;
     let sounds: HashMap<&'static str, Vec<u8>> = ALL_SOUNDS
@@ -203,7 +202,12 @@ fn main() {
     let mut game = if direct {
         Game::new(profile, app_rng, global.clone())
     } else {
-        Game::title(profile)
+        if args.iter().any(|a| a == "--menu") {
+            // Dev: skip the title screen.
+            Game::menu(profile)
+        } else {
+            Game::title(profile)
+        }
     };
     if args.iter().any(|a| a == "--finish") {
         // Dev shortcut: the last egg piece is up and affordable (buy it to
@@ -285,11 +289,14 @@ fn main() {
         })
         .insert_resource(Menus({
             let mut m = MenuArt::load(&data);
-            m.backdrop_below = layout_hd_or_wide;
+            // The selector backdrop is always a cel under the menu layer,
+            // so the mermaid's blink and tail can sit between them.
+            m.backdrop_below = true;
             m
         }))
         .insert_resource(Sheets(sheet_map))
         .insert_resource(layout)
+        .insert_resource(Mermaid::new(MtRand::new(global_seed_for_mermaid())))
         .insert_resource(AutoPets(args.iter().any(|a| a == "--auto-pets")))
         .insert_resource(Sources(images))
         .insert_resource(DumpDir(arg("--dump-frames").map(PathBuf::from).inspect(
@@ -618,7 +625,104 @@ fn save_virtual(sim: &mut Sim) {
     }
 }
 
-fn step(mut sim: ResMut<Sim>, mut exit: MessageWriter<AppExit>, auto_pets: Res<AutoPets>) {
+/// The main menu mermaid's blink and tail flop (`game-selector.md#drawing`):
+/// `IMAGE_MERYLBLINK` at (139, 196) and `IMAGE_MERYLTAIL` at (39, 301),
+/// each an `anim="once"` restarted when its timer runs out. The original
+/// reloads the timers from the app's level stream; here they have their own
+/// stream, so menu time doesn't change a level's RNG.
+#[derive(Resource)]
+struct Mermaid {
+    rng: MtRand,
+    blink_timer: i32,
+    tail_timer: i32,
+    /// Ticks since each animation (re)started.
+    blink_t: i32,
+    tail_t: i32,
+}
+
+fn global_seed_for_mermaid() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.subsec_nanos() | 1)
+}
+
+impl Mermaid {
+    fn new(mut rng: MtRand) -> Self {
+        let blink_timer = (rng.next_u31() % 150 + 100) as i32;
+        let tail_timer = (rng.next_u31() % 500 + 200) as i32;
+        Mermaid {
+            rng,
+            blink_timer,
+            tail_timer,
+            blink_t: i32::MAX / 2,
+            tail_t: i32::MAX / 2,
+        }
+    }
+
+    fn update(&mut self) {
+        self.blink_t = self.blink_t.saturating_add(1);
+        self.tail_t = self.tail_t.saturating_add(1);
+        self.blink_timer -= 1;
+        if self.blink_timer <= 0 {
+            self.blink_t = 0;
+            self.blink_timer = if self.rng.next_u31() % 7 == 0 {
+                (self.rng.next_u31() % 15 + 15) as i32
+            } else {
+                (self.rng.next_u31() % 150 + 100) as i32
+            };
+        }
+        self.tail_timer -= 1;
+        if self.tail_timer <= 0 {
+            self.tail_t = 0;
+            self.tail_timer = (self.rng.next_u31() % 500 + 200) as i32;
+        }
+    }
+
+    fn cels(&self) -> Vec<scene::Cel> {
+        use sexy_core::anim::AnimInfo;
+        use sexy_core::resources::{Anim, AnimType};
+        static BLINK: std::sync::LazyLock<AnimInfo> = std::sync::LazyLock::new(|| {
+            let anim = Anim {
+                kind: AnimType::Once,
+                frame_delay: 1,
+                per_frame_delay: vec![3, 2, 3, 1, 1, 1],
+                frame_map: vec![0, 1, 2, 1, 0, -1],
+                ..Anim::default()
+            };
+            AnimInfo::compute(&anim, 3)
+        });
+        static TAIL: std::sync::LazyLock<AnimInfo> = std::sync::LazyLock::new(|| {
+            let anim = Anim {
+                kind: AnimType::Once,
+                frame_delay: 2,
+                begin_delay: 3,
+                frame_map: vec![7, 6, 5, 4, 3, 2, 1, 0],
+                ..Anim::default()
+            };
+            AnimInfo::compute(&anim, 8)
+        });
+        let mut out = Vec::new();
+        let tail = TAIL.cel(self.tail_t);
+        if tail >= 0 {
+            out.push(scene::Cel::new("IMAGE_MERYLTAIL", tail, 0, 39, 301, -1.0));
+        }
+        let blink = BLINK.cel(self.blink_t);
+        if blink >= 0 {
+            out.push(scene::Cel::new("IMAGE_MERYLBLINK", blink, 0, 139, 196, -1.0));
+        }
+        out
+    }
+}
+
+fn step(
+    mut sim: ResMut<Sim>,
+    mut exit: MessageWriter<AppExit>,
+    auto_pets: Res<AutoPets>,
+    mut mermaid: ResMut<Mermaid>,
+) {
+    if matches!(sim.game.screen, Screen::Menu(_)) {
+        mermaid.update();
+    }
     step_screen(&mut sim, &mut exit, &auto_pets);
     save_virtual(&mut sim);
 }
@@ -1227,8 +1331,12 @@ fn draw(
     screen: Res<ScreenImage>,
     mut images: ResMut<Assets<Image>>,
     mut last: Local<Option<Vec<u8>>>,
+    mermaid: Res<Mermaid>,
 ) {
     let mut frame = scene::frame(&sim.game, cursor.pos, cursor.down, &mut hud.0, &src.0);
+    if matches!(sim.game.screen, Screen::Menu(_)) {
+        frame.cels.extend(mermaid.cels());
+    }
     frame
         .texts
         .extend(menu_layers(&sim, &cursor, &prefs.s, &mut menus.0, &src.0));

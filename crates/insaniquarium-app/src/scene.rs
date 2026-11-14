@@ -41,6 +41,8 @@ pub const HEIGHT: u32 = 480;
 /// Every sheet the tank and hatch screens draw cels from.
 pub const SHEETS: &[&str] = &[
     "IMAGE_TITLEPAGE",
+    "IMAGE_MERYLBLINK",
+    "IMAGE_MERYLTAIL",
     "IMAGE_BONUSBUCKET",
     "IMAGE_BONUS1",
     "IMAGE_BONUS2",
