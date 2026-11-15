@@ -59,6 +59,9 @@ pub struct Missile {
     /// remaster: the board's `rules.remaster` (C37, C39, C32): set with
     /// [`Self::remastered`] when the board makes it.
     pub remaster: bool,
+    /// remaster: the board's object id (the remaster's `id`,
+    /// `Board::take_id`); 0 under Deluxe rules.
+    pub seq: u64,
 }
 
 impl Missile {
@@ -68,6 +71,12 @@ impl Missile {
         self.remaster = true;
         self.cel = 0;
         self
+    }
+
+    /// The widget's width and height: 50 for Stanley's ball (kind 2), 80
+    /// for the alien missiles (`Missle::Missle` `0x004eae40`).
+    pub fn size(&self) -> i32 {
+        if self.kind == 2 { 50 } else { 80 }
     }
 
     /// `Missle::Missle` (`0x004eae40`), kind 2: at rest, launch timer 15,
@@ -93,6 +102,7 @@ impl Missile {
             widget_x: x,
             widget_y: y,
             remaster: false,
+            seq: 0,
         }
     }
 

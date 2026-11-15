@@ -45,6 +45,9 @@ pub struct Starcatcher {
     /// remaster: C25, the hunger at the start of the last update (the
     /// remaster's `rprev`; `None` before the first remaster update).
     pub hunger_prev: Option<i32>,
+    /// remaster: the last non-zero vx (the remaster's `face`, 1.0 from the
+    /// ctor; NT `update_penta`). Only the remaster update moves it.
+    pub facing: f64,
 }
 
 /// What a Starcatcher's update asks the board to do.
@@ -106,6 +109,7 @@ impl Starcatcher {
             shadow_y: 410,
             vt_id: 0,
             hunger_prev: None,
+            facing: 1.0,
         }
     }
 
@@ -274,6 +278,11 @@ impl Starcatcher {
                 (self.anim + 39) % 40
             };
             self.cel = self.anim / 4;
+        }
+        // remaster: the facing follows a non-zero vx (NT `update_penta`).
+        #[allow(clippy::float_cmp)]
+        if remaster && self.vx != self.facing && self.vx != 0.0 && self.facing != 0.0 {
+            self.facing = self.vx;
         }
         self.x += self.vx / self.divisor;
         self.y += self.vy / self.divisor;

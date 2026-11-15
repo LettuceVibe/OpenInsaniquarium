@@ -563,7 +563,8 @@ pub fn register(r: &mut Reg) {
         b.message.text.clear();
         b.message.timer = 0;
         b.purchase(Slot::EggPiece);
-        json!({"first": first, "second": b.message.text})
+        let shown: Vec<usize> = (0..b.hints.len()).filter(|&i| b.hints[i]).collect();
+        json!({"first": first, "second": b.message.text, "shown": shown})
     });
 
     // --- game over ---

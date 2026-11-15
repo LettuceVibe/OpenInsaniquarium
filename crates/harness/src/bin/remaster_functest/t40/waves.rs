@@ -9,10 +9,11 @@
 //! `bounced`, frame → `cel`, rot → `spin`, div → `divisor`, mkind → `kind`.
 
 use super::{alien, bare, fish, hold, level, types};
-use crate::reg::{Reg, Skip, ev_tuples, ev_types};
+use crate::reg::{Reg, Skip, ev_tuples, ev_types, events_json};
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::bilaterus::{BilOut, Bilaterus};
 use insaniquarium_sim::board::Board;
+use insaniquarium_sim::event::Val;
 use insaniquarium_sim::missile::{Missile, MissileStep};
 use insaniquarium_sim::sound::Sound;
 use serde_json::{Map, Value, json};
@@ -398,18 +399,12 @@ pub fn register(r: &mut Reg) {
             let mut b = bare(3, 1, 1);
             fish(&mut b, 400, 300, 0);
             // The remaster draws the row from the board stream (C37).
-            let g = &mut b.rng;
-            let m = match kind {
-                0 => Missile::new_missile(100, 120, 1, g),
-                1 => Missile::new_missile_k1(100, 120, 1, g),
-                _ => Missile::new_ball(100, 120, 0, g),
-            }
-            .remastered();
-            b.missiles.push(m);
-            let m = &b.missiles[0];
+            let i = b.create_missile_only(100, 120, (0, 0), kind);
+            let m = &b.missiles[i];
             json!({
                 "cnt": m.launch, "div": m.divisor, "row": m.row, "x": m.x, "y": m.y,
-                "missiles": b.missiles.len(),
+                "w": m.size(), "h": m.size(), "life": m.shot_duration, "id": m.seq,
+                "missiles": b.missiles.len(), "events": events_json(&b.events),
             })
         });
     }
@@ -422,13 +417,17 @@ pub fn register(r: &mut Reg) {
 
     // --- missiles: clicking ---
     r.partial(1337, || {
-        let mut m = lone(0, 100, 100);
-        let mut res = Vec::new();
-        for cnt in [15, 1, 0] {
-            m.launch = cnt;
-            res.push(m.clicked(140, 140));
-        }
-        json!({"results": res})
+        let mut b = bare(3, 1, 1);
+        fish(&mut b, 400, 300, 0);
+        let i = b.create_missile_only(100, 100, (0, 0), 0);
+        let mut res = vec![b.click_missile_only(i, 140, 140)];
+        b.missiles[i].launch = 1;
+        res.push(b.click_missile_only(i, 140, 140));
+        b.missiles[i].launch = 0;
+        b.events.clear();
+        res.push(b.click_missile_only(i, 140, 140));
+        json!({"results": res, "events": events_json(&b.events), "missiles": b.missiles.len(),
+            "fish_free": b.guppies[0].missile.is_none()})
     });
     for (n, (x, y)) in (1338..).zip([
         (111, 140),
@@ -452,13 +451,25 @@ pub fn register(r: &mut Reg) {
         (112, 168),
     ]) {
         r.partial(n, move || {
-            let mut m = lone(1, 100, 100);
-            m.click_bat(x, y);
-            json!({"vx": m.vx, "vy": m.vy})
+            let mut b = bare(3, 1, 1);
+            fish(&mut b, 400, 300, 0);
+            let i = b.create_missile_only(100, 100, (0, 0), 1);
+            b.missiles[i].launch = 0;
+            b.events.clear();
+            b.click_missile_only(i, x, y);
+            let m = &b.missiles[i];
+            json!({"vx": m.vx, "vy": m.vy, "events": ev_types(&b.events),
+                "still_there": b.missiles.len()})
         });
     }
     r.partial(1353, || {
-        let mut m = lone(1, 100, 100);
+        let mut b = bare(3, 1, 1);
+        fish(&mut b, 400, 300, 0);
+        let i = b.create_missile_only(100, 100, (0, 0), 1);
+        b.events.clear();
+        let r = b.click_missile_only(i, 140, 140);
+        let early = json!([r, b.missiles[i].bounced, ev_types(&b.events)]);
+        b.missiles[i].launch = 0;
         let edges: Vec<bool> = [
             (110, 140),
             (111, 140),
@@ -469,11 +480,11 @@ pub fn register(r: &mut Reg) {
         ]
         .iter()
         .map(|&(x, y)| {
-            m.bounced = false;
-            m.click_bat(x, y)
+            b.missiles[i].bounced = false;
+            b.click_missile_only(i, x, y)
         })
         .collect();
-        json!({"edges": edges})
+        json!({"early": early, "edges": edges})
     });
     r.run(1354, || {
         let mut m = Missile::new_ball(100, 100, 0, &mut MtRand::new(3)).remastered();
@@ -484,30 +495,26 @@ pub fn register(r: &mut Reg) {
     // --- missiles: flight (direct missile steps against a still guppy) ---
     for (n, kind) in [(1355, 0), (1356, 1)] {
         r.partial(n, move || {
-            let mut m = lone(kind, 100, 100);
-            m.launch = 15;
+            let mut b = bare(6, 1, 1);
+            fish(&mut b, 300, 250, 0);
+            let i = b.create_missile_only(100, 100, (0, 0), kind);
+            b.events.clear();
             let mut snap = Vec::new();
             let mut ticks = 0;
-            let mut hit = false;
-            while ticks < 2000 {
-                let s = if kind == 0 {
-                    m.update_missile(Some((300, 250)))
-                } else {
-                    m.update_missile_k1(Some((300, 250)), false)
-                };
+            while !b.missiles.is_empty() && ticks < 2000 {
+                b.update_missiles_only();
                 ticks += 1;
-                if matches!(ticks, 1 | 10 | 40) {
+                if matches!(ticks, 1 | 10 | 40)
+                    && let Some(m) = b.missiles.get(i)
+                {
                     snap.push(json!({
                         "x": m.x, "y": m.y, "vx": m.vx, "vy": m.vy, "flag": m.bounced,
-                        "cnt": m.launch, "frame": m.cel,
+                        "cnt": m.launch, "frame": m.cel, "age": m.shot_progress,
                     }));
                 }
-                if !matches!(s, MissileStep::Keep) {
-                    hit = matches!(s, MissileStep::HitFish);
-                    break;
-                }
             }
-            json!({"ticks": ticks, "snap": snap, "dead_fish": i32::from(hit)})
+            json!({"ticks": ticks, "snap": snap, "events": events_json(&b.events),
+                "dead_fish": b.dead_fish.len()})
         });
     }
     r.run(1357, || {
@@ -586,17 +593,12 @@ pub fn register(r: &mut Reg) {
     r.skip(1369, Skip::RemasterOnly, "qa_immortal_fish debug flag");
     r.partial(1370, || {
         let mut b = bare(6, 5, 1);
-        b.boss = Some(Alien::new(0, 100, 21, &mut b.rng));
         b.add_pet(2);
         let p = &mut b.fish_pets[0];
         (p.x, p.y, p.widget_x, p.widget_y) = (300.0, 250.0, 300, 250);
-        let id = b.next_missile_id;
-        b.next_missile_id += 1;
-        let mut m = lone(0, 290, 240);
-        m.id = id;
-        b.missiles.push(m);
-        b.pet_targets.push((id, 2));
-        b.update();
+        b.create_missile_only(290, 240, (4, 0), 0);
+        b.events.clear();
+        b.update_missiles_only();
         json!({"pets": b.fish_pets.len() + b.pets.len(), "pets_lost": b.pets_lost,
             "events": ev_types(&b.events)})
     });
@@ -619,18 +621,36 @@ pub fn register(r: &mut Reg) {
         json!(v)
     });
     r.partial(1374, || {
-        let mut b = batted_at(20, 330, 100, 150, 120, 190, true);
-        let i = 0;
-        // The remaster flies the ball alone: keep the alien from eating the fish.
-        b.aliens[i].eat_delay = 1_000_000;
-        let mut n = 0;
+        let mut b = bare(6, 1, 1);
+        fish(&mut b, 20, 330, 0);
+        alien(&mut b, 1, 300, 100, false);
+        let i = b.create_missile_only(100, 150, (0, 0), 1);
+        b.missiles[i].launch = 0;
+        b.click_missile_only(i, 120, 190);
+        b.events.clear();
+        let (mut n, mut vel) = (0, Value::Null);
         while !b.missiles.is_empty() && n < 500 {
+            // A batted ball keeps its velocity: the last one it flew with.
+            vel = json!([b.missiles[0].vx, b.missiles[0].vy]);
             b.update_missiles_only();
             n += 1;
         }
-        // The alien may have died (or the ball may never reach it).
-        let hp = b.aliens.first().map(|a| a.health);
-        json!({"hp": hp, "fish_free": b.guppies.first().is_none_or(|f| f.missile.is_none())})
+        // Where it went: its "explode" record carries its last position.
+        let at = b
+            .events
+            .iter()
+            .find(|e| e.kind == "explode")
+            .map(|e| {
+                let f = |k: &str| e.fields.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+                match (f("x"), f("y")) {
+                    (Some(Val::F(x)), Some(Val::F(y))) => json!([x, y]),
+                    _ => Value::Null,
+                }
+            });
+        let a = b.aliens.first();
+        json!({"hp": a.map(|a| a.health), "inv": a.map(|a| a.cooldown), "ticks": n,
+            "vel": vel, "at": at, "events": ev_types(&b.events),
+            "fish_free": b.guppies.first().is_none_or(|f| f.missile.is_none())})
     });
     r.partial(1375, || {
         let mut b = batted_at(20, 330, 100, 150, 120, 190, true);
@@ -678,27 +698,37 @@ pub fn register(r: &mut Reg) {
 
     // --- pet missile (Stanley's ball, kind 2) against a still alien ---
     r.partial(1378, || {
-        let mut rng = MtRand::new(6);
-        let mut a = super::new_alien(&mut rng, 3, 300, 100, false);
-        let mut m = Missile::new_ball(60, 320, 0, &mut MtRand::new(6 ^ 0x5eed)).remastered();
+        let mut b = bare(6, 1, 1);
+        let j = alien(&mut b, 3, 300, 100, false);
+        b.create_missile_only(60, 320, (6, j), 2);
+        b.events.clear();
         let (mut hit, mut n, mut at_hit) = (-1, 0, Value::Null);
-        while n < 3000 {
-            let s = m.update(Some((a.widget_x, a.widget_y)), true);
+        let mut last = b.missiles[0].clone();
+        while !b.missiles.is_empty() && n < 3000 {
+            // The ball's last step, replayed on a copy when the board drops
+            // it (its final position is not kept on the board).
+            let target = b.aliens.get(j).map(|a| (a.widget_x, a.widget_y));
+            let aliens = !b.aliens.is_empty();
+            let before = b.missiles[0].clone();
+            b.update_missiles_only();
             n += 1;
-            if let MissileStep::Hit { damage, .. } = s {
-                a.health -= f64::from(damage);
+            match b.missiles.first() {
+                Some(m) => last = m.clone(),
+                None => {
+                    last = before;
+                    last.update(target, aliens);
+                }
             }
-            if hit < 0 && m.bounced {
+            if hit < 0 && last.bounced {
                 hit = n;
-                at_hit = json!([m.x, m.y, m.vx, m.vy, m.divisor]);
-            }
-            if matches!(s, MissileStep::Remove) {
-                break;
+                at_hit = json!([last.x, last.y, last.vx, last.vy, last.divisor]);
             }
         }
+        let still_aimed = b.missiles.iter().any(|m| m.kind == 2 && m.target == Some(j) && !m.bounced);
         json!({
-            "hit_tick": hit, "at_hit": at_hit, "gone_tick": n, "end": [m.x, m.y],
-            "hp": a.health, "rot": m.spin, "frame": m.cel,
+            "hit_tick": hit, "at_hit": at_hit, "gone_tick": n, "end": [last.x, last.y],
+            "hp": b.aliens[j].health, "rot": last.spin, "frame": last.cel,
+            "alien_missile_null": !still_aimed, "events": ev_types(&b.events),
         })
     });
     r.run(1379, || {

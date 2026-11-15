@@ -446,7 +446,7 @@ impl Guppycruncher {
     /// remaster: C13, `_grubber_contact`: eat the first baby guppy in the
     /// bite box (+1000 hunger, cap 1400, bite animation 12), or open the
     /// mouth (20) at the first one below it.
-    fn contact(&mut self, guppies: &[Fish], out: &mut GrubOut) {
+    pub fn contact(&mut self, guppies: &[Fish], out: &mut GrubOut) {
         let (cx, cy) = (self.x + 40.0, self.y + 40.0);
         for (i, g) in guppies.iter().enumerate() {
             if !Self::is_prey(g) {

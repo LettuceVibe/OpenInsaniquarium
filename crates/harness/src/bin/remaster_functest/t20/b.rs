@@ -8,7 +8,7 @@
 //! eat test starts from a reserve that would make our hunter not hungry after
 //! the update's own hunger tick, the comment says how it is set.
 
-use super::{Prey, Tick, brd, corpse, fish_tick, obj, place_fish, unlocked};
+use super::{Prey, Tick, brd, corpse, fish_call, fish_tick, obj, place_fish, unlocked};
 use crate::reg::{Reg, Skip, ev_types, events_json};
 use insaniquarium_sim::Board;
 use insaniquarium_sim::alien::Alien;
@@ -128,6 +128,20 @@ fn food(b: &mut Board, x: i32, y: i32, level: i32) {
 
 fn tick(b: &mut Board, f: &mut Fish, k: K) -> Tick {
     fish_tick(b, f, k.prey())
+}
+
+/// The hunter's bite alone (`Fish::contact_only`, the remaster's
+/// `_oscar_eat_test` / `_gekko_eat_test` / `_ultra_contact`).
+fn contact(b: &mut Board, f: &mut Fish, k: K) -> Tick {
+    fish_call(b, f, k.prey(), |f, _, w| f.contact_only(w))
+}
+
+/// The hunger step alone (`Fish::hunger_only`, the remaster's
+/// `_oscar_hunger`): true while hunting.
+fn hunger(b: &mut Board, f: &mut Fish, k: K) -> (bool, Tick) {
+    let mut got = false;
+    let t = fish_call(b, f, k.prey(), |f, env, w| got = f.hunger_only(env, w));
+    (got, t)
 }
 
 /// Which of `cands` the hunter goes for. Our target choice is internal, so
@@ -258,23 +272,20 @@ pub fn register(r: &mut Reg) {
         );
         json!({"target": t})
     });
-    // One update (its hunger tick first): the reserve is set 1 higher so the
-    // eat starts from the remaster's value; the 500 case stays at 500 (501
-    // would not be hungry after the tick); it only checks the 1000 cap. The
-    // eat timer is left out: the remaster reads it straight after its eat
-    // helper, ours is read after the whole update, one animation step later.
-    r.partial(619, || {
+    // The bite alone, as the remaster's `_gekko_eat_test`.
+    r.run(619, || {
         let mut out = Vec::new();
         for (name, res, dx) in [
-            ("eat_from_100", 101, 0),
+            ("eat_from_100", 100, 0),
             ("eat_from_500", 500, 0),
-            ("near_miss", 101, -30),
+            ("near_miss", 100, -30),
         ] {
             let mut b = brd(1, 3, 2);
             let mut f = mk(&mut b, K::Gekko, 300.0, 200.0, res);
             add_prey(&mut b, K::Gekko, 300 + dx, 200);
-            tick(&mut b, &mut f, K::Gekko);
-            let v = json!({"reserve": f.hunger, "beetles": beetles(&b)});
+            contact(&mut b, &mut f, K::Gekko);
+            let v = json!({"reserve": f.hunger, "eat": f.eat_timer, "beetles": beetles(&b),
+                "events": ev_types(&b.events)});
             out.push((name, v));
         }
         obj(out)
@@ -305,11 +316,12 @@ pub fn register(r: &mut Reg) {
             fish_obs(&Fish::new_breeder(200, 150, &mut b.rng))
         });
     }
-    // alien_type has no counterpart (our wave tables are per level).
-    r.partial(625, || {
+    // The remaster's `alien_type` is our wave kind.
+    r.run(625, || {
         let mut b = Board::start_level_with(crate::reg::RULES, MtRand::new(5), MtRand::new(5), 4, 1, &[]);
         b.rules = crate::reg::RULES;
-        json!({"fish": b.breeders.first().map(fish_obs), "unlocked": unlocked(&b)})
+        json!({"fish": b.breeders.first().map(fish_obs), "unlocked": unlocked(&b),
+            "alien_type": b.wave_kind})
     });
     r.skip(
         626,
@@ -356,17 +368,14 @@ pub fn register(r: &mut Reg) {
         }
         json!({"thresh0": th0, "log": log})
     });
-    // Our growth step runs only when a pellet is eaten (it adds progress
-    // first), so only the stage is compared.
-    r.partial(633, || {
+    // The growth check alone (`Fish::breeder_growth_only`).
+    r.run(633, || {
         let mut b = brd(8, 4, 1);
         let mut f = mk(&mut b, K::Breeder, 200.0, 200.0, 100);
         f.stage = 2;
         f.growth = 500;
-        food(&mut b, 220, 220, 0);
-        tick(&mut b, &mut f, K::Breeder);
-        // No "events": ours grows only through a meal, which queues "eat".
-        json!({"stage": f.stage})
+        fish_call(&mut b, &mut f, Prey::None, |f, _, w| f.breeder_growth_only(w));
+        json!({"stage": f.stage, "progress": f.growth, "events": ev_types(&b.events)})
     });
     r.run(634, || {
         let mut b = brd(8, 4, 1);
@@ -467,21 +476,22 @@ pub fn register(r: &mut Reg) {
         );
         json!({"target": t})
     });
-    // Reserves as in T0619.
-    r.partial(646, || {
+    // The contact alone, as the remaster's `_ultra_contact`.
+    r.run(646, || {
         let mut out = Vec::new();
         for (name, res, dy) in [
-            ("eat_from_100", 101, 50),
+            ("eat_from_100", 100, 50),
             ("eat_from_500", 500, 50),
-            ("near_miss", 101, -5),
+            ("near_miss", 100, -5),
         ] {
             let mut b = brd(1, 4, 2);
             let mut f = mk(&mut b, K::Ultra, 200.0, 150.0, res);
             add_prey(&mut b, K::Ultra, 240, 150 + dy);
-            tick(&mut b, &mut f, K::Ultra);
+            contact(&mut b, &mut f, K::Ultra);
             let mut kinds = vec!["ultra"];
             kinds.extend(b.carnivores.iter().map(kind_name));
-            let v = json!({"reserve": f.hunger, "fish": kinds});
+            let v = json!({"reserve": f.hunger, "eat": f.eat_timer, "fish": kinds,
+                "events": ev_types(&b.events)});
             out.push((name, v));
         }
         obj(out)
@@ -565,25 +575,24 @@ pub fn register(r: &mut Reg) {
         json!({"target": target, "close_target": close, "cf8": cf})
     });
     // T0656 (Virtual Tank feeder fish) is in t82/tank.rs.
-    // Reserves as in T0619.
-    for (n, res) in [(657, 101), (658, 500)] {
-        r.partial(n, move || {
+    // The bite alone, as the remaster's `_oscar_eat_test`.
+    for (n, res) in [(657, 100), (658, 500)] {
+        r.run(n, move || {
             let mut b = brd(1, 1, 3);
             let mut f = mk(&mut b, K::Oscar, 300.0, 200.0, res);
             guppy(&mut b, 300, 205, 0);
-            tick(&mut b, &mut f, K::Oscar);
-            json!({"reserve": f.hunger, "events": ev_types(&b.events)})
+            contact(&mut b, &mut f, K::Oscar);
+            json!({"reserve": f.hunger, "eat": f.eat_timer, "events": ev_types(&b.events)})
         });
     }
-    // Eat timer left out as in T0619.
-    r.partial(659, || {
+    r.run(659, || {
         let mut b = brd(1, 1, 3);
         let mut f = mk(&mut b, K::Oscar, 300.0, 200.0, 100);
         guppy(&mut b, 300, 205, 1);
-        tick(&mut b, &mut f, K::Oscar);
+        contact(&mut b, &mut f, K::Oscar);
         guppy(&mut b, 300, 180, 0);
-        tick(&mut b, &mut f, K::Oscar);
-        json!({"fish": 1 + b.guppies.len()})
+        contact(&mut b, &mut f, K::Oscar);
+        json!({"eat": f.eat_timer, "fish": 1 + b.guppies.len()})
     });
     r.skip(
         660,
@@ -636,29 +645,16 @@ pub fn register(r: &mut Reg) {
 
     // ---- Carnivore-family hunger and steering
     for (base, k) in [(665, K::Oscar), (671, K::Gekko), (677, K::Ultra)] {
-        // "hunting" = the tick's motion differs from the same tick with no
-        // prey in the tank (our hunt decision is internal); its speeds are
-        // compared only when hunting.
-        r.partial(base, move || {
-            let one = |r0: i32, with_prey: bool| {
-                let mut b = brd(1, 4, 2);
-                let mut f = mk(&mut b, k, 100.0, 150.0, r0);
-                if with_prey {
-                    add_prey(&mut b, k, 400, 300);
-                }
-                f.mode_timer = 10;
-                tick(&mut b, &mut f, k);
-                f
-            };
+        // The hunger step alone (`_oscar_hunger`).
+        r.run(base, move || {
             let mut out = Vec::new();
             for r0 in [501, 500] {
-                let (a, z) = (one(r0, true), one(r0, false));
-                let hunting = (a.vx, a.vy) != (z.vx, z.vy);
-                let mut v = json!({"hunting": hunting, "reserve": a.hunger});
-                if hunting {
-                    v["vx"] = json!(a.vx);
-                    v["vy"] = json!(a.vy);
-                }
+                let mut b = brd(1, 4, 2);
+                let mut f = mk(&mut b, k, 100.0, 150.0, r0);
+                add_prey(&mut b, k, 400, 300);
+                f.mode_timer = 10;
+                let (hunting, _) = hunger(&mut b, &mut f, k);
+                let v = json!({"hunting": hunting, "reserve": f.hunger, "vx": f.vx, "vy": f.vy});
                 out.push((r0.to_string(), v));
             }
             obj(out)
@@ -668,15 +664,19 @@ pub fn register(r: &mut Reg) {
             Skip::NoEquivalent,
             "_oscar_seek's no-target return is internal; not hunting without prey is T0665, T0671, T0677",
         );
-        r.partial(base + 2, move || {
+        r.run(base + 2, move || {
             let mut b = brd(1, 4, 2);
             let mut f = mk(&mut b, k, 100.0, 150.0, 2);
             let mut dead = Tick::default();
+            let mut returns = Vec::new();
             for _ in 0..2 {
-                dead.dead.extend(tick(&mut b, &mut f, k).dead);
+                let (got, t) = hunger(&mut b, &mut f, k);
+                returns.push(got);
+                dead.dead.extend(t.dead);
             }
             let kind = events_json(&b.events).first().map(|e| e["kind"].clone());
-            json!({"dead": corpses(&dead, f.size()), "events": ev_types(&b.events), "kind": kind})
+            json!({"dead": corpses(&dead, f.size()), "events": ev_types(&b.events), "kind": kind,
+                "returns": returns})
         });
         r.run(base + 3, move || {
             let mut b = brd(1, 4, 2);

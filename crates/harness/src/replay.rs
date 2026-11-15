@@ -704,6 +704,7 @@ pub fn missile_from_raw(b: &[u8]) -> insaniquarium_sim::missile::Missile {
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
         remaster: false,
+        seq: 0,
     }
 }
 
@@ -732,6 +733,7 @@ pub fn starcatcher_from_raw(b: &[u8]) -> insaniquarium_sim::starcatcher::Starcat
         shadow_y: 410,
         vt_id: 0,
         hunger_prev: None,
+        facing: 1.0,
     }
 }
 

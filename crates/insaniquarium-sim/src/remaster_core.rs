@@ -41,9 +41,11 @@ impl Default for RemasterState {
 const TICK_MS: i32 = 28;
 
 impl Board {
-    /// The id the next new object gets (the remaster's `next_id`): one past
-    /// the last insertion number (`stamp_new`). Aliens, missiles and the
-    /// Bilaterus take no number here (the remaster numbers them too).
+    /// The id the next new object gets (the remaster's `next_id`, 1 on a
+    /// new board): one past the last insertion number. Fish, pets, foods,
+    /// coins, pearls, notes and corpses take theirs when stamped
+    /// (`stamp_new`), Bilateruses and missiles when made (`take_id`).
+    /// Aliens take none (the remaster numbers them too).
     pub fn next_id(&self) -> u64 {
         self.next_seq + 1
     }

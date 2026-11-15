@@ -102,6 +102,17 @@ impl Board {
         self.next_seq = n;
     }
 
+    /// remaster: give a new Bilaterus or missile the next object id, after
+    /// stamping the fish and pets made before it. 0 under Deluxe rules.
+    pub(crate) fn take_id(&mut self) -> u64 {
+        if !self.rules.remaster {
+            return 0;
+        }
+        self.stamp_new();
+        self.next_seq += 1;
+        self.next_seq
+    }
+
     /// The `Fish` list `l` (not Starcatchers or Guppycrunchers).
     fn fish_vec_mut(&mut self, l: FishList) -> &mut Vec<Fish> {
         match l {
@@ -507,12 +518,112 @@ impl Board {
         self.stamp_new();
     }
 
+    /// Bilaterus `k`'s leading head's bite alone (the remaster's
+    /// `_bil_contact`): a fish or (with Cyrax in) a pet it touches is
+    /// eaten, with the board's handling of the meal.
+    pub fn bilaterus_contact_only(&mut self, k: usize) {
+        let (refs, n_fish, pets, mut prey) = self.bilaterus_prey();
+        let mut out = crate::bilaterus::BilOut::default();
+        self.bilaterus[k].lead_contact(&mut prey, &mut out);
+        self.bilaterus_meals(k, out, &refs, n_fish, &pets);
+    }
+
     /// Cyrax's summon and mini counters alone (the remaster's
     /// `_boss_counters`), at his widget position.
     pub fn boss_counters_only(&mut self) {
         if let Some((x, y)) = self.boss.as_ref().map(|b| (b.widget_x, b.widget_y)) {
             self.boss_counters(x, y);
         }
+    }
+
+    /// The remaster's `create_missile` alone: a kind-`kind` missile at
+    /// (`x`, `y`) with its record, aimed at `target`: (0..=3, j) fish `j`
+    /// of the guppy, carnivore, Ultravore or Breeder list, (4, j) / (5, j)
+    /// a fish or walking pet, (6, j) alien `j`. No sound. Returns its index.
+    pub fn create_missile_only(&mut self, x: i32, y: i32, target: (u8, usize), kind: i32) -> usize {
+        use crate::missile::Missile;
+        let id = self.next_missile_id;
+        self.next_missile_id += 1;
+        let rng = if self.rules.remaster {
+            &mut self.rng
+        } else {
+            &mut self.global_rng
+        };
+        let mut m = match kind {
+            0 => Missile::new_missile(x, y, id, rng),
+            1 => Missile::new_missile_k1(x, y, id, rng),
+            _ => {
+                let mut b = Missile::new_ball(x, y, 0, rng);
+                b.id = id;
+                b
+            }
+        };
+        if self.rules.remaster {
+            m = m.remastered();
+        }
+        m.target = match target {
+            (6, j) => Some(j),
+            _ if kind == 1 => Some(0),
+            _ => None,
+        };
+        m.seq = self.take_id();
+        self.missiles.push(m);
+        let what = match kind {
+            0 => "missile",
+            1 => "unleash",
+            _ => "snd_grow",
+        };
+        self.log(Event::at(what, f64::from(x), f64::from(y)));
+        if target.0 != 6 {
+            self.link_missile(target.0, target.1, id);
+        }
+        self.missiles.len() - 1
+    }
+
+    /// remaster: C10, a laser click on missile `mi` alone (the
+    /// remaster's `click_missile`): true when the click was taken.
+    pub fn click_missile_only(&mut self, mi: usize, x: i32, y: i32) -> bool {
+        self.click_missile(mi, x, y)
+    }
+
+    /// remaster: C10, a Bilaterus made at (`x`, `y`) alone (the
+    /// remaster's `create_bilaterus`); its index.
+    pub fn spawn_bilaterus_only(&mut self, x: i32, y: i32) -> usize {
+        self.spawn_bilaterus(x, y);
+        self.bilaterus.len() - 1
+    }
+
+    /// Alien `i`'s bite alone (the remaster's `_alien_contact`): Gus's
+    /// food bite; with Cyrax in, a pet in its eat box is lost first;
+    /// otherwise the first fish in it is eaten, with the board's handling
+    /// of the meal. Nothing moves.
+    pub fn alien_contact_only(&mut self, i: usize) {
+        self.aliens[i].remaster = self.rules.remaster;
+        if self.boss.is_some() {
+            let views = self.pet_views();
+            let template = Fish::new(0, 0, &mut MtRand::new(0));
+            let stand_ins: Vec<Fish> = views
+                .iter()
+                .map(|v| {
+                    let mut f = template.clone();
+                    // Marks a pet for the mini's eat box (`Alien::eat_test`).
+                    f.kind = crate::fish::FishKind::Itchy;
+                    (f.widget_x, f.widget_y) = (v.widget_x, v.widget_y);
+                    f
+                })
+                .collect();
+            let prey: Vec<&Fish> = stand_ins.iter().collect();
+            let mut out = AlienOut::default();
+            self.aliens[i].contact_only(&prey, &[], &[], &mut out);
+            if let Some(g) = out.ate {
+                let (l, j) = views[g].at;
+                self.lose_pet(l, j, true);
+                return;
+            }
+        }
+        self.update_alien_with(i, |a, prey, mask, _, foods, _, out| {
+            a.contact_only(prey, mask, foods, out);
+        });
     }
 
     /// Alien `i`'s update alone, with its effects (meals, volleys, its
@@ -561,7 +672,14 @@ impl Board {
             .collect();
         self.aliens[i].fire_step(&prey, &mask, &mut out);
         if let Some(points) = out.volley {
-            self.fire_alien_volley(i, points);
+            // remaster: C10, the shoot helper alone leaves the animation
+            // step to the update that calls it.
+            let fired = if self.aliens[i].kind == 6 {
+                self.fire_volley_k1(i, points)
+            } else {
+                self.fire_volley(i, points)
+            };
+            self.aliens[i].reset_volley(fired, &mut self.rng);
         }
     }
 }

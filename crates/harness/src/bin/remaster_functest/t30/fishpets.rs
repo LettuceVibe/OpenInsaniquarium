@@ -165,7 +165,9 @@ fn click(r: &mut Reg) {
 /// The first new pellet's fields (remaster keys category/launch/nutrition), read when
 /// it appears: our guppies swim and eat, the remaster's stay put.
 fn food_obs(f: &Food) -> Value {
-    json!({"category": f.kind, "launch": f.motion, "nutrition": f.level, "vx": f.vx, "vy": f.vy})
+    // `blocked`: the remaster's ticks until edible.
+    json!({"category": f.kind, "launch": f.motion, "nutrition": f.level, "vx": f.vx, "vy": f.vy,
+        "blocked": f.delay})
 }
 
 /// Steps until a pellet appears (at most n ticks), holding guppy 0's hunger at `h`.
@@ -222,7 +224,7 @@ fn abilities(r: &mut Reg) {
         let (log, food) = first_food(&mut b, 230, 100);
         let mut o = json!({"log": log});
         if let Some(f) = food {
-            for k in ["nutrition", "vx", "vy"] {
+            for k in ["nutrition", "vx", "vy", "blocked"] {
                 o[k] = f[k].clone();
             }
         }
@@ -694,7 +696,7 @@ fn helpers(r: &mut Reg) {
         step(&mut b);
         let f = b.foods.first();
         json!({"r": f.is_some_and(|f| f.tossed), "food": f.map(|f| json!({"ix": f.widget_x, "iy": f.widget_y,
-            "launch": if f.tossed { 1 } else { f.motion }, "nutrition": f.level, "vx": f.vx, "vy": f.vy, "category": f.kind}))})
+            "launch": if f.tossed { 1 } else { f.motion }, "nutrition": f.level, "vx": f.vx, "vy": f.vy, "category": f.kind, "blocked": f.delay}))})
     });
     r.run(1019, || {
         let mut b = lab(42, 1);
@@ -753,11 +755,14 @@ fn vs_aliens(r: &mut Reg) {
                 (p.widget_x, p.widget_y, 0, json!({"c1b4": p.shell}))
             } else {
                 let f = &b.fish_pets[i];
-                let extra = match f.kind {
+                let mut extra = match f.kind {
                     FishKind::Wadsworth => json!({"shelter_on": f.blink}),
                     FishKind::Stanley => json!({"morph": f.grow}),
                     _ => json!({}),
                 };
+                // The remaster's `c248` and swim speed level.
+                extra["c248"] = json!(f.puff);
+                extra["swim"] = json!(f.anim_frame);
                 (f.widget_x, f.widget_y, f.coin_timer - c0, extra)
             };
             let cs = all_coins(&b);

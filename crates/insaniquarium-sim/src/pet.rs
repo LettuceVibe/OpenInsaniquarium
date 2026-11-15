@@ -104,6 +104,12 @@ pub struct PetOut {
 }
 
 impl Pet {
+    /// Widget size: every walking pet's widget is 80 × 80 (its centre is
+    /// `x + 40`, `y + 40`).
+    pub fn widget_size(&self) -> (i32, i32) {
+        (80, 80)
+    }
+
     /// `OtherTypePet::OtherTypePet` (`0x004eb5c0`) for Stinky: 2 app draws.
     pub fn stinky(x: i32, y: i32, rng: &mut MtRand) -> Self {
         let _ = y; // Overwritten: Stinky lives on the floor.

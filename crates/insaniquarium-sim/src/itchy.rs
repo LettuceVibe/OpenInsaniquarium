@@ -286,6 +286,11 @@ impl Fish {
         if self.kind == FishKind::Amp { 160 } else { 80 }
     }
 
+    /// Widget height: 80 for every fish pet (Amp's widget is 160 × 80).
+    pub fn widget_h(&self) -> i32 {
+        80
+    }
+
     /// `AddPet(12)`'s fish part: no id-12 ctor branch.
     pub fn new_gumbo(x: i32, y: i32, rng: &mut MtRand) -> Self {
         let mut f = Fish::new_itchy(x, y, rng);
@@ -408,7 +413,7 @@ impl Fish {
             FishKind::Wadsworth => self.update_wadsworth(ctx, rng),
             FishKind::Seymour => self.update_seymour(rng),
             FishKind::Shrapnel => self.update_shrapnel(ctx.aliens, rng),
-            FishKind::Gumbo => self.update_gumbo(ctx.aliens, rng),
+            FishKind::Gumbo => self.update_gumbo(ctx.aliens, ctx.remaster, rng),
             FishKind::Blip => self.update_blip(ctx, rng),
             FishKind::Nimbus => self.update_nimbus(ctx, rng),
             FishKind::Gash => self.update_gash(ctx, rng),
@@ -755,12 +760,16 @@ impl Fish {
 
     /// Gumbo (pet-gumbo.md): with an alien in he flees to the far corner
     /// (steering every 5th tick, no swim modes); calm, he swims.
-    fn update_gumbo(&mut self, aliens: &[Alien], rng: &mut MtRand) -> PetFishOut {
+    fn update_gumbo(&mut self, aliens: &[Alien], remaster: bool, rng: &mut MtRand) -> PetFishOut {
         self.pre_update();
         if aliens.is_empty() {
             self.swim_modes_calm();
-        } else {
-            self.flee(aliens);
+        } else if self.flee(aliens) && remaster {
+            // remaster: C10 note, `_gumbo_seek` speeds the swim cycle up
+            // (swim level +1, up to 5) on each steering step.
+            if self.anim_frame < 5 {
+                self.anim_frame += 1;
+            }
         }
         self.mode_timer += 1;
         self.reroll_timer += 1;
@@ -1666,7 +1675,8 @@ impl Fish {
 
     /// Gumbo's chase (`0x004e02d0`, id 12): steer by the nearest alien's
     /// centre toward the opposite corner, every 5th tick.
-    fn flee(&mut self, aliens: &[Alien]) {
+    /// True when it steered this tick.
+    fn flee(&mut self, aliens: &[Alien]) -> bool {
         let mut best = 10_000;
         let mut target = None;
         for (i, a) in aliens.iter().enumerate() {
@@ -1678,9 +1688,9 @@ impl Fish {
                 target = Some(i);
             }
         }
-        let Some(t) = target else { return };
+        let Some(t) = target else { return false };
         if self.mode_timer < 5 {
-            return;
+            return false;
         }
         self.mode_timer = 0;
         let (acx, acy) = (aliens[t].widget_x.wrapping_add(80), aliens[t].widget_y.wrapping_add(80));
@@ -1694,6 +1704,7 @@ impl Fish {
         } else if acx < 330 && self.vx < 8.0 {
             self.vx += 2.0;
         }
+        true
     }
 
     /// The rest of Prego's update, after the board placed any newborn

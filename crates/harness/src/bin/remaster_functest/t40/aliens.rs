@@ -220,11 +220,14 @@ pub fn register(r: &mut Reg) {
         Value::Object(o)
     });
     r.skip_range(1060, 1062, Skip::RemasterOnly, "difficulty levels");
+    // Cyrax's summon and mini counters (`c1dc`, `c1e0`) live on our board.
     for n in [1063, 1064] {
-        r.partial(
-            n,
-            || json!({"hp": Alien::new(100, 100, 21, &mut MtRand::new(3)).health}),
-        );
+        r.run(n, || {
+            let mut b = bare(3, 5, 1);
+            let a = Alien::new(100, 100, 21, &mut b.rng);
+            b.boss = Some(a);
+            json!({"hp": b.boss.as_ref().unwrap().health, "c1dc": b.boss_summon, "c1e0": b.boss_mini})
+        });
     }
     r.skip_range(1065, 1069, Skip::RemasterOnly, "boss_relief retry assist");
     r.run(1070, || {
@@ -308,26 +311,27 @@ pub fn register(r: &mut Reg) {
         }
         json!(counts)
     });
-    r.partial(1100, || {
+    // The bite alone (`Board::alien_contact_only`, `_alien_contact`).
+    r.run(1100, || {
         let mut b = bare(1, 1, 1);
         fish(&mut b, 240, 190, 0);
-        let id = b.next_missile_id;
-        b.next_missile_id += 1;
-        let m = Missile::new_missile(50, 50, id, &mut b.global_rng);
-        b.missiles.push(m);
-        b.guppies[0].missile = Some(id);
+        b.create_missile_only(50, 50, (0, 0), 0);
         alien(&mut b, 1, 200, 150, false);
-        hold(&mut b);
-        b.update();
-        json!({"missiles": b.missiles.len()})
+        b.alien_contact_only(0);
+        json!({"missiles": b.missiles.len(), "events": ev_types(&b.events),
+            "fish_missile_null": b.guppies.iter().all(|f| f.missile.is_none())})
     });
     // Gus eating food: our food level 0-3 is the remaster's nutrition.
     for (n, level) in (1101..).zip(0..4) {
-        r.partial(n, move || {
-            let mut rng = MtRand::new(5);
-            let mut a = new_alien(&mut rng, 4, 200, 150, false);
-            gus_tick(&mut a, &[pellet(260, 210, level)], &mut rng);
-            json!({"hp_lost": hp_lost(&a)})
+        r.run(n, move || {
+            let mut b = bare(5, 1, 1);
+            alien(&mut b, 4, 200, 150, false);
+            let f = insaniquarium_sim::food::Food::new_pellet(260, 210, level, &mut b.rng);
+            b.foods.push(f);
+            b.alien_contact_only(0);
+            let a = &b.aliens[0];
+            json!({"hp_lost": hp_lost(a), "inv": a.cooldown, "events": events_json(&b.events),
+                "rand_next": b.rng.next_u31()})
         });
     }
     r.skip_range(1105, 1107, Skip::RemasterOnly, "tank-6 food categories 3-5");
@@ -377,11 +381,11 @@ pub fn register(r: &mut Reg) {
         };
         json!([n1, n2])
     });
-    r.partial(1114, || {
+    r.run(1114, || {
         let mut b = boss_board(1, 0, 100, 240, 190);
         fish(&mut b, 240, 190, 0);
         alien(&mut b, 1, 200, 150, false);
-        b.update();
+        b.alien_contact_only(0);
         json!({
             "pets": b.fish_pets.len() + b.pets.len(),
             "pets_lost": b.pets_lost,
@@ -615,12 +619,13 @@ pub fn register(r: &mut Reg) {
         let mut at = Vec::new();
         for i in 0..160 {
             let n = b.aliens.len();
-            b.update();
+            b.update_boss_only();
             if b.aliens.len() != n {
                 at.push(i + 1);
             }
         }
-        json!({"spawn_ticks": at, "types": types(&b)})
+        let boss = b.boss.as_ref().map(|a| json!([a.x, a.y, a.cel]));
+        json!({"spawn_ticks": at, "types": types(&b), "boss": boss})
     });
 
     // --- shooting (the alien's shot step alone, as the remaster tests) ---
@@ -773,12 +778,8 @@ pub fn register(r: &mut Reg) {
         let mut out = BilOut::default();
         let bil = Bilaterus::new(300, 200, &mut b.rng, &mut out);
         b.bilaterus.push(bil);
-        if let Some(boss) = &mut b.boss {
-            boss.health = 1.0;
-            boss.cooldown = 0;
-        }
-        b.laser = 10;
-        b.click(280, 230);
+        b.events.clear();
+        b.boss_death_only();
         let unlocked = b.shop.unlocked_slots();
         json!({
             "types": types(&b), "unlocked": unlocked, "coins": b.coins.len(),

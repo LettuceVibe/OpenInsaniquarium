@@ -68,18 +68,26 @@ fn penta_tick(b: &mut Board, i: usize) -> PentaTick {
 #[derive(Default)]
 struct GrubTick {
     ate: bool,
-    died: bool,
 }
 
 /// Guppycruncher `i`'s update with the board's handling (the board's
 /// one-fish hook): a guppy eaten leaves the tank, a Beetle is a kind-20
 /// coin, a starved one leaves its corpse.
 fn grub_tick(b: &mut Board, i: usize) -> GrubTick {
-    let (n, guppies) = (b.guppycrunchers.len(), b.guppies.len());
+    let guppies = b.guppies.len();
     b.update_one_fish(FishList::Guppycruncher, i, false);
     GrubTick {
         ate: b.guppies.len() < guppies,
-        died: b.guppycrunchers.len() < n,
+    }
+}
+
+/// Guppycruncher `i`'s bite alone (`Guppycruncher::contact`); a guppy
+/// eaten leaves the tank (the remaster's `_grubber_contact`).
+fn grub_contact(b: &mut Board, i: usize) {
+    let mut out = GrubOut::default();
+    b.guppycrunchers[i].contact(&b.guppies, &mut out);
+    if let Some(g) = out.ate {
+        b.guppies.remove(g);
     }
 }
 
@@ -264,10 +272,10 @@ pub fn register(r: &mut Reg) {
         penta_tick(&mut b, i);
         json!({"x_hi": hi, "x_lo": b.starcatchers[i].x, "y": b.starcatchers[i].y})
     });
-    r.partial(581, || {
+    // The level-start ctor (`_make_penta(b, 300, false)`).
+    r.run(581, || {
         let mut b = brd(9, 2, 3);
-        let mut s = Starcatcher::bought(&mut b.rng);
-        (s.x, s.y) = (300.0, 360.0);
+        let s = Starcatcher::new(300, &mut b.rng);
         let r0 = s.hunger;
         b.starcatchers.push(s);
         let mut n = 0;
@@ -310,7 +318,7 @@ pub fn register(r: &mut Reg) {
         Skip::NotInPort,
         "Time Trial / Challenge game modes (the board has Adventure only)",
     );
-    r.partial(587, || {
+    r.run(587, || {
         let mut b = brd(4, 2, 2);
         let i = penta(&mut b, 100.0, 359.0, 800);
         b.coins.push(Coin::new(400, 345, 3));
@@ -321,7 +329,7 @@ pub fn register(r: &mut Reg) {
             }
         }
         let s = &b.starcatchers[i];
-        json!({"eaten_tick": eaten, "x": s.x, "reserve": s.hunger, "coins": coins(&b)})
+        json!({"eaten_tick": eaten, "x": s.x, "reserve": s.hunger, "coins": coins(&b), "face": s.facing})
     });
 
     // ---- Guppycruncher
@@ -378,28 +386,30 @@ pub fn register(r: &mut Reg) {
         }
         obj(out)
     });
+    // The bite alone (`Guppycruncher::contact`, the remaster's
+    // `_grubber_contact`); the guppy eaten leaves the tank.
     for (n, r0) in [(595, 100), (596, 500)] {
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut b = brd(1, 3, 1);
-            let i = grub(&mut b, 300.0, 250.0, r0 + 1);
-            b.guppycrunchers[i].chase_timer = 0;
+            let i = grub(&mut b, 300.0, 250.0, r0);
             guppy(&mut b, 300, 250, 0);
-            grub_tick(&mut b, i);
+            grub_contact(&mut b, i);
             let mut kinds = vec!["grubber"; b.guppycrunchers.len()];
             kinds.extend(b.guppies.iter().map(|_| "fish"));
-            json!({"reserve": b.guppycrunchers[i].hunger, "fish": kinds})
+            json!({"reserve": b.guppycrunchers[i].hunger, "fish": kinds,
+                "eat_anim": b.guppycrunchers[i].eat_anim})
         });
     }
-    r.partial(597, || {
+    r.run(597, || {
         let mut b = brd(1, 3, 1);
-        let i = grub(&mut b, 300.0, 250.0, 101);
-        b.guppycrunchers[i].chase_timer = 0;
+        let i = grub(&mut b, 300.0, 250.0, 100);
         guppy(&mut b, 300, 250, 1);
-        grub_tick(&mut b, i);
+        grub_contact(&mut b, i);
         guppy(&mut b, 300, 150, 0);
-        b.guppycrunchers[i].chase_timer = 0;
-        grub_tick(&mut b, i);
-        json!({"fish": b.guppycrunchers.len() + b.guppies.len()})
+        grub_contact(&mut b, i);
+        let g = &b.guppycrunchers[i];
+        json!({"reserve": g.hunger, "eat_anim": g.eat_anim,
+            "fish": b.guppycrunchers.len() + b.guppies.len()})
     });
     r.skip(598, Skip::RemasterOnly, "the immortal-fish QA cheat");
     // Events are presentation; the Beetle coin, its speed and value.
@@ -415,16 +425,19 @@ pub fn register(r: &mut Reg) {
         json!({"coin": [c.kind, c.widget_x - g.widget_x, c.widget_y - g.widget_y], "vy": c.vy,
             "value": c.value(), "larva_thr": g.drop_interval, "events": ev_types(&b.events)})
     });
-    r.partial(600, || {
+    r.run(600, || {
         let mut b = brd(3, 3, 1);
         let i = grub(&mut b, 300.0, 355.0, 1000);
         b.aliens.push(insaniquarium_sim::alien::Alien::new(
             300, 150, 1, &mut b.rng,
         ));
+        let g = &mut b.guppycrunchers[i];
+        g.drop_counter = g.drop_interval - 1;
         for _ in 0..5 {
             grub_tick(&mut b, i);
         }
-        json!({"reserve": b.guppycrunchers[i].hunger})
+        let g = &b.guppycrunchers[i];
+        json!({"larva_cnt": g.drop_counter, "reserve": g.hunger})
     });
     for st in 0..10 {
         r.run(601 + st as u32, move || wander_grub(st));
@@ -439,19 +452,20 @@ pub fn register(r: &mut Reg) {
         grub_tick(&mut b, i);
         json!({"x_hi": hi, "floor": fl, "x_lo": b.guppycrunchers[i].x, "y": b.guppycrunchers[i].y})
     });
-    r.partial(612, || {
+    // The level-start ctor (`_make_grubber(b, 300, false)`).
+    r.run(612, || {
         let mut b = brd(6, 3, 2);
-        let mut g = Guppycruncher::bought(&mut b.rng);
-        (g.x, g.y) = (300.0, 360.0);
+        let g = Guppycruncher::new(300, &mut b.rng);
+        let (r0, thr) = (g.hunger, g.drop_interval);
         b.guppycrunchers.push(g);
-        let mut last = "";
-        while !b.guppycrunchers.is_empty() {
-            let t = grub_tick(&mut b, 0);
-            if t.died {
-                last = "starved";
-            }
+        let mut n = 0;
+        while !b.guppycrunchers.is_empty() && n < 2000 {
+            grub_tick(&mut b, 0);
+            n += 1;
         }
-        json!({"last_event": last})
+        let last = crate::reg::events_json(&b.events).last().map(|e| e["type"].clone());
+        json!({"reserve0": r0, "ticks": n, "larva_thr": thr, "beetles": b.coins.len(),
+            "last_event": last})
     });
     // Starving: the board's own update. A Guppycruncher alone doesn't count
     // as a fish for the board's game-over check, so a grown guppy (which it

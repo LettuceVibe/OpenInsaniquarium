@@ -187,12 +187,24 @@ fn bil_target(cands: &[(i32, i32)], sheltered: &[bool]) -> Value {
 /// A tank-5 board with Cyrax (past his warp-in) at (250, 120) and Stinky,
 /// so his counters run (`_boss_board`).
 fn boss_board(seed: u32) -> Board {
+    let mut b = boss_only(seed);
+    b.add_pet_at(0, Some((100, 300)), false);
+    b
+}
+
+/// The remaster's `_boss_board` itself: Cyrax at (250, 120), no pets (for
+/// the tests that run his counters alone).
+fn boss_only(seed: u32) -> Board {
     let mut b = brd(seed, 5, 1);
     let mut boss = Alien::new(250, 120, BOSS, &mut b.rng);
     boss.warp = 0;
     b.boss = Some(boss);
-    b.add_pet_at(0, Some((100, 300)), false);
     b
+}
+
+/// `[type, ix, iy]` per alien (the remaster's `_alien_list`).
+fn alien_list(b: &Board) -> Vec<[i32; 3]> {
+    b.aliens.iter().map(|a| [a.kind, a.widget_x, a.widget_y]).collect()
 }
 
 /// The Bilaterus on a tank-5 board for the board-level pet tests: one
@@ -224,10 +236,11 @@ pub fn register(r: &mut Reg) {
     for (n, seed) in [(684, 1), (685, 2), (686, 3), (687, 4)] {
         r.partial(n, move || {
             let mut b = brd(seed, 4, 2);
-            let mut out = BilOut::default();
-            let bc = Bilaterus::new(300, 200, &mut b.rng, &mut out);
+            let k = b.spawn_bilaterus_only(300, 200);
+            let bc = &b.bilaterus[k];
             let (a, h) = (bc.head_a.as_ref().unwrap(), bc.head_b.as_ref().unwrap());
-            json!({"swapped_at_spawn": a.vx.abs() == 1.5, "head_a": head_obs(a), "head_b": head_obs(h)})
+            json!({"swapped_at_spawn": a.vx.abs() == 1.5, "head_a": head_obs(a), "head_b": head_obs(h),
+                "kind": "bil", "next_id": b.next_id()})
         });
     }
     r.skip(
@@ -320,13 +333,14 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "the immortal-fish cheat (qa_immortal_fish)",
     );
-    r.partial(701, || {
+    // The lead head's bite alone (`Board::bilaterus_contact_only`).
+    r.run(701, || {
         let mut b = tank5_bil(false, (310, 190), true);
-        b.update();
+        b.bilaterus_contact_only(0);
         let mut boss = Alien::new(0, 100, BOSS, &mut b.rng);
         boss.warp = 0;
         b.boss = Some(boss);
-        b.update();
+        b.bilaterus_contact_only(0);
         json!({"pets_lost": b.pets_lost, "events": ev_types(&b.events)})
     });
     r.skip(
@@ -559,20 +573,20 @@ pub fn register(r: &mut Reg) {
     });
 
     // ---- Final boss
-    // Through the board tick Cyrax wanders, so the minis' positions are not
-    // compared (the remaster's helper test keeps him still).
-    r.partial(734, || {
-        let mut b = boss_board(3);
+    // His counters alone (`Board::boss_counters_only`, `_boss_counters`).
+    r.run(734, || {
+        let mut b = boss_only(3);
         let mut ticks = Vec::new();
         for i in 0..160 {
             let n0 = b.aliens.len();
-            b.update();
+            b.boss_counters_only();
             if b.aliens.len() > n0 {
                 ticks.push(i + 1);
             }
         }
-        let mini_hp = b.aliens.iter().find(|a| a.kind == MINI).map(|a| a.health);
-        json!({"ticks": ticks, "mini_hp": mini_hp, "reinforce_counter": b.boss_summon})
+        let mini_hp = b.aliens.first().map(|a| a.health);
+        json!({"ticks": ticks, "minis": alien_list(&b), "mini_hp": mini_hp,
+            "reinforce_counter": b.boss_summon})
     });
     r.skip(
         735,
@@ -580,14 +594,13 @@ pub fn register(r: &mut Reg) {
         "Brutal difficulty (mini every 38 ticks)",
     );
     // The remaster runs `_boss_counters` alone (`Board::boss_counters_only`).
-    // Only when the summon comes and whether it is a Bilaterus are compared.
+    // Its 4th draw's Abyss Jaw (seeds 4, 5) is tank 6's, not ported.
     for (n, seed) in (736..=743).zip(1..) {
-        r.partial(n, move || {
-            let mut b = boss_board(seed);
+        r.run(n, move || {
+            let mut b = boss_only(seed);
             let mut at = -1;
             for i in 0..300 {
                 b.aliens.clear();
-                b.bilaterus.clear();
                 b.events.clear();
                 b.boss_counters_only();
                 let summoned = b.aliens.iter().any(|a| a.kind != MINI) || !b.bilaterus.is_empty();
@@ -595,8 +608,7 @@ pub fn register(r: &mut Reg) {
                     at = i + 1;
                 }
             }
-            let aliens: Vec<[i32; 3]> = b.aliens.iter().map(|a| [a.kind, a.widget_x, a.widget_y]).collect();
-            json!({"tick": at, "bilaterus": b.bilaterus.len(), "aliens": aliens,
+            json!({"tick": at, "bilaterus": b.bilaterus.len(), "aliens": alien_list(&b),
                 "events": ev_tuples(&b.events)})
         });
     }

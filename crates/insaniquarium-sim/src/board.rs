@@ -730,6 +730,12 @@ impl Board {
     /// flagged pet keeps its position (no floor or fixed spot), starts with
     /// the 360-tick recharge (0 for Presto) and the smoke puff.
     pub fn add_pet_at(&mut self, id: i32, at: Option<(i32, i32)>, presto: bool) {
+        self.add_pet_at_inner(id, at, presto);
+        // remaster: the new pet takes its object id now (`Board::take_id`).
+        self.stamp_new();
+    }
+
+    fn add_pet_at_inner(&mut self, id: i32, at: Option<(i32, i32)>, presto: bool) {
         use crate::presto::{PRESTO, RECHARGE};
         let (a, _b) = at.unwrap_or_else(|| {
             let a = self.rng.next_range(265) as i32 + 105;
@@ -1464,36 +1470,7 @@ impl Board {
                 if handled {
                     break;
                 }
-                // remaster: C39, a click on a kind-1 ball always lands and
-                // bats it (`click_missile`); its fish keeps the link.
-                if self.rules.remaster && self.missiles[mi].kind == 1 {
-                    if self.missiles[mi].click_bat(x, y) {
-                        // remaster: `click_missile` queues "hit".
-                        self.log(Event::at("hit", fx, fy));
-                        handled = true;
-                    }
-                    continue;
-                }
-                if self.missiles[mi].click_redirect(x, y) {
-                    // Kind 1: redirect; clear both the target fish's link
-                    // and the missile's target field.
-                    let id = self.missiles[mi].id;
-                    self.missiles[mi].target = None;
-                    for f in self.all_fish_mut() {
-                        if f.missile == Some(id) {
-                            f.missile = None;
-                        }
-                    }
-                    self.pet_targets.retain(|&(m, _)| m != id);
-                    handled = true;
-                } else if self.missiles[mi].clicked(x, y) {
-                    self.explode_missile(mi);
-                    // remaster: `click_missile` queues "hit" after the
-                    // missile's "explode".
-                    self.log(Event::at("hit", fx, fy));
-                    self.add_effect_shot(x - 40, y - 40, 2);
-                    handled = true;
-                }
+                handled = self.click_missile(mi, x, y);
             }
         }
         // Click flash `Shot` (no RNG), then the shot sound (2 draws).
@@ -1590,6 +1567,45 @@ impl Board {
         self.add_fresh_corpse(corpse);
     }
 
+    /// The click walk's step for missile `mi` (`0x004d82a0`): kind 0 →
+    /// explode, kind 1 → redirect (alien-kind5.md#64, alien-kind6.md#64).
+    /// True when the click was taken (the walk stops).
+    pub(crate) fn click_missile(&mut self, mi: usize, x: i32, y: i32) -> bool {
+        let (fx, fy) = (f64::from(x), f64::from(y));
+        // remaster: C39, a click on a kind-1 ball always lands and
+        // bats it (`click_missile`); its fish keeps the link.
+        if self.rules.remaster && self.missiles[mi].kind == 1 {
+            if self.missiles[mi].click_bat(x, y) {
+                // remaster: `click_missile` queues "hit".
+                self.log(Event::at("hit", fx, fy));
+                return true;
+            }
+            return false;
+        }
+        if self.missiles[mi].click_redirect(x, y) {
+            // Kind 1: redirect; clear both the target fish's link
+            // and the missile's target field.
+            let id = self.missiles[mi].id;
+            self.missiles[mi].target = None;
+            for f in self.all_fish_mut() {
+                if f.missile == Some(id) {
+                    f.missile = None;
+                }
+            }
+            self.pet_targets.retain(|&(m, _)| m != id);
+            true
+        } else if self.missiles[mi].clicked(x, y) {
+            self.explode_missile(mi);
+            // remaster: `click_missile` queues "hit" after the
+            // missile's "explode".
+            self.log(Event::at("hit", fx, fy));
+            self.add_effect_shot(x - 40, y - 40, 2);
+            true
+        } else {
+            false
+        }
+    }
+
     /// A bomb removed without being banked (`0x004d5510`): EXPLODE, then
     /// `r % 3 + 2` effect shots, each with its kind, y and x drawn.
     fn explode_bomb(&mut self, c: &Coin) {
@@ -1605,9 +1621,16 @@ impl Board {
 
     /// `EffectShot` (`0x005436f0`, see `alien::add_effect_shot`).
     fn add_effect_shot(&mut self, x: i32, y: i32, kind: i32) {
+        // remaster: C04, the remaster's effects are drawn without board
+        // draws: the shot's own draws go to the cosmetic global stream.
+        let rng = if self.rules.remaster {
+            &mut self.global_rng
+        } else {
+            &mut self.rng
+        };
         crate::alien::add_effect_shot_with(
             &mut self.shots,
-            &mut self.rng,
+            rng,
             x,
             y,
             kind,
@@ -2355,11 +2378,12 @@ impl Board {
             let id = self.next_missile_id;
             self.next_missile_id += 1;
             // remaster: C37, the row comes from the board stream.
-            let m = if self.rules.remaster {
+            let mut m = if self.rules.remaster {
                 crate::missile::Missile::new_missile(x, y, id, &mut self.rng).remastered()
             } else {
                 crate::missile::Missile::new_missile(x, y, id, &mut self.global_rng)
             };
+            m.seq = self.take_id();
             self.missiles.push(m);
             // remaster: `create_missile`'s record.
             self.log(Event::at("missile", f64::from(x), f64::from(y)));
@@ -2420,6 +2444,7 @@ impl Board {
                 crate::missile::Missile::new_missile_k1(x, y, id, &mut self.global_rng)
             };
             m.target = Some(0); // original stores fish ptr; we just need non-None for snapshot
+            m.seq = self.take_id();
             self.missiles.push(m);
             // remaster: `create_missile`'s record.
             self.log(Event::at("unleash", f64::from(x), f64::from(y)));
@@ -2449,6 +2474,8 @@ impl Board {
     fn spawn_bilaterus(&mut self, x: i32, y: i32) {
         let mut out = crate::bilaterus::BilOut::default();
         let bil = crate::bilaterus::Bilaterus::new(x, y, &mut self.rng, &mut out);
+        // remaster: it takes an object id (`create_bilaterus`).
+        self.take_id();
         self.bilaterus.push(bil);
         self.warps.push(Warp {
             counter: 36,
@@ -2537,91 +2564,119 @@ impl Board {
     fn update_bilateruses(&mut self) {
         let mut k = 0;
         while k < self.bilaterus.len() {
-            let shelter = self.shelter.is_some();
-            let mut refs: Vec<(u8, usize)> = (0..4u8)
-                .flat_map(|l| (0..self.fish_list(l).len()).map(move |j| (l, j)))
-                .collect();
-            // remaster: C03, one fish list in insertion order.
-            if self.rules.remaster {
-                refs.sort_by_key(|&(l, j)| self.fish_list(l)[j].seq);
-            }
-            let mut prey: Vec<crate::bilaterus::Prey> = refs
-                .iter()
-                .map(|&(l, j)| &self.fish_list(l)[j])
-                .map(|f| crate::bilaterus::Prey {
-                    widget_x: f.widget_x,
-                    widget_y: f.widget_y,
-                    size: f.size(),
-                    ultravore: f.is_ultravore(),
-                    sheltered: shelter && f.kind == crate::fish::FishKind::Guppy && f.stage < 2,
-                    gone: f.dead,
-                })
-                .collect();
-            // With Cyrax in, it hunts the pets too (tank5-and-bonus.md §2.6).
-            let n_fish = prey.len();
-            let pets = if self.boss.is_some() {
-                self.pet_views()
-            } else {
-                Vec::new()
-            };
-            prey.extend(pets.iter().map(|v| crate::bilaterus::Prey {
-                widget_x: v.widget_x,
-                widget_y: v.widget_y,
-                size: 80,
-                ultravore: false,
-                sheltered: false,
-                gone: false,
-            }));
+            let (refs, n_fish, pets, mut prey) = self.bilaterus_prey();
             let mut out = crate::bilaterus::BilOut::default();
             self.bilaterus[k].update(&mut prey, &mut self.rng, &mut out);
-            // remaster: its event records in order, "eaten" at the fish (a
-            // pet's comes from `lose_pet`).
-            let events: Vec<Event> = std::mem::take(&mut out.events)
-                .into_iter()
-                .filter_map(|e| {
-                    let at = match e {
-                        crate::bilaterus::BilEvent::Ate(i) if i < n_fish => {
-                            let f = &self.fish_list(refs[i].0)[refs[i].1];
-                            Some((f.x, f.y))
-                        }
-                        _ => None,
-                    };
-                    e.record(at)
-                })
-                .collect();
-            for e in events {
-                self.log(e);
-            }
-            let mut ate = std::mem::take(&mut out.ate);
-            let mut lost: Vec<(u8, usize)> = ate
-                .iter()
-                .filter(|&&i| i >= n_fish)
-                .map(|&i| pets[i - n_fish].at)
-                .collect();
-            ate.retain(|&i| i < n_fish);
-            lost.sort_unstable_by(|a, b| b.cmp(a));
-            for (l, j) in lost {
-                self.lose_pet(l, j, true);
-            }
-            if !ate.is_empty() {
-                let mut victims: Vec<(u8, usize)> = ate.iter().map(|&i| refs[i]).collect();
-                for &(l, j) in &victims {
-                    let f = &self.fish_list(l)[j];
-                    let (wx, wy) = (f.widget_x, f.widget_y);
-                    self.eat_gore(wx, wy);
-                }
-                victims.sort_unstable_by(|a, b| b.cmp(a));
-                for (l, j) in victims {
-                    self.fish_list_mut(l).remove(j);
-                    if l == 1 {
-                        self.carnivore_died();
-                    }
-                }
-            }
-            if self.bilaterus_out(k, out) {
+            if self.bilaterus_meals(k, out, &refs, n_fish, &pets) {
                 k += 1;
             }
         }
+    }
+
+    /// What a Bilaterus can eat: every fish (refs into the four fish lists),
+    /// then, with Cyrax in, every pet.
+    #[allow(clippy::type_complexity)]
+    fn bilaterus_prey(
+        &self,
+    ) -> (
+        Vec<(u8, usize)>,
+        usize,
+        Vec<final_battle::PetView>,
+        Vec<crate::bilaterus::Prey>,
+    ) {
+        let shelter = self.shelter.is_some();
+        let mut refs: Vec<(u8, usize)> = (0..4u8)
+            .flat_map(|l| (0..self.fish_list(l).len()).map(move |j| (l, j)))
+            .collect();
+        // remaster: C03, one fish list in insertion order.
+        if self.rules.remaster {
+            refs.sort_by_key(|&(l, j)| self.fish_list(l)[j].seq);
+        }
+        let mut prey: Vec<crate::bilaterus::Prey> = refs
+            .iter()
+            .map(|&(l, j)| &self.fish_list(l)[j])
+            .map(|f| crate::bilaterus::Prey {
+                widget_x: f.widget_x,
+                widget_y: f.widget_y,
+                size: f.size(),
+                ultravore: f.is_ultravore(),
+                sheltered: shelter && f.kind == crate::fish::FishKind::Guppy && f.stage < 2,
+                gone: f.dead,
+            })
+            .collect();
+        // With Cyrax in, it hunts the pets too (tank5-and-bonus.md §2.6).
+        let n_fish = prey.len();
+        let pets = if self.boss.is_some() {
+            self.pet_views()
+        } else {
+            Vec::new()
+        };
+        prey.extend(pets.iter().map(|v| crate::bilaterus::Prey {
+            widget_x: v.widget_x,
+            widget_y: v.widget_y,
+            size: 80,
+            ultravore: false,
+            sheltered: false,
+            gone: false,
+        }));
+        (refs, n_fish, pets, prey)
+    }
+
+    /// Bilaterus `k`'s update results: its records, the pets and fish it
+    /// ate, then [`Self::bilaterus_out`]. False when it is gone.
+    fn bilaterus_meals(
+        &mut self,
+        k: usize,
+        mut out: crate::bilaterus::BilOut,
+        refs: &[(u8, usize)],
+        n_fish: usize,
+        pets: &[final_battle::PetView],
+    ) -> bool {
+        // remaster: its event records in order, "eaten" at the fish (a
+        // pet's comes from `lose_pet`).
+        let events: Vec<Event> = std::mem::take(&mut out.events)
+            .into_iter()
+            .filter_map(|e| {
+                let at = match e {
+                    crate::bilaterus::BilEvent::Ate(i) if i < n_fish => {
+                        let f = &self.fish_list(refs[i].0)[refs[i].1];
+                        Some((f.x, f.y))
+                    }
+                    _ => None,
+                };
+                e.record(at)
+            })
+            .collect();
+        for e in events {
+            self.log(e);
+        }
+        let mut ate = std::mem::take(&mut out.ate);
+        let mut lost: Vec<(u8, usize)> = ate
+            .iter()
+            .filter(|&&i| i >= n_fish)
+            .map(|&i| pets[i - n_fish].at)
+            .collect();
+        ate.retain(|&i| i < n_fish);
+        lost.sort_unstable_by(|a, b| b.cmp(a));
+        for (l, j) in lost {
+            self.lose_pet(l, j, true);
+        }
+        if !ate.is_empty() {
+            let mut victims: Vec<(u8, usize)> = ate.iter().map(|&i| refs[i]).collect();
+            for &(l, j) in &victims {
+                let f = &self.fish_list(l)[j];
+                let (wx, wy) = (f.widget_x, f.widget_y);
+                self.eat_gore(wx, wy);
+            }
+            victims.sort_unstable_by(|a, b| b.cmp(a));
+            for (l, j) in victims {
+                self.fish_list_mut(l).remove(j);
+                if l == 1 {
+                    self.carnivore_died();
+                }
+            }
+        }
+        self.bilaterus_out(k, out)
     }
 
     /// `Alien` death (`0x004f9c70`), kind 1.
@@ -4055,6 +4110,27 @@ impl Board {
     /// Alien `i`'s update (`+0xb8`, pass 1) and what it does to the board;
     /// false when it died (and was removed).
     fn update_alien_at(&mut self, i: usize) -> bool {
+        self.update_alien_with(i, |a, prey, mask, prefer, foods, rng, out| {
+            a.update_with_food(prey, mask, prefer, foods, rng, out);
+        })
+    }
+
+    /// [`Self::update_alien_at`] with `step` in place of the alien's own
+    /// update (remaster: C10, `alien_contact_only` runs the bite alone).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn update_alien_with(
+        &mut self,
+        i: usize,
+        step: impl FnOnce(
+            &mut Alien,
+            &[&Fish],
+            &[bool],
+            Option<usize>,
+            &[crate::alien::FoodView],
+            &mut MtRand,
+            &mut AlienOut,
+        ),
+    ) -> bool {
         let mut out = AlienOut::default();
         // Wadsworth's shelter hides small and medium guppies from every
         // alien (`0x00500ff0`). Indices stay those of the full list.
@@ -4099,7 +4175,8 @@ impl Board {
             })
             .collect();
         self.aliens[i].remaster = self.rules.remaster;
-        self.aliens[i].update_with_food(
+        step(
+            &mut self.aliens[i],
             &prey,
             &prey_mask,
             prefer,
@@ -4144,7 +4221,14 @@ impl Board {
             let (ax, ay) = (self.aliens[i].x, self.aliens[i].y);
             self.log(Event::at("gus_eat", ax, ay));
             if self.sample_ready(0x138, 3) {
-                let s = Sound::slurp(self.rng.next_range(5));
+                // remaster: C04, the remaster's view plays the slurp; the
+                // board makes no variant draw (variant 0).
+                let v = if self.rules.remaster {
+                    0
+                } else {
+                    self.rng.next_range(5)
+                };
+                let s = Sound::slurp(v);
                 self.sounds.push(s.into());
             }
             self.foods.remove(fi);
@@ -4180,6 +4264,15 @@ impl Board {
             } else {
                 self.breeders.remove(g - ng - nc - nb - ns - nu)
             };
+            // remaster: `_alien_contact` drops the missile homing on the
+            // fish (`_drop_missile`) before its "eaten".
+            if self.rules.remaster
+                && let Some(mi) = victim
+                    .missile
+                    .and_then(|id| self.missiles.iter().position(|m| m.id == id))
+            {
+                self.explode_missile(mi);
+            }
             // remaster: `_alien_contact` queues "eaten" at the fish.
             self.log(Event::at("eaten", victim.x, victim.y));
             self.eat_gore(victim.widget_x, victim.widget_y);
@@ -4490,11 +4583,12 @@ impl Board {
             // `0x00544130`: onto `+0xdc` (after `+0xb4` in z-order, so it
             // updates this tick), the alien's `+0x98` set; GROW gap 3.
             // remaster: C37, the row comes from the board stream.
-            let ball = if self.rules.remaster {
+            let mut ball = if self.rules.remaster {
                 crate::missile::Missile::new_ball(x, y, t, &mut self.rng).remastered()
             } else {
                 crate::missile::Missile::new_ball(x, y, t, &mut self.global_rng)
             };
+            ball.seq = self.take_id();
             self.missiles.push(ball);
             // remaster: `create_missile`'s record (a ball).
             self.log(Event::at("snd_grow", f64::from(x), f64::from(y)));

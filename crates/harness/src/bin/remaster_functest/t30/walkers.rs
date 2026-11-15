@@ -4,27 +4,31 @@
 use super::*;
 use crate::reg::Skip;
 
-/// The spawn observation (remaster `SPAWN_KEYS` that have a counterpart here). Our
-/// pets carry no width/height or Seymour/id counters, so those are left out.
+/// The spawn observation (remaster `SPAWN_KEYS` that have a counterpart here).
+/// Left out: `glow` (Deluxe `+0x258`, not modelled) and the remaster's
+/// `abil2`/`angie_cd`, which nothing reads.
 fn spawn_obs(b: &mut Board) -> Value {
     let mut o = if let Some(p) = b.pets.first() {
+        let (w, h) = p.widget_size();
         json!({"kind": "pet", "pet": p.id, "x": p.x, "y": p.y, "ix": p.widget_x, "iy": p.widget_y,
             "div": p.divisor, "state": p.mode, "c1b8": p.unk_1b8, "c194": p.counter,
-            "vx": p.vx, "vy": p.vy, "face": p.facing})
+            "vx": p.vx, "vy": p.vy, "face": p.facing, "w": w, "h": h})
     } else {
         let f = &b.fish_pets[0];
         let mut o = json!({"kind": "fpet", "pet": fish_pet_id(f), "x": f.x, "y": f.y,
             "ix": f.widget_x, "iy": f.widget_y, "w": f.widget_w(), "div": f.divisor, "state": f.mode,
             "drop_thr": f.coin_interval, "drop_cnt": f.coin_timer, "ymax": f.floor_y, "ymin": f.ceil_y,
             "xmin": f.min_x, "xmax": f.max_x, "vx": f.vx, "vy": f.vy, "face": f.facing,
-            "reserve": f.hunger, "stage": f.stage});
+            "reserve": f.hunger, "stage": f.stage, "h": f.widget_h(), "c248": f.puff,
+            "morph_cd": f.recharge});
         let extra = match f.kind {
             FishKind::Amp => json!({"confirm": f.clicks}),
             FishKind::Walter => {
                 json!({"punches": f.punches, "cool": f.tired, "awake": f.tired == 0})
             }
             FishKind::Brinkley => json!({"food_count": f.count_240, "eat_cd": f.timer_23c}),
-            FishKind::Stanley => json!({"morph": f.grow}),
+            FishKind::Stanley => json!({"morph": f.grow, "shot_cd": f.timer_23c}),
+            FishKind::Gash => json!({"c1c8": f.eat_timer}),
             FishKind::Wadsworth => json!({"shelter_on": f.blink}),
             _ => json!({}),
         };
@@ -33,6 +37,11 @@ fn spawn_obs(b: &mut Board) -> Value {
         }
         o
     };
+    // The remaster's Seymour count (coin slowing): Seymours in the tank,
+    // plus those Presto changed away from (C30).
+    let seymours = b.fish_pets.iter().filter(|f| f.kind == FishKind::Seymour).count();
+    o["seymour"] = json!(seymours as u32 + b.seymour_left);
+    o["next_id"] = json!(b.next_id());
     o["rand_after"] = json!(b.rng.next_u31() % 1000);
     o
 }

@@ -606,28 +606,38 @@ pub fn register(r: &mut Reg) {
         let (t1, t2, t3) = (fire(&[]), fire(&[0]), fire(&[0, 1]));
         json!({"first": t1, "second": t2, "third_is_null": t3.is_none()})
     });
-    // The balls' sizes are not fields of ours, so the shot list is not
-    // compared.
-    r.partial(820, || {
+    // Stanley on the board, its update alone (`update_fish_pet_only`): the
+    // board makes his balls.
+    r.run(820, || {
         let mut b = brd(5, 1, 3);
         let mut f = stanley(&mut b, 200, 200);
-        let mut aliens = vec![Alien::new(400, 120, 1, &mut b.rng)];
-        let mut balled = Vec::new();
+        (f.facing, f.mode) = (1.0, 1);
+        b.fish_pets.push(f);
+        b.aliens.push(Alien::new(400, 120, 1, &mut b.rng));
+        b.has_aliens = true;
         let mut armed = -1;
+        let mut shots = Vec::new();
         for i in 0..320 {
             if i == 150 {
                 let a = Alien::new(100, 120, 3, &mut b.rng);
-                aliens.push(a);
+                b.aliens.push(a);
             }
-            let out = stan_tick(&mut b, &mut f, &aliens, &balled, &[]);
-            if armed < 0 && f.grow == 10 {
+            let n0 = b.missiles.len();
+            b.update_fish_pet_only(0);
+            if armed < 0 && b.fish_pets[0].grow == 10 {
                 armed = i + 1;
             }
-            if let Some((_, _, t)) = out.ball {
-                balled.push(t);
+            if b.missiles.len() > n0 {
+                let m = b.missiles.last().unwrap();
+                let t = m.target.map(|t| b.aliens[t].kind);
+                shots.push(json!([i + 1, m.kind, t, m.size(), m.divisor]));
             }
         }
-        json!({"armed_tick": armed, "shot_cd": f.timer_23c})
+        let snd = crate::reg::events_json(&b.events)
+            .iter()
+            .filter(|e| e["type"] == "snd_grow")
+            .count();
+        json!({"armed_tick": armed, "shot_cd": b.fish_pets[0].timer_23c, "shots": shots, "snd": snd})
     });
     r.run(821, || {
         let mut out = Vec::new();

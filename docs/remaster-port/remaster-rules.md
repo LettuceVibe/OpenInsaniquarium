@@ -129,6 +129,14 @@ under any rules, so the Rust tests can ask the same question: `static`
 | `update_dead_fish_only()` | the dead-fish fade only |
 | `boss_counters_only()` | the final-battle boss counters only |
 | `stamp_new()`, `fish_order()`, `find_fish(seq)`, `no_fish()` | the insertion order helpers |
+| `next_id()` | the remaster's next object id (fish, pets, Bilateruses, missiles; not food) |
+| `alien_contact_only(i)` | an alien's bite alone (Gus's food bite; with Cyrax in, pets first) |
+| `bilaterus_contact_only(k)` | a Bilaterus's leading-head bite alone (`Bilaterus::lead_contact`) |
+| `spawn_bilaterus_only(x, y)` | `create_bilaterus` alone |
+| `create_missile_only(x, y, target, kind)` | `create_missile` alone (target: fish list 0–3, 4 fish pet, 5 pet, 6 alien) |
+| `click_missile_only(mi, x, y)` | a laser click on one missile alone |
+| `update_boss_only()` / `boss_death_only()` | Cyrax's update / death alone |
+| `Fish::contact_only`, `Fish::breeder_growth_only`, `Guppycruncher::contact` | a fish's bite or a breeder's growth alone |
 
 More hooks for the core loop (`new_fish`, `new_food`, `spawn_food`, `update_coins_only`, …) and
 the board counters `earned`, `last_click_ms` and `potion_kills`: `remaster-core.md`.
@@ -185,8 +193,8 @@ that checks one of them still fails. `static`
 
 - `zap`'s zz/rico come from our click's own two zap draws, so they match only where those
   draws do.
-- The game-over check runs at the end of our full update; remaster tests that call one helper
-  (`_bil_contact`, `_alien_contact`) see no `over` record.
+- The game-over check runs at the end of our full update. Remaster tests that call one helper
+  (`_bil_contact`, `_alien_contact`) see no `over` record; the contact hooks above make none.
 
 ## 6. Open questions
 

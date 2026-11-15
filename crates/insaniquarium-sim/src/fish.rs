@@ -555,6 +555,28 @@ impl Fish {
         }
     }
 
+    /// The hunter's bite alone (the remaster's `_oscar_eat_test`,
+    /// `_gekko_eat_test`, `_ultra_contact`): eat the prey in the mouth box
+    /// (`w.guppies` is the prey list), or open the mouth at one near.
+    /// Other kinds do nothing.
+    pub fn contact_only(&mut self, w: &mut World<'_>) {
+        if self.is_carnivore() {
+            self.bite_check(w);
+        } else if self.is_beetlemuncher() && w.remaster {
+            self.beetle_eat_test(w);
+        } else if self.is_ultravore() {
+            self.ultra_contact(w);
+        }
+    }
+
+    /// A Breeder's growth check alone (the remaster's `_breeder_growth`):
+    /// with its pellets counted, the next stage (up to large).
+    pub fn breeder_growth_only(&mut self, w: &mut World<'_>) {
+        if self.is_breeder() {
+            self.breeder_growth(w);
+        }
+    }
+
     /// One meal of `food` alone (the remaster's `_feed`): hunger, growth
     /// and stage. A potion (food kind 2) turns a small, medium or large
     /// guppy into a nose; any other eater takes it as a plain pellet.
@@ -1418,6 +1440,14 @@ impl Fish {
         self.hunger = (self.hunger + gain).min(cap);
         self.growth += growth;
         w.log(self.eat_event());
+        self.breeder_growth(w);
+        if was_hungry && !self.looks_hungry() {
+            self.start_fade(false);
+        }
+    }
+
+    /// Breeder growth (remaster `_breeder_growth`, tank4.md §2.3).
+    fn breeder_growth(&mut self, w: &mut World<'_>) {
         if self.growth >= self.growth_needed && self.stage < 2 {
             self.stage += 1;
             if self.stage == 1 {
@@ -1433,9 +1463,6 @@ impl Fish {
             if w.sample_ready(0x122, 3) {
                 w.sounds.push(Sound::Grow.into());
             }
-        }
-        if was_hungry && !self.looks_hungry() {
-            self.start_fade(false);
         }
     }
 
@@ -1508,7 +1535,13 @@ impl Fish {
         if target.is_none() {
             return false;
         }
-        // Contact (`_ultra_contact`): mouth as floats.
+        self.ultra_contact(w);
+        true
+    }
+
+    /// Contact (`_ultra_contact`): eat the first carnivore in the mouth
+    /// box, or open the mouth at one near. Mouth as floats.
+    fn ultra_contact(&mut self, w: &mut World<'_>) {
         let (mx, my) = (self.x + 80.0, self.y + 90.0);
         for i in 0..w.guppies.len() {
             let c = &w.guppies[i];
@@ -1525,7 +1558,7 @@ impl Fish {
                 if self.eat_timer == 0 {
                     self.eat_timer = 8;
                 }
-                return true;
+                return;
             }
             if self.eat_timer == 0
                 && cx - 70.0 < mx
@@ -1534,10 +1567,9 @@ impl Fish {
                 && my < cy + 100.0
             {
                 self.eat_timer = 20;
-                return true;
+                return;
             }
         }
-        true
     }
 
     /// `_ultra_seek` steering bands toward carnivore widget (`tx`, `ty`).

@@ -545,6 +545,14 @@ impl Bilaterus {
         }
     }
 
+    /// remaster: C10, `_bil_contact` on the leading head alone (no move):
+    /// the first prey it touches is eaten.
+    pub fn lead_contact(&self, prey: &mut [Prey], out: &mut BilOut) {
+        if let Some(h) = &self.head_a {
+            Self::contact(h, prey, out);
+        }
+    }
+
     /// The leading head's widget position.
     pub fn head(&self) -> Option<(i32, i32)> {
         self.head_a.as_ref().map(|h| (h.widget_x, h.widget_y))

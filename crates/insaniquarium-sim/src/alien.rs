@@ -455,6 +455,15 @@ impl Alien {
         }
         // Eat test: food (the alien's double position, no kind check),
         // then fish once the eat delay is over.
+        self.gus_eat_food(foods, out);
+        if self.eat_delay <= 0 {
+            self.gus_eat_fish(guppies, hidden, prefer, out);
+        }
+    }
+
+    /// Gus's food bite: the first pellet around his centre (his double
+    /// position, no kind check) while he isn't chewing (cooldown < 6).
+    fn gus_eat_food(&mut self, foods: &[FoodView], out: &mut AlienOut) {
         let (ax, ay) = (self.x + 80.0, self.y + 80.0);
         if self.cooldown < 6 {
             out.ate_food = foods.iter().position(|f| {
@@ -473,15 +482,43 @@ impl Alien {
                 self.cooldown = 10;
             }
         }
-        if self.eat_delay <= 0 {
-            out.ate = self.eat_test(guppies, hidden, prefer);
-            // The "ate" hook (`0x004d45a0`), kind 4: the gulp and 15 HP,
-            // inside this update (before its timers and death check).
-            // remaster: C36, the remaster's Gus loses nothing.
-            if out.ate.is_some() && !self.remaster {
-                self.cooldown = 10;
-                self.health -= 15.0;
+    }
+
+    /// Gus's fish bite (after his eat delay).
+    fn gus_eat_fish(
+        &mut self,
+        guppies: &[&Fish],
+        hidden: &[bool],
+        prefer: Option<usize>,
+        out: &mut AlienOut,
+    ) {
+        out.ate = self.eat_test(guppies, hidden, prefer);
+        // The "ate" hook (`0x004d45a0`), kind 4: the gulp and 15 HP,
+        // inside this update (before its timers and death check).
+        // remaster: C36, the remaster's Gus loses nothing.
+        if out.ate.is_some() && !self.remaster {
+            self.cooldown = 10;
+            self.health -= 15.0;
+        }
+    }
+
+    /// remaster: C10, the bite alone (the remaster's `_alien_contact`):
+    /// Gus's food bite, then (Gus only after his eat delay) the first fish
+    /// in the eat box. No move, timers or death check.
+    pub fn contact_only(
+        &mut self,
+        guppies: &[&Fish],
+        hidden: &[bool],
+        foods: &[FoodView],
+        out: &mut AlienOut,
+    ) {
+        if self.kind == 4 {
+            self.gus_eat_food(foods, out);
+            if self.eat_delay <= 0 {
+                self.gus_eat_fish(guppies, hidden, None, out);
             }
+        } else if !matches!(self.kind, 5 | 6) {
+            out.ate = self.eat_test(guppies, hidden, None);
         }
     }
 
@@ -671,12 +708,19 @@ impl Alien {
     /// interval (`rand(50) + 150`), start the fire animation if any missile
     /// went out, then the animation step the update postponed.
     pub fn finish_volley(&mut self, fired: bool, rng: &mut MtRand) {
+        self.reset_volley(fired, rng);
+        self.animate();
+    }
+
+    /// `finish_volley` without the postponed animation step: the
+    /// remaster's alien-shoot helper alone (C10), whose update animates
+    /// separately afterwards.
+    pub fn reset_volley(&mut self, fired: bool, rng: &mut MtRand) {
         self.fire_timer = 0;
         self.fire_interval = rng.next_range(50) as i32 + 150;
         if fired && self.fire_anim == 0 {
             self.fire_anim = 10;
         }
-        self.animate();
     }
 
     /// §3.4 (`0x004daa00`): animation; strokes also move the alien.

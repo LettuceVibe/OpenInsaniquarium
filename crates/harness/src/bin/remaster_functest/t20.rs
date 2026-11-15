@@ -89,6 +89,20 @@ pub struct Tick {
 /// its results: eaten prey and Larvæ removed, newborns appended to the
 /// guppies, corpses added. Like the remaster's `update_fish(b, f)`.
 pub fn fish_tick(b: &mut Board, f: &mut Fish, prey: Prey) -> Tick {
+    fish_call(b, f, prey, |f, env, w| {
+        f.update(env, w);
+    })
+}
+
+/// [`fish_tick`] with `op` in place of the whole update: one of the fish
+/// update's single-step hooks (`Fish::hunger_only`, `Fish::contact_only`,
+/// ...), as the remaster's tests call one helper of `update_fish`.
+pub fn fish_call(
+    b: &mut Board,
+    f: &mut Fish,
+    prey: Prey,
+    op: impl FnOnce(&mut Fish, FishEnv, &mut World<'_>),
+) -> Tick {
     let env = FishEnv {
         paused: false,
         has_aliens: b.aliens_in(),
@@ -135,7 +149,7 @@ pub fn fish_tick(b: &mut Board, f: &mut Fish, prey: Prey) -> Tick {
             babies: &mut babies,
             remaster: crate::reg::RULES.remaster,
         };
-        f.update(env, &mut w);
+        op(f, env, &mut w);
     }
     let mut eaten = t.eaten.clone();
     eaten.sort_unstable();

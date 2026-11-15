@@ -203,6 +203,18 @@ impl Board {
         }
     }
 
+    /// remaster: C10, Cyrax's update alone (the remaster's alien update
+    /// called on the boss).
+    pub fn update_boss_only(&mut self) {
+        self.update_boss();
+    }
+
+    /// remaster: C10, Cyrax's death alone (the remaster's alien death
+    /// called on the boss), without the laser shot that kills him.
+    pub fn boss_death_only(&mut self) {
+        self.boss_death();
+    }
+
     /// Cyrax's update (§2.5): the warp-in freeze, his summons while pets
     /// are left, then wander, move and animate. He dies only to the laser.
     fn update_boss(&mut self) {
@@ -235,7 +247,12 @@ impl Board {
                 let x = self.rng.next_range(450) as i32 + 20;
                 let y = self.rng.next_range(195) as i32 + 105;
                 // remaster: a 4th draw, `r % 5 == 0`, swaps in the tank-6
-                // Abyss Jaw; not ported, so not drawn.
+                // Abyss Jaw. The Jaw is not ported: the draw is made so the
+                // stream stays the remaster's, and the rolled wave comes
+                // instead.
+                if self.rules.remaster {
+                    let _jaw = self.rng.next_range(5) == 0;
+                }
                 self.summon(sel, x, y);
             }
         }
