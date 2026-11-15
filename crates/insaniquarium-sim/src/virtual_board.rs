@@ -245,6 +245,7 @@ impl Board {
     pub fn vt_set_pets(&mut self, ids: &[i32]) {
         self.pets.clear();
         self.fish_pets.clear();
+        self.t6w.pets.clear();
         for &id in ids {
             self.add_pet(id);
         }

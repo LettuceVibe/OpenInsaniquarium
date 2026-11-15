@@ -407,6 +407,8 @@ impl Board {
             .iter()
             .map(|p| p.seq)
             .chain(self.fish_pets.iter().map(|f| f.seq))
+            // remaster: the tank-6 pets (ids 24-28) in the same pass.
+            .chain(self.t6w.pets.iter().map(|p| p.id))
             .collect();
         order.sort_unstable();
         for seq in order {
@@ -417,6 +419,8 @@ impl Board {
                 self.update_one_pet(PetList::Walker, i);
             } else if let Some(i) = self.fish_pets.iter().position(|f| f.seq == seq) {
                 self.update_one_pet(PetList::Fish, i);
+            } else if let Some(k) = self.t6w.pets.iter().position(|p| p.id == seq) {
+                self.t6_update_pet(k);
             }
             self.stamp_new();
         }
@@ -468,6 +472,8 @@ impl Board {
         self.money = (self.money + banked).min(9_999_999);
         // remaster: coins reaching the counter are earned (`_credit`).
         self.note_earned(banked);
+        // remaster: Puck's cores and traps (`Tank6Pets.update_cores`).
+        self.t6_update_cores();
         self.stamp_new();
         // remaster: tank 6's bubbles, pearls and BellConchs
         // (`Tank6.update_board`), before the over check.

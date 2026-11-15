@@ -318,6 +318,7 @@ pub fn alien_from_raw(b: &[u8]) -> Alien {
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
         remaster: false,
+        t6: Default::default(),
     }
 }
 

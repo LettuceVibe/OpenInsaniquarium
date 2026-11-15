@@ -187,7 +187,8 @@ fn hp_lost(a: &Alien) -> f64 {
 
 pub fn register(r: &mut Reg) {
     // --- creation ---
-    for (n, kind) in (1046..).zip([1, 2, 3, 4, 5, 6, 7, 20]) {
+    // remaster: 1057 is the Abyss Jaw (docs/remaster-port/tank6-jaw-pets.md).
+    for (n, kind) in (1046..1054).chain([1057]).zip([1, 2, 3, 4, 5, 6, 7, 20, 28]) {
         r.partial(n, move || {
             // `new_alien` on a new board (the ctor and the board's settings).
             let a = bare(7, 1, 1).new_alien(300, 150, kind);
@@ -199,14 +200,15 @@ pub fn register(r: &mut Reg) {
             });
             o["ptimer"] = json!(a.state_timer);
             o["pthr"] = json!(a.state_period);
+            o["has_jaw_state"] = json!(a.t6.jaw.is_some());
             o
         });
     }
     r.skip_range(
         1054,
-        1057,
+        1056,
         Skip::RemasterOnly,
-        "tank-6 alien types 22/23/24/28",
+        "tank-6 alien types 22/23/24",
     );
     r.skip(1058, Skip::RemasterOnly, "difficulty levels");
     r.partial(1059, || {

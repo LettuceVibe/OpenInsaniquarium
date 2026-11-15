@@ -4,7 +4,13 @@
 //! TODO(M4): the original's `.dat` importer.
 
 /// Pets in profile order (id = index). Ids 20–23 aren't won from eggs.
-pub const PET_COUNT: usize = 24;
+/// remaster: ids 24-28 are tank 6's pets (Momo, Iris, Taro, Riff, Puck),
+/// earned by a first win of 6-1 … 6-5; Deluxe never owns them.
+pub const PET_COUNT: usize = 29;
+
+/// The Deluxe pets (ids 0-23); a save without a tank-6 pet lists only
+/// these, as before tank 6.
+pub const DELUXE_PET_COUNT: usize = 24;
 
 /// Hatch id for the tank 4-5 boss reveal (no pet).
 pub const BOSS_REVEAL: i32 = 999;
@@ -78,6 +84,9 @@ pub struct Profile {
     /// (`t6_bonus_run`).
     pub t6_bonus_count: i32,
     pub t6_bonus_run: Option<(i32, bool)>,
+    /// remaster: the most pets saved in a won final battle
+    /// (`final_boss_pets`, of 23). Save key `final_boss_pets`.
+    pub final_boss_pets: i32,
 }
 
 /// remaster: the save layout version with tank 6 (`t6_ver`).
@@ -119,6 +128,7 @@ impl Default for Profile {
             t6_story: 0,
             t6_bonus_count: 0,
             t6_bonus_run: None,
+            final_boss_pets: 0,
         }
     }
 }
@@ -200,8 +210,10 @@ impl Profile {
     fn complete_remaster_stage(&mut self, level: i32) -> i32 {
         let first = self.done.insert((6, level));
         let reward = t6_reward(level).filter(|_| first);
-        if reward.is_some() {
+        if let Some(id) = reward {
             self.pending_hatch = reward;
+            // The pet is owned from now on (`earned_pets`: a done 6-x).
+            self.pets[id as usize] = true;
         }
         if level >= 5 {
             (self.tank, self.level) = (6, 6);
@@ -357,7 +369,14 @@ impl Profile {
     /// The save file's text: `key=value` lines; pet lists are 0/1 strings
     /// in id order.
     pub fn to_text(&self) -> String {
-        let bits = |a: &[bool; PET_COUNT]| a.iter().map(|&b| if b { '1' } else { '0' }).collect::<String>();
+        // remaster: the tank-6 pets' flags only once one is owned or
+        // chosen, so a save without them is as before.
+        let n = if self.pets[DELUXE_PET_COUNT..].iter().chain(&self.chosen[DELUXE_PET_COUNT..]).any(|&b| b) {
+            PET_COUNT
+        } else {
+            DELUXE_PET_COUNT
+        };
+        let bits = |a: &[bool; PET_COUNT]| a[..n].iter().map(|&b| if b { '1' } else { '0' }).collect::<String>();
         format!(
             "# OpenInsaniquarium adventure save.\n\
              tank={}\nlevel={}\npets={}\nshells={}\ntimes_beaten={}\ncompleted={}\n\
@@ -410,6 +429,9 @@ impl Profile {
         if let Some((t, paid)) = self.t6_bonus_run {
             out += &format!("t6_bonus_run={t}:{}\n", paid as u8);
         }
+        if self.final_boss_pets != 0 {
+            out += &format!("final_boss_pets={}\n", self.final_boss_pets);
+        }
         out
     }
 
@@ -436,7 +458,7 @@ impl Profile {
                 "completed" => p.completed = v == "1",
                 "chosen" => bits(v, &mut p.chosen),
                 "bonus_purchases" => p.bonus_purchases = int.unwrap_or(0).max(0),
-                "pet_slots" => p.pet_slots = int.unwrap_or(3).clamp(3, PET_COUNT as i32),
+                "pet_slots" => p.pet_slots = int.unwrap_or(3).clamp(3, DELUXE_PET_COUNT as i32),
                 "story" => p.story = crate::story::StoryBook::parse(v),
                 "picks" => {
                     p.picks = v
@@ -475,7 +497,15 @@ impl Profile {
                 "t6_bonus_run" => {
                     p.t6_bonus_run = v.split_once(':').and_then(|(t, paid)| Some((t.parse().ok()?, paid == "1")))
                 }
+                "final_boss_pets" => p.final_boss_pets = int.unwrap_or(0).clamp(0, 23),
                 _ => {}
+            }
+        }
+        // remaster: a won 6-x owns its pet (`earned_pets`), also in a save
+        // whose pet flags predate it.
+        for l in 1..=5 {
+            if let Some(id) = t6_reward(l).filter(|_| p.done.contains(&(6, l))) {
+                p.pets[id as usize] = true;
             }
         }
         p.tank = tank?;
@@ -516,6 +546,29 @@ mod tests {
         assert_eq!(p.bonuses(), vec![1, 3]);
         assert_eq!(Profile::parse(&p.to_text()), Some(p));
         assert_eq!(Profile::parse("junk"), None);
+    }
+
+    #[test]
+    fn tank6_pets_are_owned_and_saved_without_changing_older_saves() {
+        // A save without tank-6 pets lists the 24 Deluxe pets, as before.
+        let mut p = Profile::default();
+        p.pets[3] = true;
+        let text = p.to_text();
+        assert!(text.contains(&format!("pets={}\n", "000100000000000000000000")));
+        // A 24-pet save reads as before (pets 24-28 not owned).
+        assert_eq!(Profile::parse(&text), Some(p.clone()));
+        // A first win of 6-2 owns Iris (25) and waits for her hatch.
+        p.complete_remaster_stage(1);
+        p.complete_remaster_stage(2);
+        assert!(p.pets[25] && p.pending_hatch == Some(25));
+        p.picks = vec![25, 3];
+        assert_eq!(p.level_pets_for(true), vec![25, 3]);
+        let text = p.to_text();
+        assert!(text.contains("pets=00010000000000000000000011000\n"));
+        assert_eq!(Profile::parse(&text), Some(p));
+        // An older save with 6-1 won (and no pet flag for it) owns Momo.
+        let old = "tank=6\nlevel=2\npets=000000000000000000000000\ndone=6-1\n";
+        assert!(Profile::parse(old).is_some_and(|p| p.pets[24] && !p.pets[25]));
     }
 
     #[test]

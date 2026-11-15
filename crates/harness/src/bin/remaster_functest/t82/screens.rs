@@ -47,7 +47,7 @@ fn setup_screen(upgrades: bool) -> Rig {
 const PET_KEYS: [&str; PET_COUNT] = [
     "stinky", "niko", "itchy", "prego", "zorf", "clyde", "vert", "rufus", "meryl", "wadsworth",
     "seymour", "shrapnel", "gumbo", "blip", "rhubarb", "nimbus", "amp", "gash", "angie", "presto",
-    "brinkley", "nostradamus", "stanley", "walter",
+    "brinkley", "nostradamus", "stanley", "walter", "momo", "iris", "taro", "riff", "puck",
 ];
 
 /// The remaster's key of pet `id`.

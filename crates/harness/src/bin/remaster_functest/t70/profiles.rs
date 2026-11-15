@@ -33,6 +33,11 @@ const PET_KEYS: [&str; PET_COUNT] = [
     "nostradamus",
     "stanley",
     "walter",
+    "momo",
+    "iris",
+    "taro",
+    "riff",
+    "puck",
 ];
 
 fn pet_key(id: i32) -> &'static str {

@@ -882,6 +882,13 @@ impl Game {
         if board.level_complete {
             if board.tank == 5 {
                 self.final_pets_lost = Some(board.pets_lost.len() as i32);
+                if self.rules.remaster {
+                    // remaster: `complete_final_boss(saved)` keeps the best.
+                    let all = crate::board::FINAL_PETS.count()
+                        + crate::board::FINAL_PETS_T6.count();
+                    let saved = all as i32 - board.pets_lost.len() as i32;
+                    self.profile.final_boss_pets = self.profile.final_boss_pets.max(saved);
+                }
             }
             // A won level's save is gone (remaster `_on_level_done`).
             self.level_log = None;
@@ -964,10 +971,11 @@ impl Game {
             if self.rules.remaster
                 && let Some(lost) = self.final_pets_lost.take()
             {
-                // remaster: C50 the crawl ends on CONGRATULATIONS!.
-                // The final battle's 18 pets (`final_battle.rs` FINAL_PETS;
-                // the remaster's 23 include its tank-6 pets).
-                let total = 18;
+                // remaster: C50 the crawl ends on CONGRATULATIONS!, of the
+                // final battle's 23 pets (`final_battle.rs` FINAL_PETS and
+                // the tank-6 pets FINAL_PETS_T6).
+                let total = crate::board::FINAL_PETS.count() as i32
+                    + crate::board::FINAL_PETS_T6.count() as i32;
                 self.screen = Screen::Notice(Notice::Congratulations {
                     saved: total - lost,
                     total,
@@ -1621,6 +1629,7 @@ mod tests {
         assert!(b.boss.is_some());
         b.pets.clear();
         b.fish_pets.clear();
+        b.t6w.pets.clear();
         g.step_tank(&[]);
         assert_eq!(g.board().unwrap().dialog, Some(crate::board::Dialog::GameOver));
         for _ in 0..crate::board::DIALOG_BUTTON_DELAY {
@@ -1680,6 +1689,7 @@ mod tests {
         b.guppies.clear();
         b.pets.clear();
         b.fish_pets.clear();
+        b.t6w.pets.clear();
         g.step_tank(&[]);
         for _ in 0..crate::board::DIALOG_BUTTON_DELAY {
             g.step_tank(&[]);
@@ -1746,8 +1756,10 @@ mod tests {
         g.step_ending(true);
         assert_eq!(
             g.screen_notice(),
-            Some(Notice::Congratulations { saved: 16, total: 18 })
+            Some(Notice::Congratulations { saved: 21, total: 23 }),
+            "the remaster's 23 pets, tank 6's included"
         );
+        assert_eq!(g.profile.final_boss_pets, 21);
         g.step_notice(Some(0), MtRand::new(1), MtRand::new(2));
         assert!(matches!(g.screen, Screen::Menu(_)));
     }

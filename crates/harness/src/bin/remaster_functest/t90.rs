@@ -28,7 +28,7 @@ use insaniquarium_sim::game::{
 };
 use insaniquarium_sim::hatch::Hatch;
 use insaniquarium_sim::pet_screen::{self, PetInput, PetOutcome, PetScreen};
-use insaniquarium_sim::profile::{PET_COUNT, Profile};
+use insaniquarium_sim::profile::{DELUXE_PET_COUNT, PET_COUNT, Profile};
 use serde_json::{Value, json};
 use sexy_core::rand::MtRand;
 
@@ -59,6 +59,11 @@ const KEYS: [&str; PET_COUNT] = [
     "nostradamus",
     "stanley",
     "walter",
+    "momo",
+    "iris",
+    "taro",
+    "riff",
+    "puck",
 ];
 
 /// One logic tick, ms (`docs/re/framework/timing.md`).
@@ -238,7 +243,7 @@ fn register_pet_select(r: &mut Reg) {
         .into_iter()
         .enumerate()
     {
-        // With 29 earned, only our 24 pets exist, so "clickable" is left out.
+        // Every earned pet is clickable (tank 6's 24-28 included).
         r.partial(3943 + n as u32, move || {
             let mut ps = Pets::open(owning(earned, lim));
             ps.frames(2);
@@ -257,11 +262,13 @@ fn register_pet_select(r: &mut Reg) {
     }
     for id in 0..29u32 {
         let n = 3950 + id;
-        if id as usize >= PET_COUNT {
+        if id as usize >= DELUXE_PET_COUNT {
+            // remaster: tank 6's pets have no text in the install, and their
+            // descriptions aren't in the remaster's data either.
             r.skip(
                 n,
-                Skip::RemasterOnly,
-                "remaster-only pet (momo, iris, taro, riff, puck)",
+                Skip::NotInPort,
+                "tank-6 pet's card text (name, description) is remaster script text the port doesn't load",
             );
             continue;
         }

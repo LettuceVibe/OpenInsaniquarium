@@ -267,6 +267,7 @@ pub fn register(r: &mut Reg) {
         b.pets_lost.extend(lost);
         b.pets.clear();
         b.fish_pets.clear();
+        b.t6w.pets.clear();
         b.step(&[]);
         fx_tick(&mut fx, &mut b);
         let over = b.dialog == Some(Dialog::GameOver);

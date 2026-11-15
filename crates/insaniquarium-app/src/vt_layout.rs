@@ -95,8 +95,11 @@ pub fn fish_slot_rect(i: usize) -> Rect {
 pub fn pet_slot_centre(id: usize) -> (i32, i32) {
     if id < 20 {
         (SLOT_X[id / 5], SLOT_Y[id % 5])
-    } else {
+    } else if id < 24 {
         ([266, 361][id % 2], SLOT_Y[3 + (id - 20) / 2])
+    } else {
+        // remaster: tank 6's pets (`VV _pet_slot_of`).
+        (258, SLOT_Y[(id - 24).min(4)])
     }
 }
 

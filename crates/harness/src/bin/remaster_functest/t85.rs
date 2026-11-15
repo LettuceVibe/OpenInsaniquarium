@@ -53,6 +53,11 @@ const PET_KEYS: [&str; PET_COUNT] = [
     "nostradamus",
     "stanley",
     "walter",
+    "momo",
+    "iris",
+    "taro",
+    "riff",
+    "puck",
 ];
 
 /// Local day for the Virtual Tank (fixed: no wall clock).
@@ -265,6 +270,7 @@ impl S {
         b.guppies.clear();
         b.pets.clear();
         b.fish_pets.clear();
+        b.t6w.pets.clear();
         self.g.step_tank(&[]);
         for _ in 0..DIALOG_BUTTON_DELAY {
             self.g.step_tank(&[]);
@@ -533,7 +539,7 @@ fn final_won(lost: i32) -> Value {
     s.win();
     let p = &s.g.profile;
     let mut o = json!({"ending": screen_name(&s.g.screen), "shells": p.shells, "presto": p.pets[PRESTO as usize],
-        "final_boss_done": p.completed});
+        "final_boss_done": p.completed, "final_boss_pets": p.final_boss_pets});
     if let Screen::Ending(e) = &s.g.screen {
         set(&mut o, "pets_lost", json!(e.pets_lost));
         s.g.step_ending(true);
@@ -565,6 +571,7 @@ fn boss_lost(boss: Option<(f64, f64)>) -> S {
     b.guppies.clear();
     b.pets.clear();
     b.fish_pets.clear();
+    b.t6w.pets.clear();
     s.g.step_tank(&[]);
     if gone {
         s.board().boss = None;

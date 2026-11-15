@@ -8,7 +8,14 @@
 //! - `data/lang/vi_tank6.json`: its English keys are the tank-6 hint lines.
 //!   They are remaster text, so only their 64-bit FNV-1a hashes are here
 //!   (as `view_fx::LossTexts` does).
+//! - The same two files also hold what the Abyss Jaw and the tank-6 pets
+//!   need ([`insaniquarium_sim::t6_assets`]): the Jaw's mouth points, the
+//!   creatures' body boxes, the pets' clips and sockets, and the Jaw's
+//!   hint lines (found by hash among the table's keys).
 
+use insaniquarium_sim::t6_assets::{
+    self, Assets, CreatureSheet, JawStrip, PetClip, PetSheet, Socket,
+};
 use insaniquarium_sim::tank6::{self, ClipGeo, CreatureGeo, Geometry, Kind};
 use serde_json::Value;
 use std::path::Path;
@@ -101,10 +108,7 @@ pub fn geometry_from(v: &Value) -> Option<Geometry> {
 
 /// The tank-6 hint lines found in the project's translation table.
 pub fn hint_texts(dir: &Path) -> Vec<(i32, String)> {
-    let Some(v) = std::fs::read_to_string(dir.join("data/lang/vi_tank6.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    else {
+    let Some(v) = lang_json(dir) else {
         return Vec::new();
     };
     let Some(keys) = v.get("strings").and_then(Value::as_object) else {
@@ -121,10 +125,124 @@ pub fn hint_texts(dir: &Path) -> Vec<(i32, String)> {
     out
 }
 
+fn pt(v: &Value) -> (f64, f64) {
+    (v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0))
+}
+
+fn pts(v: &Value) -> Vec<(f64, f64)> {
+    v.as_array()
+        .map(|a| a.iter().map(pt).collect())
+        .unwrap_or_default()
+}
+
+/// The Abyss Jaw's and the tank-6 pets' data ([`t6_assets`]) from the raw
+/// geometry table and the translation table.
+pub fn assets_from(geo: &Value, lang: &Value) -> Assets {
+    let mut g = t6_assets::Geometry::default();
+    if let Some(o) = geo["jaw"].as_object() {
+        for (k, v) in o {
+            if k.starts_with('_') {
+                continue;
+            }
+            g.jaw.push((
+                k.clone(),
+                JawStrip {
+                    frames: v["frames"].as_i64().unwrap_or(1) as i32,
+                    mouth: pts(&v["mouth"]),
+                },
+            ));
+        }
+    }
+    if let Some(o) = geo["creatures"].as_object() {
+        for (k, v) in o {
+            let bounds = v["bounds"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|b| {
+                            let f = |i: usize| b[i].as_f64().unwrap_or(0.0);
+                            [f(0), f(1), f(2), f(3)]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scales = v["scales"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            g.creatures.push((
+                k.clone(),
+                CreatureSheet {
+                    draw_w: v["draw_w"].as_f64().unwrap_or(80.0),
+                    mouth: pts(&v["mouth"]),
+                    bounds,
+                    scales,
+                },
+            ));
+        }
+    }
+    if let Some(o) = geo["pets"].as_object() {
+        for (k, v) in o {
+            let mut s = PetSheet::default();
+            if let Some(c) = v["clips"].as_object() {
+                for (n, c) in c {
+                    s.clips.push((
+                        n.clone(),
+                        PetClip {
+                            frames: c["frames"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_i64)
+                                        .map(|x| x as i32)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            fps: c["fps"].as_f64().unwrap_or(8.0),
+                            looping: c["loop"].as_bool().unwrap_or(false),
+                        },
+                    ));
+                }
+            }
+            if let Some(fr) = v["sockets"].as_array() {
+                for f in fr {
+                    let mut one = Vec::new();
+                    if let Some(f) = f.as_object() {
+                        for (n, p) in f {
+                            let sock = if p[0].is_array() {
+                                Socket::Many(pts(p))
+                            } else {
+                                Socket::One(pt(p))
+                            };
+                            one.push((n.clone(), sock));
+                        }
+                    }
+                    s.sockets.push(one);
+                }
+            }
+            g.pets.push((k.clone(), s));
+        }
+    }
+    let texts = lang["strings"]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    Assets { geo: g, texts }
+}
+
+fn lang_json(dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(dir.join("data/lang/vi_tank6.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Load tank 6's data from the project at `dir` and give it to the sim.
-/// False when the geometry isn't there (the sim then uses its fallback).
+/// False when the geometry isn't there (the sim then uses its fallback,
+/// and the Abyss Jaw and the tank-6 pets their body centres).
 pub fn install(dir: &Path) -> bool {
     tank6::install_texts(hint_texts(dir));
+    if let (Some(geo), Some(lang)) = (geometry_json(dir), lang_json(dir)) {
+        t6_assets::install(assets_from(&geo, &lang));
+    }
     match geometry_json(dir).as_ref().and_then(geometry_from) {
         Some(g) => {
             tank6::install_geometry(g);

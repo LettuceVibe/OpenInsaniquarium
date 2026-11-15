@@ -11,6 +11,9 @@
 //! tables and deterministic rules are compared with our Board in `t50/core.rs`.
 
 mod core;
+mod h6;
+mod jaw;
+mod pets6;
 #[path = "../../../../insaniquarium-app/src/t6_data.rs"]
 mod t6_data;
 mod tank6;
@@ -62,18 +65,10 @@ fn tank6(r: &mut Reg) {
         t6_data::install(&dir);
     }
     tank6::register(r);
-    r.skip_range(
-        1796,
-        1855,
-        Skip::RemasterOnly,
-        "Abyss Jaw (alien 28), incl. its final-boss variant (not in final_battle.rs)",
-    );
-    r.skip_range(
-        1856,
-        1922,
-        Skip::RemasterOnly,
-        "tank 6 pets 24-28 (Momo, Iris, Taro, Riff, Puck)",
-    );
+    // The Abyss Jaw (docs/remaster-port/tank6-jaw-pets.md).
+    jaw::register(r);
+    // The tank-6 pets 24-28 (docs/remaster-port/tank6-jaw-pets.md).
+    pets6::register(r);
     r.skip_range(1923, 1963, Skip::RemasterOnly, "tank 6 view events/effects");
     r.skip_range(1964, 1999, Skip::RemasterOnly, "tank 6 drawing");
 }

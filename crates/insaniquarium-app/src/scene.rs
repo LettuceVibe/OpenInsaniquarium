@@ -400,7 +400,7 @@ pub struct Fonts {
     money: Option<(i32, Arc<Rgba>)>,
     dialog: Option<(Dialog, Arc<Rgba>)>,
     /// The PRESTO CHANGE-O dialog for an owned-pets set (pet-presto.md).
-    pet_dialog: Option<([bool; 24], Arc<Rgba>)>,
+    pet_dialog: Option<([bool; insaniquarium_sim::profile::PET_COUNT], Arc<Rgba>)>,
     /// "Presto" label in green and red (pet-presto.md#drawing).
     presto_label: Option<[Arc<Rgba>; 2]>,
     /// The dialog's button rect in screen pixels (x, y, w, h).
@@ -1934,7 +1934,7 @@ fn presto_cel(f: &Fish, z: f32) -> Cel {
 fn render_pet_dialog(
     img: &GameImages,
     [head, _, btn]: &[ImageFont; 3],
-    owned: &[bool; 24],
+    owned: &[bool; insaniquarium_sim::profile::PET_COUNT],
 ) -> Option<Rgba> {
     use insaniquarium_sim::presto::{CANCEL, CANCEL_H, button_pos};
     let mut out = Rgba::new_transparent(WIDTH, HEIGHT);

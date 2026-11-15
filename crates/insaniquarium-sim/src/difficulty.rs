@@ -18,6 +18,11 @@ pub enum Difficulty {
     /// The remaster's default "Normal" (code 2): aliens have ×1.25 health
     /// and egg pieces cost ×1.25, rounded to $10.
     Normal,
+    /// remaster: SEGS Brutal (code 3). Only its alien health (×2.5), egg
+    /// prices (×2.5) and the Abyss Jaw's brutal branches are ported
+    /// (docs/remaster-port/tank6-jaw-pets.md §1); it is not offered by
+    /// [`Self::from_code`], so no menu can pick it yet.
+    Brutal,
 }
 
 impl Difficulty {
@@ -36,6 +41,7 @@ impl Difficulty {
         match self {
             Difficulty::Original => 0,
             Difficulty::Normal => 2,
+            Difficulty::Brutal => 3,
         }
     }
 
@@ -54,6 +60,7 @@ impl Difficulty {
         match self {
             Difficulty::Original => 1.0,
             Difficulty::Normal => 1.25,
+            Difficulty::Brutal => 2.5,
         }
     }
 
@@ -64,6 +71,7 @@ impl Difficulty {
         let pct = match self {
             Difficulty::Original => 100,
             Difficulty::Normal => 125,
+            Difficulty::Brutal => 250,
         };
         if pct == 100 || price <= 0 {
             return price;

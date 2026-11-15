@@ -80,6 +80,7 @@ pub fn empty(seed: u64, tank: i32, stage: i32) -> Board {
     b.carnivores.clear();
     b.pets.clear();
     b.fish_pets.clear();
+    b.t6w.pets.clear();
     b.coins.clear();
     b.foods.clear();
     b.aliens.clear();

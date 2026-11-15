@@ -31,12 +31,15 @@ pub mod sound;
 pub mod starcatcher;
 pub mod story;
 pub mod tank6;
+pub mod t6_assets;
+pub mod t6_world;
 pub mod virtual_screen;
 pub mod virtual_tank;
 pub mod vt_bio;
 pub mod vt_store;
 
 pub use board::Board;
+pub use board::{abyss_jaw, pets_t6};
 pub use coin::Coin;
 pub use fish::Fish;
 pub use food::Food;

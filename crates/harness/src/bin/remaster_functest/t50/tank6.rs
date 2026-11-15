@@ -473,11 +473,19 @@ fn hunger(r: &mut Reg) {
             "the remaster's qa_immortal_fish cheat",
         );
     }
-    r.skip(
-        1710,
-        Skip::RemasterOnly,
-        "difficulty 3 (brutal) is a remaster option",
-    );
+    r.run(1710, || {
+        let mut b = board(1, 7);
+        // Difficulty 3 (SEGS Brutal): `_starve_step`'s extra point
+        // (`pets_t6.rs`).
+        b.difficulty = insaniquarium_sim::difficulty::Difficulty::Brutal;
+        let i = fish(&mut b, Kind::Coralback, 200, 200, -1.0);
+        b.guppies[i].hunger = 900;
+        for t in 0..10 {
+            b.tick = t;
+            b.t6_hunger_only(i);
+        }
+        json!(b.guppies[i].hunger)
+    });
     r.run(1711, || {
         let mut b = board(1, 7);
         let i = fish(&mut b, Kind::Coralback, 200, 200, -1.0);
@@ -1249,12 +1257,11 @@ fn waves(r: &mut Reg) {
             b.wave_countdown = 1;
             b.events.clear();
             b.step_wave();
-            // The Jaw's own state (`j`) and stats are package t6b's: the
-            // per-alien `has j` flag is left out.
+            // `has j`: the Abyss Jaw's own state (`abyss_jaw.rs`).
             let out: Vec<Value> = b
                 .aliens
                 .iter()
-                .map(|a| json!([a.kind, a.x, a.y, a.health]))
+                .map(|a| json!([a.kind, a.x, a.y, a.health, a.t6.jaw.is_some()]))
                 .collect();
             json!({"aliens": out, "ev": ev_types(&b.events)})
         });

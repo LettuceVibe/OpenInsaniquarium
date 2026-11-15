@@ -101,7 +101,8 @@ fn main() {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(REMASTER_PROJECT_ENV).map(PathBuf::from));
     let story_art = StoryArt::load(&data, &manifest, remaster_project.as_deref());
-    // remaster: tank 6's geometry and hint lines (`t6_data.rs`).
+    // remaster: tank 6's geometry and hint lines, and the Abyss Jaw's and
+    // the tank-6 pets' data (`t6_data.rs`).
     if let Some(dir) = remaster_project.as_deref() {
         insaniquarium_app::t6_data::install(dir);
     }
@@ -1463,7 +1464,7 @@ fn mouse(
         // dialog's Yes/No take any click on their halves.
         let confirm = p.screen.confirm_open;
         let (continue_rect, menu_rect) = (p.screen.continue_rect(), p.screen.menu_rect());
-        let under = pet_screen::bubble_at(x, y).filter(|_| !confirm);
+        let under = pet_screen::bubble_at_rules(x, y, p.screen.remaster).filter(|_| !confirm);
         let released = buttons.just_released(MouseButton::Left);
         let inside = |(bx, by, bw, bh): (i32, i32, i32, i32)| {
             (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y)

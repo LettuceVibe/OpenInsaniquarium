@@ -64,6 +64,10 @@ pub struct Alien {
     pub widget_y: i32,
     /// remaster: the board's `rules.remaster`, set before each update (C36).
     pub remaster: bool,
+    /// remaster: tank-6 state (the Abyss Jaw's skill machine, the tank-6
+    /// pets' slow/paralysis/mark counters, the object id the pets aim by;
+    /// docs/remaster-port/tank6-jaw-pets.md). Default on every other alien.
+    pub t6: crate::t6_world::AlienT6,
 }
 
 /// What an alien tick asks the board to do.
@@ -111,6 +115,8 @@ impl Alien {
             // 20 and 21, tank5-and-bonus.md §§2.5–2.6).
             20 => (0.8, 1.0),
             21 => (2.0, 5000.0),
+            // remaster: the Abyss Jaw (`ALIEN_STATS` 28).
+            28 => (1.5, 300.0),
             _ => (2.0, 50.0),
         };
         let right = rng.next_u31() & 1 != 0;
@@ -154,6 +160,7 @@ impl Alien {
             widget_x: x,
             widget_y: y,
             remaster: false,
+            t6: Default::default(),
         };
         // Kinds 5 and 6 walk the floor at y 280 (alien-kind5.md#constructor).
         if matches!(kind, 5 | 6) {
@@ -301,8 +308,11 @@ impl Alien {
             }
         }
         // `(x + v/div) + lunge`: two separate adds, in this order.
-        self.x = self.x + self.vx / self.divisor + lunge;
-        self.y += self.vy / self.divisor;
+        // remaster: Riff's aura slows the move to 80 % (`alien_speed`).
+        let (vx, vy) = self.t6_slowed();
+        self.x = self.x + vx / self.divisor + lunge;
+        self.y += vy / self.divisor;
+        self.t6.tick_slow();
         if self.cooldown > 0 {
             self.cooldown -= 1;
         }
@@ -580,8 +590,11 @@ impl Alien {
     pub fn boss_tail(&mut self, lunge: f64, rng: &mut MtRand) {
         self.wander(rng);
         self.clamp();
-        self.x = self.x + self.vx / self.divisor + lunge;
-        self.y += self.vy / self.divisor;
+        // remaster: Riff's aura (`alien_speed`).
+        let (vx, vy) = self.t6_slowed();
+        self.x = self.x + vx / self.divisor + lunge;
+        self.y += vy / self.divisor;
+        self.t6.tick_slow();
         if self.cooldown > 0 {
             self.cooldown -= 1;
         }
@@ -820,6 +833,16 @@ impl Alien {
             && (self.widget_y..self.widget_y + s).contains(&y)
     }
 
+    /// remaster: the velocity this tick's move uses, ×0.8 while Riff's
+    /// aura slows the alien (`Tank6Pets.alien_speed`).
+    fn t6_slowed(&self) -> (f64, f64) {
+        if self.t6.slow_t > 0 {
+            (self.vx * 0.8, self.vy * 0.8)
+        } else {
+            (self.vx, self.vy)
+        }
+    }
+
     /// `Alien::Hit(cx, cy)` (`0x004fa6f0`): returns `Some(killed)` if hit.
     /// `rng` is needed for kind 7's panic dive (`rand() % 100`).
     pub fn hit(
@@ -839,10 +862,12 @@ impl Alien {
         if self.cooldown > 0 {
             return None;
         }
+        // remaster: Iris's mark, ×1.2 for the next player clicks (1.0 else).
+        let mark = self.t6.shot_multiplier(true);
         let s = self.divisor;
         // Kinds 5/6: 2·laser + 2, sideways knockback only.
         if matches!(self.kind, 5 | 6) {
-            self.health -= f64::from(2 * laser + 2);
+            self.health -= f64::from(2 * laser + 2) * mark;
             if self.fire_anim == 0 {
                 if cx < self.x + 60.0 {
                     self.vx = 3.0 * s;
@@ -863,7 +888,7 @@ impl Alien {
             if self.invulnerable {
                 self.health += dmg;
             } else {
-                self.health -= dmg;
+                self.health -= dmg * mark;
             }
             // 9-zone knockback with larger constants (3.5 diag, 4.0 axis).
             let (left, right) = (cx < self.x + 60.0, cx > self.x + 100.0);
@@ -909,7 +934,7 @@ impl Alien {
             return Some(false);
         }
         // Kinds 1–3: 3·laser, 9-zone knockback.
-        self.health -= f64::from(3 * laser);
+        self.health -= f64::from(3 * laser) * mark;
         let (left, right) = (cx < self.x + 60.0, cx > self.x + 100.0);
         let (top, bottom) = (cy < self.y + 60.0, cy > self.y + 100.0);
         match (left, right, top, bottom) {

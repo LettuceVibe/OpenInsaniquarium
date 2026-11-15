@@ -2,7 +2,7 @@
 //! owned pets for the next level. Spec: `docs/re/screens/pet-screen.md`.
 //! No RNG anywhere on this screen.
 
-use crate::profile::{PET_COUNT, Profile};
+use crate::profile::{DELUXE_PET_COUNT, PET_COUNT, Profile};
 
 /// Ticks a not-chosen pet's info lingers after the mouse leaves it.
 const FADE: i32 = 7;
@@ -308,14 +308,22 @@ pub fn bubble(id: i32) -> (i32, i32, i32, i32) {
         10..=14 => (425, id - 10),
         15..=19 => (519, id - 15),
         20 | 21 => (226, id - 17),
+        // remaster: tank 6's pets (`PetSelect.slot_pos`).
+        24..=28 => (213, id - 24),
         _ => (323, id - 19),
     };
     (x, 41 + 83 * row, 90, 83)
 }
 
-/// The bubble under (x, y), if any.
+/// The bubble under (x, y), if any (Deluxe's 24 pets).
 pub fn bubble_at(x: i32, y: i32) -> Option<i32> {
-    (0..PET_COUNT as i32).find(|&id| {
+    bubble_at_rules(x, y, false)
+}
+
+/// The bubble under (x, y); remaster: tank 6's pets 24-28 too.
+pub fn bubble_at_rules(x: i32, y: i32, remaster: bool) -> Option<i32> {
+    let n = if remaster { PET_COUNT } else { DELUXE_PET_COUNT };
+    (0..n as i32).find(|&id| {
         let (bx, by, w, h) = bubble(id);
         (bx..bx + w).contains(&x) && (by..by + h).contains(&y)
     })

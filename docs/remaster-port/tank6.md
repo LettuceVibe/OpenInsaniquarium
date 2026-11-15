@@ -139,16 +139,16 @@ T3751, T3753-T3757 and T3761. `confirmed`
 
 ## 7. Not ported
 
-- The remaster's `qa_immortal_fish` cheat (T1678, T1704, T1709) and Brutal difficulty (T1710):
-  skipped as remaster-only, as elsewhere.
+- The remaster's `qa_immortal_fish` cheat (T1678, T1704, T1709): skipped as remaster-only,
+  as elsewhere. Brutal difficulty exists in the sim (`tank6-jaw-pets.md` §1) and T1710 runs.
 - Tank 6's Story Time (the remaster's extension pages 33-39 and `t6_story`): after tank 6's bonus
   round our game goes to the menu (T3752 fails on its page).
 - The replay dialog "Stage 5-x complete!" after winning a cleared 6-x again (T3758-T3760): ours
   shows the hatch screen again.
 - Coins have no sideways launch, so the cluster's `vx_launch` is left out (T1742 fails).
-- The Abyss Jaw (alien 28) and pets 24-28 belong to another work package: the Jaw is spawned with
-  the default alien stats (`new_alien(…, 28)`), and the pets' hooks (`t6_pet_boost`,
-  `t6_skips_starve` in `tank6_board.rs`) do nothing yet. T1678 and T1793-T1795 need them.
+- The Abyss Jaw (alien 28) and pets 24-28 are in `tank6-jaw-pets.md`. The Jaw comes from
+  `new_alien(…, 28)` with its own stats and state. Taro and Momo act on the creatures through
+  `t6_creature_starve_step`, `t6_starve_delta` and `t6_extra_tick` (§1.2 there).
 - Angie does not revive tank-6 corpses (the remaster remakes them with `Tank6.make`).
 - The tank-6 view (art, drawing, sounds) is not part of this package; the app falls back to the
   existing art. `static`

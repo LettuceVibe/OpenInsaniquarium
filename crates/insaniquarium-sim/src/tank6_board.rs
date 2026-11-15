@@ -221,19 +221,9 @@ impl Board {
         self.t6_index(id).map(|i| &self.guppies[i])
     }
 
-    /// The pets' tank-6 hooks (Taro's pulse `extra_tick`, Momo's
-    /// `skips_starve`): pets 24-28 are another package's; none act yet.
-    fn t6_pet_boost(&self, _i: usize) -> i32 {
-        0
-    }
-
-    fn t6_skips_starve(&self, _i: usize) -> bool {
-        false
-    }
-
     /// `_kill_fish` for a creature: dead, its "starved" record and corpse.
     /// It stays in the list until its update ends.
-    fn t6_kill(&mut self, i: usize) {
+    pub(crate) fn t6_kill(&mut self, i: usize) {
         let f = &mut self.guppies[i];
         if f.dead {
             return;
@@ -250,9 +240,9 @@ impl Board {
     /// hungry hint, and below 700 seek food. True while seeking.
     pub(super) fn t6_hunger(&mut self, i: usize) -> bool {
         if !self.aliens_in() {
-            if !self.t6_skips_starve(i) {
-                self.guppies[i].hunger -= 1;
-            }
+            // `_starve_step`: Taro's skip ticks, Brutal's extra point
+            // (`pets_t6.rs`).
+            self.t6_creature_starve_step(i);
             if self.guppies[i].hunger < -1000 {
                 self.guppies[i].hunger = -1000;
             }
@@ -471,7 +461,8 @@ impl Board {
     /// wait, then 20-30 s of growth (1 draw), then ripe.
     pub fn t6_update_pearls(&mut self, i: usize) {
         let well_fed = self.guppies[i].hunger >= cfg::PEARL_MIN_RESERVE;
-        let boost = self.t6_pet_boost(i);
+        // Taro's aura (`Tank6Pets.extra_tick`, `pets_t6.rs`).
+        let boost = self.t6_extra_tick(i);
         let lo = t6::ticks(cfg::PEARL_LO_S);
         let span = t6::ticks(cfg::PEARL_HI_S - cfg::PEARL_LO_S).max(1) as u32;
         let id = self.guppies[i].seq;
@@ -612,6 +603,19 @@ impl Board {
         }
     }
 
+    /// `_timed_drop` for a creature: Taro's aura (`Tank6Pets.extra_tick`,
+    /// `pets_t6.rs`) for a Bubblefin (Coralbacks take theirs in
+    /// `_update_pearls`), then `Tank6.timed`.
+    pub fn t6_timed_drop(&mut self, i: usize) {
+        if self.guppies[i].kind == FishKind::Bubblefin {
+            let boost = self.t6_extra_tick(i);
+            let f = &mut self.guppies[i];
+            t6_mut(f).boost_now = boost;
+            f.coin_timer += boost;
+        }
+        self.t6_timed(i);
+    }
+
     /// `bub_growth`: medium at 4 food points, adult at 10. The first adult
     /// unlocks the food upgrades and the Coralback.
     pub fn t6_bub_growth(&mut self, i: usize) {
@@ -704,6 +708,13 @@ impl Board {
     /// A Bubblefin's hunger (the guppy's `_hunger_slot82` path): starve,
     /// chase and eat food; a meal runs `bub_growth`. True while chasing.
     fn t6_bub_hunger(&mut self, i: usize, env: FishEnv) -> bool {
+        if !env.has_aliens {
+            // `_starve_step` (Taro's skip ticks, Brutal's extra point;
+            // `pets_t6.rs`) in place of the guppy path's one point.
+            let own = i32::from(self.guppies[i].link_11c == -1);
+            let d = self.t6_starve_delta(i) + own;
+            self.guppies[i].hunger += d;
+        }
         let growth = self.guppies[i].growth;
         let mut new_dead = Vec::new();
         let chasing = {
@@ -787,13 +798,7 @@ impl Board {
             }
         }
         if !env.has_aliens {
-            let boost = self.t6_pet_boost(i);
-            let f = &mut self.guppies[i];
-            if f.kind == FishKind::Bubblefin {
-                t6_mut(f).boost_now = boost;
-                f.coin_timer += boost;
-            }
-            self.t6_timed(i);
+            self.t6_timed_drop(i);
         }
         {
             let f = &mut self.guppies[i];

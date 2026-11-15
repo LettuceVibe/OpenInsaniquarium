@@ -21,8 +21,12 @@ use crate::shop::Slot;
 use crate::sound::{Music, Sound};
 
 /// The pets of the final battle, in id order: Stinky … Gash. Angie (18)
-/// sits out (the ending says so); the remaster's tank-6 pets aren't ported.
+/// sits out (the ending says so). remaster: the tank-6 pets
+/// ([`FINAL_PETS_T6`]) come after them.
 pub const FINAL_PETS: std::ops::RangeInclusive<i32> = 0..=17;
+/// remaster: the tank-6 pets in the final battle (`FINAL_PETS` 24-28;
+/// docs/remaster-port/tank6-jaw-pets.md §3.7).
+pub const FINAL_PETS_T6: std::ops::RangeInclusive<i32> = 24..=28;
 /// Cyrax's alien kind (`0x15`).
 pub const BOSS: i32 = 21;
 /// A mini's alien kind (`0x14`).
@@ -74,6 +78,11 @@ impl Board {
         self.egg_count = 3;
         for id in FINAL_PETS {
             self.add_pet(id);
+        }
+        if self.rules.remaster {
+            for id in FINAL_PETS_T6 {
+                self.add_pet(id);
+            }
         }
     }
 
@@ -130,6 +139,7 @@ impl Board {
         if self.boss.is_some()
             && self.pets.is_empty()
             && self.fish_pets.is_empty()
+            && self.t6w.pets.is_empty()
             && self.dialog.is_none()
         {
             self.paused = true;
@@ -225,7 +235,7 @@ impl Board {
             self.boss = Some(boss);
             return;
         };
-        if !self.pets.is_empty() || !self.fish_pets.is_empty() {
+        if !self.pets.is_empty() || !self.fish_pets.is_empty() || !self.t6w.pets.is_empty() {
             self.boss_counters(boss.widget_x, boss.widget_y);
         }
         boss.boss_tail(lunge, &mut self.rng);
@@ -247,12 +257,12 @@ impl Board {
                 let x = self.rng.next_range(450) as i32 + 20;
                 let y = self.rng.next_range(195) as i32 + 105;
                 // remaster: a 4th draw, `r % 5 == 0`, swaps in the tank-6
-                // Abyss Jaw. The Jaw is not ported: the draw is made so the
-                // stream stays the remaster's, and the rolled wave comes
-                // instead.
-                if self.rules.remaster {
-                    let _jaw = self.rng.next_range(5) == 0;
-                }
+                // Abyss Jaw (docs/remaster-port/tank6-jaw-pets.md §2.5).
+                let sel = if self.rules.remaster && self.rng.next_range(5) == 0 {
+                    crate::abyss_jaw::KIND
+                } else {
+                    sel
+                };
                 self.summon(sel, x, y);
             }
         }
@@ -343,6 +353,23 @@ impl Board {
         let template = Fish::new(0, 0, &mut MtRand::new(0));
         let mut i = 0;
         while i < self.aliens.len() {
+            // remaster: a summoned Abyss Jaw hunts the pets with its own
+            // update (docs/remaster-port/tank6-jaw-pets.md §2.5); a
+            // paralysed alien skips its turn.
+            if self.aliens[i].t6.jaw.is_some() || self.aliens[i].t6.par_t > 0 {
+                let n = self.dead_aliens.len();
+                let alive = if self.aliens[i].t6.jaw.is_some() {
+                    self.update_jaw(i)
+                } else {
+                    self.t6_paralysed_turn(i)
+                };
+                if alive {
+                    i += 1;
+                } else {
+                    self.update_dead_aliens_from(n);
+                }
+                continue;
+            }
             let views = if self.boss.is_some() {
                 self.pet_views()
             } else {
@@ -413,6 +440,12 @@ impl Board {
         let remaster = self.rules.remaster;
         for f in &mut self.fish_pets {
             f.update_final_pet(&mut self.rng, remaster);
+        }
+        // remaster: the tank-6 pets keep their abilities on tank 5.
+        let mut k = 0;
+        while k < self.t6w.pets.len() {
+            self.t6_update_pet(k);
+            k += 1;
         }
     }
 
@@ -495,6 +528,13 @@ impl Board {
                 id: p.id,
                 at: (5, j),
             }))
+            // remaster: the tank-6 pets (list 6).
+            .chain(self.t6w.pets.iter().enumerate().map(|(j, p)| PetView {
+                widget_x: p.ix,
+                widget_y: p.iy,
+                id: p.pet,
+                at: (6, j),
+            }))
             .collect();
         v.sort_by_key(|p| p.id);
         v
@@ -538,6 +578,7 @@ impl Board {
         let pid = match c {
             4 => Self::fish_pet_id(&self.fish_pets[j]),
             5 => self.pets[j].id,
+            6 => self.t6w.pets[j].pet,
             _ => {
                 self.fish_list_mut(c)[j].missile = Some(id);
                 return;
@@ -553,6 +594,9 @@ impl Board {
         let (id, wx, wy, x, y) = if l == 4 {
             let f = self.fish_pets.remove(j);
             (Self::fish_pet_id(&f), f.widget_x, f.widget_y, f.x, f.y)
+        } else if l == 6 {
+            let p = self.t6w.pets.remove(j);
+            (p.pet, p.ix, p.iy, p.x, p.y)
         } else {
             let p = self.pets.remove(j);
             (p.id, p.widget_x, p.widget_y, p.x, p.y)
@@ -693,6 +737,7 @@ mod tests {
         run_until(&mut b, 400, |b| b.boss.is_some());
         b.pets.clear();
         b.fish_pets.clear();
+        b.t6w.pets.clear();
         b.step(&[]);
         assert_eq!(b.dialog, Some(Dialog::GameOver));
         assert!(b.paused);

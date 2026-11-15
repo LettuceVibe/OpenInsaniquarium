@@ -59,6 +59,12 @@ const PET_NAMES: [&str; PET_COUNT] = [
     "Nostradamus",
     "Stanley",
     "Walter",
+    // remaster: tank 6's pets.
+    "Momo",
+    "Iris",
+    "Taro",
+    "Riff",
+    "Puck",
 ];
 
 /// A pet's `IMAGE_SCL_*` icon (10 cels across).

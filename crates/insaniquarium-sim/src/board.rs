@@ -19,6 +19,7 @@ use crate::sound::{Music, Played, Sound};
 // the board's private helpers.
 #[path = "final_battle.rs"]
 mod final_battle;
+pub use final_battle::{FINAL_PETS, FINAL_PETS_T6};
 
 // The Virtual Tank's board update (remaster port,
 // `docs/remaster-port/virtual-tank.md`): a child module, gated on
@@ -35,6 +36,11 @@ pub use remaster_update::FishList;
 // The remaster's core-loop counters and hooks (remaster port, t_10).
 #[path = "remaster_core.rs"]
 mod remaster_core;
+// remaster: tank 6's Abyss Jaw and pets 24-28 (docs/remaster-port/tank6-jaw-pets.md).
+#[path = "abyss_jaw.rs"]
+pub mod abyss_jaw;
+#[path = "pets_t6.rs"]
+pub mod pets_t6;
 pub use remaster_core::RemasterState;
 
 #[path = "tank6_board.rs"]
@@ -383,6 +389,9 @@ pub struct Board {
     /// remaster: tank 6's board state (`board["t6"]`; `tank6.rs`). `None`
     /// on every other tank.
     pub t6: Option<Box<crate::tank6::T6Board>>,
+    /// remaster: the tank-6 pets with their cores and traps, and the
+    /// alien tags (`t6_world.rs`). Empty unless tank-6 pets play.
+    pub t6w: crate::t6_world::T6World,
 }
 
 impl Board {
@@ -486,6 +495,7 @@ impl Board {
             ghosts: None,
             remaster_state: RemasterState::default(),
             t6: None,
+            t6w: Default::default(),
         }
     }
 
@@ -730,6 +740,11 @@ impl Board {
             a.health *= k;
             a.max_health *= k;
         }
+        // remaster: the Abyss Jaw's skill state (`Tank6Jaw.init`), and on
+        // tank 6 the alien's object id (docs/remaster-port/tank6-jaw-pets.md).
+        if self.rules.remaster {
+            self.t6_new_alien(&mut a);
+        }
         a
     }
 
@@ -762,6 +777,14 @@ impl Board {
             (a, b)
         });
         let recharge = if presto && id != PRESTO { RECHARGE } else { 0 };
+        // remaster: the tank-6 pets (ids 24-28, `Tank6Pets.make`).
+        if self.rules.remaster && crate::pets_t6::is_new(id) {
+            let mut p = self.t6_make_pet(id, a, _b);
+            p.presto = presto;
+            p.c1ac = recharge;
+            self.t6w.pets.push(p);
+            return;
+        }
         if matches!(
             id,
             STINKY | NIKO | crate::pet::CLYDE | crate::pet::RUFUS | crate::pet::RHUBARB
@@ -974,6 +997,13 @@ impl Board {
             let p = &self.pets[i];
             (p.id, p.countdown_1ac, p.widget_x, p.widget_y, 80, (p.x, p.y))
         } else {
+            // remaster: Presto in a tank-6 pet's form (`presto_morph`).
+            if self.rules.remaster
+                && let Some(k) = self.t6w.pets.iter().position(|p| p.presto)
+                && n != self.t6w.pets[k].pet
+            {
+                self.t6_presto_morph(k, n);
+            }
             return;
         };
         if n == old_id {
@@ -987,13 +1017,15 @@ impl Board {
             return;
         }
         self.play(0x122, Sound::Grow);
-        let (nf, np) = (self.fish_pets.len(), self.pets.len());
+        let (nf, np, n6) = (self.fish_pets.len(), self.pets.len(), self.t6w.pets.len());
         self.add_pet_at(n, Some((wx, wy)), true);
         // remaster: "presto" at the new pet.
         let new_at = if self.fish_pets.len() > nf {
             self.fish_pets.last().map(|f| (f.x, f.y))
         } else if self.pets.len() > np {
             self.pets.last().map(|p| (p.x, p.y))
+        } else if self.t6w.pets.len() > n6 {
+            self.t6w.pets.last().map(|p| (p.x, p.y))
         } else {
             None
         };
@@ -1284,6 +1316,15 @@ impl Board {
                 }
                 return ClickResult::CoinCollected;
             }
+            // remaster: while an Abyss Jaw sucks, clicks drop free food
+            // (`Tank6Jaw.suction_active` in `mouse_down`).
+            if self.rules.remaster && self.boss.is_none() && self.jaw_suction_active() {
+                if (31..587).contains(&x) && (61..400).contains(&y) {
+                    self.spawn_food(x - 10, y - 10, 0);
+                    self.note_click();
+                }
+                return ClickResult::Ignored;
+            }
             return self.shoot(x, y);
         }
         // Pearls are the front-most widgets (pet-niko.md#the-pearl).
@@ -1446,7 +1487,7 @@ impl Board {
     }
 
     /// Board mouse-down with aliens present.
-    fn shoot(&mut self, x: i32, y: i32) -> ClickResult {
+    pub fn shoot(&mut self, x: i32, y: i32) -> ClickResult {
         // Gus first in the list: the click drops a free pellet instead
         // (alien-kind4.md#41-input-routing-board-mouse-down--0x00543920).
         if self.boss.is_none() && self.aliens.first().is_some_and(|a| a.kind == 4) {
@@ -1456,6 +1497,12 @@ impl Board {
         let first_event = self.events.len();
         let (fx, fy) = (f64::from(x), f64::from(y));
         if y > 40 {
+            // remaster: a click on a charging Jaw's core (`core_click`).
+            if self.rules.remaster {
+                for k in 0..self.aliens.len() {
+                    self.jaw_core_click(k, x, y);
+                }
+            }
             // Cyrax first (remaster `fire_laser`, tank5-and-bonus.md §2.7):
             // 3·laser, the 9-zone knockback, 10 ticks of cooldown.
             if let Some(boss) = &mut self.boss
@@ -2126,6 +2173,8 @@ impl Board {
         match l {
             4 => (self.fish_pets[j].widget_x, self.fish_pets[j].widget_y),
             5 => (self.pets[j].widget_x, self.pets[j].widget_y),
+            // remaster: a tank-6 pet in the final battle.
+            6 => (self.t6w.pets[j].ix, self.t6w.pets[j].iy),
             _ => {
                 let f = &self.fish_list(l)[j];
                 (f.widget_x, f.widget_y)
@@ -2138,6 +2187,7 @@ impl Board {
         match l {
             4 => (self.fish_pets[j].x, self.fish_pets[j].y),
             5 => (self.pets[j].x, self.pets[j].y),
+            6 => (self.t6w.pets[j].x, self.t6w.pets[j].y),
             _ => {
                 let f = &self.fish_list(l)[j];
                 (f.x, f.y)
@@ -2767,6 +2817,9 @@ impl Board {
             }
         }
         let (ix, iy) = (a.widget_x, a.widget_y);
+        // remaster: Puck's core drop comes first (`Tank6Pets.on_alien_death`;
+        // docs/remaster-port/tank6-jaw-pets.md §3.5). No-op without a Puck.
+        self.t6_on_alien_death(&a);
         // Diamond drop; none while Cyrax lives (remaster `_alien_death`).
         if self.boss.is_none() {
             let mut c = Coin::new(ix + 25, iy + 25, crate::coin::kind::DIAMOND);
@@ -2797,12 +2850,18 @@ impl Board {
         }
         // AddDeadAlien gets trunc(x, y) (`0x004fa6ae`): the stroke animation
         // can move the alien after its widget position was set.
+        // remaster: the Abyss Jaw's wreck faces its facing (`flip`).
+        let right = if a.kind == abyss_jaw::KIND {
+            a.last_vx >= 0.0
+        } else {
+            a.vx > 0.0
+        };
         self.dead_aliens.push(DeadAlien::new(
             a.x as i32,
             a.y as i32,
             a.cel,
             a.kind,
-            a.vx > 0.0,
+            right,
         ));
     }
 
@@ -4203,6 +4262,14 @@ impl Board {
     /// Alien `i`'s update (`+0xb8`, pass 1) and what it does to the board;
     /// false when it died (and was removed).
     fn update_alien_at(&mut self, i: usize) -> bool {
+        // remaster: the Abyss Jaw runs its own update; a paralysed alien
+        // (Riff, Puck's traps) skips its turn (docs/remaster-port/tank6-jaw-pets.md).
+        if self.aliens[i].t6.jaw.is_some() {
+            return self.update_jaw(i);
+        }
+        if self.aliens[i].t6.par_t > 0 {
+            return self.t6_paralysed_turn(i);
+        }
         self.update_alien_with(i, |a, prey, mask, prefer, foods, rng, out| {
             a.update_with_food(prey, mask, prefer, foods, rng, out);
         })

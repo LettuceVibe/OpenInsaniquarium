@@ -311,6 +311,9 @@ pub struct T6Fish {
     pub digest: i32,
     pub target: Option<PearlRef>,
     pub bite_slot: Option<PearlRef>,
+    /// Taro's production bonus accumulator (`boost_acc`); `None` until
+    /// the creature is first in Taro's aura (`pets_t6.rs`).
+    pub boost_acc: Option<f64>,
 }
 
 impl T6Fish {
@@ -332,6 +335,7 @@ impl T6Fish {
             digest: 0,
             target: None,
             bite_slot: None,
+            boost_acc: None,
         }
     }
 
