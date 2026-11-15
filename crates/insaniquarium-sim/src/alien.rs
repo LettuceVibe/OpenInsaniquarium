@@ -1141,3 +1141,21 @@ pub fn add_effect_shot_with(
         widget_y: y,
     });
 }
+
+/// remaster: an effect spark that draws nothing (the remaster's star-potion
+/// bursts make bare draws and leave the spark to the view): no start delay,
+/// full opacity (like a click shot), same 20-shot cap.
+pub fn push_spark(shots: &mut Vec<Shot>, x: i32, y: i32, kind: i32) {
+    if shots.len() >= 20 {
+        return;
+    }
+    shots.push(Shot {
+        kind,
+        delay: 0,
+        age: 0,
+        frame: 0,
+        r: 255,
+        widget_x: x,
+        widget_y: y,
+    });
+}

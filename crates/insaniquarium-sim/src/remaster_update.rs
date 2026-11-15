@@ -88,6 +88,17 @@ impl Board {
         for f in &mut self.fish_pets {
             stamp(&mut f.seq, &mut n);
         }
+        // The other objects that take a remaster object id (`next_id`):
+        // food, coins (pearls and notes are coins there) and corpses.
+        for f in &mut self.foods {
+            stamp(&mut f.seq, &mut n);
+        }
+        for c in self.coins.iter_mut().chain(&mut self.pearls).chain(&mut self.notes) {
+            stamp(&mut c.seq, &mut n);
+        }
+        for d in &mut self.dead_fish {
+            stamp(&mut d.seq, &mut n);
+        }
         self.next_seq = n;
     }
 
@@ -239,15 +250,18 @@ impl Board {
                 shelter: self.shelter,
                 lure,
                 fed: false,
+                potion_kills: 0,
                 babies: &mut babies,
                 remaster: self.rules.remaster,
             };
             fishes[i].update(env, &mut w);
-            w.fed
+            (w.fed, w.potion_kills)
         };
+        let (fed, potion_kills) = fed;
         let me = fishes[i].seq;
         *self.fish_vec_mut(l) = fishes;
         self.fed |= fed;
+        self.remaster_state.potion_kills += potion_kills;
         // Prey eaten whole: removed at once, no corpse.
         eaten.sort_unstable();
         eaten.dedup();
@@ -420,6 +434,8 @@ impl Board {
         let mut banked = self.update_coins();
         banked += self.update_pearls();
         self.money = (self.money + banked).min(9_999_999);
+        // remaster: coins reaching the counter are earned (`_credit`).
+        self.note_earned(banked);
         self.stamp_new();
         // remaster: C40, game over in the tick the last fish goes.
         self.check_last_fish();

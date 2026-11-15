@@ -331,6 +331,15 @@ impl Fish {
                     | FishKind::Itchy
                     | FishKind::Angie
                     | FishKind::Nimbus
+                    // remaster: C34, Blip, Brinkley and Walter count it too
+                    // (nothing reads it for them either).
+                    | FishKind::Blip
+                    | FishKind::Brinkley
+                    | FishKind::Walter
+                    // remaster: C34, Stanley's ball counter is counted here
+                    // a second time (`_stanley_fire` counted it already), so
+                    // with no aliens in it runs at two a tick.
+                    | FishKind::Stanley
             );
         let mut out = self.update_fish_pet_kind(ctx, rng);
         if idle_count {
@@ -1010,6 +1019,14 @@ impl Fish {
             self.eat_timer = 10;
         }
         Some(i)
+    }
+
+    /// remaster: Stanley's tick without the calm-tick idle count that
+    /// [`Self::update_fish_pet`] adds (C34); what the remaster tests'
+    /// `_stanley_fire` calls see.
+    pub fn update_stanley_only(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
+        self.age += 1;
+        self.update_stanley(ctx, rng)
     }
 
     /// Stanley (pet-stanley.md#update-0x004f7ad0-id-22): always swims; his

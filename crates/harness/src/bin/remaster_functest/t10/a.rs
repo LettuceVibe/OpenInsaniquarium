@@ -108,7 +108,7 @@ fn level_start(tank: i32, stage: i32) -> Value {
     pets.sort();
     json!({"fish": fish, "money": b.money, "alien_type": b.wave_kind, "wave_timer": b.wave_countdown,
         "egg_pieces": b.egg_count, "unlocked": unlocked(&b), "pets": pets, "hint": b.message.text,
-        "draws": draws(11, &b.rng)})
+        "draws": draws(11, &b.rng), "next_id": b.next_id()})
 }
 
 pub fn register(r: &mut Reg) {
@@ -219,9 +219,12 @@ pub fn register(r: &mut Reg) {
             let mut shop = insaniquarium_sim::shop::Shop::adventure(tank, 1);
             shop.unlock_at_creation();
             let unl = shop.unlocked_slots();
+            // No time-trial clock (`tt_ticks_left`) and no Godot dictionary
+            // size (`keys`) here.
             json!({"tank": b.tank, "stage": b.level, "money": b.money, "food_cost": ctor.food_price,
                 "food_quality": ctor.food_level, "food_capacity": ctor.max_food, "weapon": ctor.laser,
-                "egg_pieces": ctor.egg_count, "unlocked": unl})
+                "egg_pieces": ctor.egg_count, "unlocked": unl, "next_id": ctor.next_id(),
+                "earned": ctor.remaster_state.earned, "last_click_ms": ctor.remaster_state.last_click_ms})
         });
     }
     r.skip(42, Skip::RemasterOnly, "tank 6");
@@ -381,16 +384,17 @@ pub fn register(r: &mut Reg) {
 
     // ---- guppy creation
     for (i, seed) in (1..=5u64).enumerate() {
-        // `flag228` is set by the board (tutorial level), not the ctor; ids: none.
-        r.partial(129 + i as u32, move || {
-            let mut m = rng(seed);
-            let f = Fish::new(123, 234, &mut m);
-            assert_eq!(draws(seed, &m), 6);
+        r.run(129 + i as u32, move || {
+            // The remaster's `new_fish` on a new board (`Board::new_fish`).
+            let mut b = empty(seed, 1, 2);
+            let f = b.new_fish(123, 234);
+            assert_eq!(draws(seed, &b.rng), 6);
+            assert_eq!(b.next_id(), 2);
             json!({"x": f.x, "y": f.y, "ix": f.widget_x, "iy": f.widget_y, "w": f.size(), "h": f.size(),
                 "vx": f.vx, "vy": f.vy, "face": f.facing, "dir": f.patrol_dir, "div": f.divisor,
                 "reserve": f.hunger, "thresh": f.growth_needed, "state": f.mode, "drop_thr": f.coin_interval,
                 "ymin": f.ceil_y, "ymax": f.floor_y, "xmin": f.min_x, "xmax": f.max_x, "t1": f.mode_timer,
-                "stage": f.stage, "progress": f.growth})
+                "stage": f.stage, "progress": f.growth, "id": f.seq, "flag228": f.announces})
         });
     }
     r.skip(

@@ -9,6 +9,14 @@ pub const PET_COUNT: usize = 24;
 /// Hatch id for the tank 4-5 boss reveal (no pet).
 pub const BOSS_REVEAL: i32 = 999;
 
+/// One logic tick, ms (`docs/re/framework/timing.md`).
+pub const TICK_MS: i32 = 28;
+
+/// Board ticks as seconds (the remaster's `elapsed_seconds`).
+pub fn ticks_to_seconds(ticks: i32) -> f64 {
+    f64::from(ticks) * f64::from(TICK_MS) / 1000.0
+}
+
 /// Pet 19 (PRESTO), awarded with 5000 shells for beating the final boss.
 pub const PRESTO: i32 = 0x13;
 
@@ -44,6 +52,13 @@ pub struct Profile {
     /// dealing more than 1000 damage; each point past the first takes
     /// 125 HP off Cyrax (`docs/remaster-port/remaster-rules-screens.md`).
     pub relief: i32,
+    /// remaster: C50 the best winning time of each Adventure level, in
+    /// board ticks (`best_time`, seconds = ticks · 28 ms): (tank, level) →
+    /// ticks. Save key `best`.
+    pub best_ticks: std::collections::BTreeMap<(i32, i32), i32>,
+    /// remaster: C50 the tanks whose bonus round has been played, bit
+    /// `tank − 1` (`bonuses`). Save key `bonuses`.
+    pub bonus_rounds: u8,
 }
 
 impl Default for Profile {
@@ -61,6 +76,8 @@ impl Default for Profile {
             story: Default::default(),
             picks: Vec::new(),
             relief: 0,
+            best_ticks: Default::default(),
+            bonus_rounds: 0,
         }
     }
 }
@@ -135,6 +152,32 @@ impl Profile {
         }
     }
 
+    /// remaster: C50 a won Adventure level's time (`Profiles.complete_stage`):
+    /// kept when it beats the best so far. 0 ticks isn't a time.
+    pub fn record_level_time(&mut self, tank: i32, level: i32, ticks: i32) {
+        if ticks <= 0 {
+            return;
+        }
+        let best = self.best_ticks.entry((tank, level)).or_insert(ticks);
+        *best = (*best).min(ticks);
+    }
+
+    /// The bonus round of the profile's tank is over with `shells`
+    /// collected: bank them and advance. remaster: C50 the round is also
+    /// recorded as played (`Profiles.complete_bonus`'s `bonuses`).
+    pub fn finish_bonus_round(&mut self, shells: i32, remaster: bool) {
+        if remaster && (1..=8).contains(&self.tank) {
+            self.bonus_rounds |= 1 << (self.tank - 1);
+        }
+        self.shells += shells;
+        self.advance();
+    }
+
+    /// remaster: C50 the tanks whose bonus round was played, in order.
+    pub fn bonuses(&self) -> Vec<i32> {
+        (1..=8).filter(|t| self.bonus_rounds & (1 << (t - 1)) != 0).collect()
+    }
+
     /// Number of owned pets (`+0x18`).
     pub fn pet_count(&self) -> usize {
         self.pets.iter().filter(|&&p| p).count()
@@ -187,7 +230,8 @@ impl Profile {
         format!(
             "# OpenInsaniquarium adventure save.\n\
              tank={}\nlevel={}\npets={}\nshells={}\ntimes_beaten={}\ncompleted={}\n\
-             chosen={}\nbonus_purchases={}\npet_slots={}\nstory={}\npicks={}\nrelief={}\n",
+             chosen={}\nbonus_purchases={}\npet_slots={}\nstory={}\npicks={}\nrelief={}\n\
+             best={}\nbonuses={}\n",
             self.tank,
             self.level,
             bits(&self.pets),
@@ -200,6 +244,12 @@ impl Profile {
             self.story.to_text(),
             self.picks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
             self.relief,
+            self.best_ticks
+                .iter()
+                .map(|((t, l), n)| format!("{t}-{l}:{n}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.bonus_rounds,
         )
     }
 
@@ -236,6 +286,18 @@ impl Profile {
                         .collect()
                 }
                 "relief" => p.relief = int.unwrap_or(0).clamp(0, 21),
+                "best" => {
+                    for e in v.split(',') {
+                        let parsed = e.split_once(':').and_then(|(lv, n)| {
+                            let (t, l) = lv.split_once('-')?;
+                            Some((t.parse().ok()?, l.parse().ok()?, n.parse().ok()?))
+                        });
+                        if let Some((t, l, n)) = parsed {
+                            p.record_level_time(t, l, n);
+                        }
+                    }
+                }
+                "bonuses" => p.bonus_rounds = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -269,6 +331,12 @@ mod tests {
         p.story.last = 5;
         p.picks = vec![4, 0, 2];
         p.relief = 3;
+        p.record_level_time(1, 2, 1000);
+        p.record_level_time(1, 2, 1200);
+        p.record_level_time(3, 5, 77);
+        p.bonus_rounds = 0b101;
+        assert_eq!(p.best_ticks[&(1, 2)], 1000);
+        assert_eq!(p.bonuses(), vec![1, 3]);
         assert_eq!(Profile::parse(&p.to_text()), Some(p));
         assert_eq!(Profile::parse("junk"), None);
     }

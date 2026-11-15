@@ -656,7 +656,8 @@ pub fn register(r: &mut Reg) {
             morphs.push(f.grow);
         }
         f.coin_timer = 100;
-        stan_tick(&mut b, &mut f, &[], &[], &[]);
+        // `_stanley_fire` alone: no calm-tick idle count (C34).
+        f.update_stanley_only(ctx(&[], &[], &[], &[]), &mut b.rng);
         json!({"morphs": morphs, "drop_cnt": f.coin_timer, "shot_cd": f.timer_23c, "eat": f.eat_timer})
     });
     r.skip_range(

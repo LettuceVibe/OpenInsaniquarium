@@ -736,10 +736,17 @@ impl Game {
         if b.round.done() {
             let (shells, rng, global_rng) = (b.round.shells, b.rng.clone(), b.global_rng.clone());
             self.story_tank = Some(self.profile.tank);
-            self.profile.shells += shells;
-            self.profile.advance();
+            self.profile
+                .finish_bonus_round(shells, self.rules.remaster);
+            let screen = if self.rules.remaster {
+                // remaster: C50 the remaster's results screen; Continue
+                // leads to Story Time.
+                BonusScreen::new_remaster(&self.profile, shells, true)
+            } else {
+                BonusScreen::new(&self.profile)
+            };
             self.screen = Screen::Bonus(Box::new(BonusScreenState {
-                screen: BonusScreen::new(&self.profile),
+                screen,
                 rng,
                 global_rng,
             }));
@@ -757,6 +764,10 @@ impl Game {
         let mut outcome = BonusOutcome::Stay;
         for &i in inputs {
             match i {
+                // remaster: C50 a dialog is modal, and there is no Menu button.
+                BonusInput::Continue | BonusInput::Menu
+                    if b.screen.remaster && b.screen.dialog.is_some() => {}
+                BonusInput::Menu if b.screen.remaster => {}
                 BonusInput::Continue => outcome = BonusOutcome::NextLevel,
                 BonusInput::Menu => outcome = BonusOutcome::Menu,
                 BonusInput::Buy => {
@@ -765,6 +776,11 @@ impl Game {
                     self.music.bonus();
                 }
                 BonusInput::Held => {}
+                BonusInput::AskBuy | BonusInput::DialogOk | BonusInput::Yes | BonusInput::No => {
+                    if b.screen.dialog_input(i, &mut self.profile) {
+                        self.music.bonus();
+                    }
+                }
             }
         }
         b.screen.update(inputs.contains(&BonusInput::Held));
@@ -822,6 +838,9 @@ impl Game {
         if let Some(log) = &mut self.level_log {
             log.record(inputs);
         }
+        // The level clock when this step's inputs land (a winning egg piece
+        // is bought then, before the update).
+        let ticks0 = board.level_ticks;
         // The board updates, then the music fades (seen in captures: a cue's
         // tick already shows one fade step).
         board.step(inputs);
@@ -838,6 +857,10 @@ impl Game {
             // A won level's save is gone (remaster `_on_level_done`).
             self.level_log = None;
             self.save_events.push(SaveEvent::Delete);
+            if self.rules.remaster {
+                // remaster: C50 the level's time is kept as its best (`complete_stage`).
+                self.profile.record_level_time(board.tank, board.level, ticks0);
+            }
             let pet = self
                 .profile
                 .finish_level_rules(board.tank, board.level, self.rules.remaster);

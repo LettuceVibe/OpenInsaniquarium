@@ -124,7 +124,8 @@ T3068, T3768, T3769, T2781).
 - `Ending::line_height` gives the height of each line, and `total_height` adds them up.
 - The app draws each sprite at (size × size), centred on x 325 and 2 px below the line's top.
   The text sits 8 px below the picture.
-- Bilaterus has no Deluxe sprite of the right shape and is drawn without one.
+- Bilaterus is drawn from `IMAGE_BILATERUS`, row 3 (`screen_layout::cast_sheet`; T4123–T4128
+  compare the cast as a digest of sheet and row). `static`
 - T4131 compares the crawl's end time. It differs by under a tick, because our crawl moves a
   whole number of ticks; the test reports the formula time in that case.
 
@@ -225,12 +226,64 @@ T2822/T2823 passing).
   falling shell's `iy` one higher on some ticks, so clicks hit different shells (found by
   comparing a per-tick log of the remaster's T3279 with ours). `static`
 
+## 10. Best times, bonus rounds, bonus results and shared screen layout (WP g5)
+
+`static`: read from the remaster's `main.gd`, `ui/bonus_results.gd`, `ui/pet_select.gd`,
+`shell/profiles.gd` and `ui/ending_screen.gd`, and checked by T3725–T3751 and T3943–T4022.
+
+- **Best level times** (C50): `Profile::best_ticks` keeps the fewest ticks per tank and level.
+  Under remaster rules `Game::step_tank` records the level's tick count when the level is won.
+  A tick is 28 ms (`profile::TICK_MS`), and `ticks_to_seconds` gives the remaster's
+  `elapsed_seconds`. It is saved as `best=t-l:n,…`; old saves without it load empty. `static`
+- **Bonus rounds played**: `Profile::bonus_rounds` holds one bit per tank (saved as
+  `bonuses=`). Under remaster rules `finish_bonus_round` sets the bit, banks the shells and
+  moves on, as before. `static`
+- **Bonus results screen** (C51/C52, T4000–T4022). Under remaster rules
+  (`BonusScreen::new_remaster`):
+  - The screen shows the collected and total shells and the offer (`Buy Bonus Pet #n`,
+    `Buy 4 Pet Limit`, `Buy 7 Pet Virtual Tank Limit`, then "for N Shells").
+  - Clicking the offer opens a dialog: "Not Enough Shells" (OK) when the shells are short,
+    otherwise "Confirm Purchase" (Yes/No). Continue and Menu do nothing while it is open.
+  - Yes buys. A pet purchase switches to the "You Have Bought" view with the pet's
+    sprite, name and description. An upgrade moves on to the next offer.
+  - The Deluxe path (`BonusScreen::new`, `BonusInput::Buy`) is unchanged.
+  - `static`
+- **Shared layout** (`insaniquarium-app/src/screen_layout.rs`). This is pure code that the app
+  and the functest both use. It holds:
+  - the main-menu widgets, buttons and store label;
+  - the player dialog rects;
+  - the pet screen's texts and bubble groups;
+  - the bonus results texts, buttons and dialogs;
+  - the Story Time buttons;
+  - the ending cast sheets.
+
+  The app draws and hit-tests from it, and the tests report from it. Short UI labels ("You
+  collected", "Yes", "No", "Click Here To Continue") are written in it. Longer game texts are
+  not. `static`
+- **Pet texts** (`insaniquarium-app/src/pet_text.rs`). The pets' names and descriptions, and the
+  "You Have Bought" texts, are found at run time in the player's `Insaniquarium.exe` by an FNV-1a
+  hash of each whole string, so only the hashes are committed. The bought name is wrapped at
+  270 px in JungleFever12outline (the remaster's `PetText.wrap`). The pet screen's info card and
+  the hatch screen use these texts, falling back to the old built-in text when there is no exe.
+  The VT scene still uses the old text. `static`
+- **Left failing**:
+  - T3948/T3949 (29 pets), T3751 (6-1) and T3768/T3769 (23 pets) need tank 6.
+  - T4016–T4019 `t` is the remaster's float clock.
+  - T3661 `side_fill` is the wide view.
+  - T3692 and T3776 `money`/`tick`: our save is the start state plus the inputs, so a value set
+    by hand isn't saved.
+  - T3770 `speed_shown`: there is no game-speed option.
+  - T3781: the remaster's "FEATURE" placeholder dialog.
+  - T3787: the remaster's float `_process` timers and Time Trial.
+  - `static`
+
 ## Deviations
 
 - The congratulations notice counts 18 pets, not the remaster's 23 (§4): tank 6 is out of scope.
 - Tank 4's bonus round leads to 5-1, not to the remaster's tank 6 (§3).
 - The shells label is drawn only when shells > 0 (§5).
-- Bilaterus has no sprite in the ending (§6).
+- Bonus results: the purchased pet's clock (`t`, 0.25 s in T4016–T4019) is the remaster's float
+  clock and has no counterpart in our 28-ms ticks (§10).
 
 ## Left out
 

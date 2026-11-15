@@ -7,11 +7,23 @@
 mod players;
 mod story;
 
+// The app's pure layout and the install's pet texts (`insaniquarium-app`, shared here as
+// `vt_text.rs` is in t82), and its font metrics.
+#[path = "../../../../insaniquarium-app/src/pet_text.rs"]
+#[allow(dead_code)]
+pub(crate) mod pet_text;
+#[path = "../../../../insaniquarium-app/src/screen_layout.rs"]
+#[allow(dead_code)]
+pub(crate) mod screen_layout;
+#[path = "../../../../insaniquarium-app/src/text.rs"]
+#[allow(dead_code)]
+pub(crate) mod text;
+
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::bonus::{BonusInput, BonusScreen};
 use insaniquarium_sim::ending::{Art, Ending, LineKind};
 use insaniquarium_sim::game::{
-    BonusScreenState, Game, HatchInput, HatchScreen, MenuButton, MenuInput, MenuOut, Screen,
+    BonusScreenState, Game, HatchInput, HatchScreen, MenuInput, MenuOut, Screen,
     TITLE_LOAD_TICKS, TITLE_PLAY_RECT,
 };
 use insaniquarium_sim::hatch::Hatch;
@@ -179,13 +191,54 @@ fn kind(k: LineKind) -> i32 {
     }
 }
 
+/// What the app reads from the player's install: the pet texts and two fonts' metrics.
+struct Install {
+    pets: pet_text::PetTexts,
+    /// JungleFever12outline (bought-pet names) and ContinuumBold14 (story buttons).
+    j12: Option<text::ImageFont>,
+    c14: Option<text::ImageFont>,
+}
+
+fn install() -> Option<&'static Install> {
+    static I: std::sync::OnceLock<Option<Install>> = std::sync::OnceLock::new();
+    I.get_or_init(|| {
+        let d = sexy_core::data_dir::DataDir::resolve(None).ok()?;
+        let font = |p: &str| text::ImageFont::load(&d, p).ok();
+        Some(Install {
+            pets: pet_text::PetTexts::load(d.root()),
+            j12: font("data/JungleFever12outline.txt"),
+            c14: font("data/ContinuumBold14.txt"),
+        })
+    })
+    .as_ref()
+}
+
+/// The install's text of pet `id`, when the exe has it.
+fn pet_text_of(id: i32) -> Option<&'static pet_text::PetText> {
+    install()?.pets.pet(id)
+}
+
+/// The remaster's `PetText.info(key)` record of our pet text: name line, second name
+/// line ("" for one-line names), description lines.
+fn info_record(t: &pet_text::PetText) -> Value {
+    json!([t.name[0], t.name.get(1).cloned().unwrap_or_default(), t.lines])
+}
+
+fn group_name(g: screen_layout::BubbleGroup) -> &'static str {
+    match g {
+        screen_layout::BubbleGroup::Left => "left",
+        screen_layout::BubbleGroup::Center => "center",
+        screen_layout::BubbleGroup::Right => "right",
+    }
+}
+
 fn register_pet_select(r: &mut Reg) {
     r.skip(3942, Skip::RemasterOnly, "29-slot grid includes 5 remaster-only pets; the 24 shared positions are compared in T3950-T3973");
     for (n, (earned, lim)) in [(1, 3), (2, 3), (3, 3), (5, 3), (6, 4), (29, 3), (29, 4)]
         .into_iter()
         .enumerate()
     {
-        // Texts are the app's; with 29 earned, only our 24 pets exist, so "clickable" is left out.
+        // With 29 earned, only our 24 pets exist, so "clickable" is left out.
         r.partial(3943 + n as u32, move || {
             let mut ps = Pets::open(owning(earned, lim));
             ps.frames(2);
@@ -194,6 +247,7 @@ fn register_pet_select(r: &mut Reg) {
                 "card": card(&ps.s),
                 "prompt": prompt(&ps.s),
                 "selected": selected(&ps.s.order),
+                "texts": screen_layout::pets_texts(&ps.s),
             });
             if earned <= PET_COUNT {
                 o["clickable"] = json!(ps.s.owned.iter().filter(|&&b| b).count());
@@ -212,8 +266,9 @@ fn register_pet_select(r: &mut Reg) {
             continue;
         }
         let id = id as i32;
-        // Name, info text and group are the app's drawing.
-        r.partial(n, move || {
+        // Name and info text are the install's (pet_text.rs); the group is the panel
+        // the app draws the bubble in.
+        r.run(n, move || {
             let mut ps = Pets::open(owning(PET_COUNT, 3));
             ps.frames(1);
             ps.step(&[PetInput::Enter(id)]);
@@ -227,8 +282,14 @@ fn register_pet_select(r: &mut Reg) {
             ps.frames(2);
             ps.step(&[PetInput::Toggle(id)]);
             let (x, y, _, _) = pet_screen::bubble(id);
-            json!({"index": id, "pos": [x as f64, y as f64], "hover_card": hover, "card_after": after,
-                "selected": sel, "prompt": pr, "prompt_after": prompt(&ps.s)})
+            let mut o = json!({"index": id, "pos": [x as f64, y as f64], "hover_card": hover, "card_after": after,
+                "selected": sel, "prompt": pr, "prompt_after": prompt(&ps.s),
+                "group": group_name(screen_layout::bubble_group(id))});
+            if let Some(t) = pet_text_of(id) {
+                o["name"] = json!(screen_layout::card_name(&t.name[0]));
+                o["info"] = json!(crate::t70::digest(&info_record(t)));
+            }
+            o
         });
     }
     r.run(3979, || {
@@ -366,64 +427,200 @@ fn register_pet_select(r: &mut Reg) {
     );
 }
 
+/// The remaster test's click spots on the bonus results screen.
+const BUY: (i32, i32) = (320, 378);
+const CONT: (i32, i32) = (320, 459);
+
+/// The remaster's bonus results screen (remaster rules): `shells` and `store` earlier
+/// purchases, `collected` shells from the round, Story Time next when `story`.
+fn results_game(shells: i32, store: i32, collected: i32, story: bool) -> Game {
+    let mut g = bonus_game(shells, store);
+    g.rules = crate::reg::RULES;
+    if let Screen::Bonus(b) = &mut g.screen {
+        b.screen = BonusScreen::new_remaster(&g.profile, collected, story);
+    }
+    g
+}
+
+fn results(g: &Game) -> Option<&BonusScreen> {
+    match &g.screen {
+        Screen::Bonus(b) => Some(&b.screen),
+        _ => None,
+    }
+}
+
+/// `H.click`: the screen button under `p` (the app's hit test), pressed.
+fn results_click(g: &mut Game, p: (i32, i32)) -> bool {
+    let Some(b) = results(g) else { return false };
+    let Some(r) = screen_layout::bonus_buttons(b)
+        .into_iter()
+        .find(|&r| screen_layout::inside(r, p))
+    else {
+        return false;
+    };
+    let i = if r == screen_layout::BONUS_BUY_RECT {
+        BonusInput::AskBuy
+    } else {
+        BonusInput::Continue
+    };
+    g.step_bonus(&[i]);
+    true
+}
+
+/// `H.press`: the open dialog's button with this caption.
+fn results_press(g: &mut Game, caption: &str) -> bool {
+    let Some((_, _, labels)) = results(g).and_then(screen_layout::bonus_dialog) else {
+        return false;
+    };
+    let i = match labels.iter().position(|&l| l == caption) {
+        Some(_) if labels.len() == 1 => BonusInput::DialogOk,
+        Some(0) => BonusInput::Yes,
+        Some(_) => BonusInput::No,
+        None => return false,
+    };
+    g.step_bonus(&[i]);
+    true
+}
+
+/// The open dialog's texts (title, body, buttons).
+fn results_dialog(g: &Game) -> Value {
+    match results(g).and_then(screen_layout::bonus_dialog) {
+        // The remaster records title, body, then each button label.
+        Some((t, body, labels)) => {
+            let mut v = vec![json!(t), json!(body)];
+            v.extend(labels.iter().map(|l| json!(l)));
+            Value::Array(v)
+        }
+        None => Value::Null,
+    }
+}
+
+/// A bought bonus pet's name lines (wrapped to 270 px in JungleFever12outline, as the
+/// app does) and description, from the install.
+fn bought_lines(id: i32) -> (Vec<String>, Vec<String>) {
+    let Some(i) = install() else {
+        return (vec![], vec![]);
+    };
+    let Some((name, lines)) = i.pets.bought(id) else {
+        return (vec![], vec![]);
+    };
+    let name = match &i.j12 {
+        Some(f) => pet_text::wrap_words(name, 270, |t| f.width(t.as_bytes())),
+        None => vec![name.to_string()],
+    };
+    (name, lines.to_vec())
+}
+
+/// `H.texts(b)`: the screen's texts, or none once it has gone.
+fn results_texts(g: &Game) -> Value {
+    match results(g) {
+        Some(b) => json!(screen_layout::bonus_texts(b, g.profile.shells, bought_lines)),
+        None => json!([]),
+    }
+}
+
 fn register_bonus_hatch(r: &mut Reg) {
-    r.skip_range(4000, 4006, Skip::AppLevel, "bonus screen texts and button rects are the app's; offers and prices are compared in T4010-T4022");
-    for n in 0..3u32 {
-        // Labels are the app's (and our port has no story screen); only "done" compares.
-        r.partial(4007 + n, || {
-            let mut g = bonus_game(500, 0);
+    for store in 0..7 {
+        r.run(4000 + store as u32, move || {
+            let mut g = results_game(1234, store, 172, false);
             g.step_bonus(&[]);
             g.step_bonus(&[]);
-            g.step_bonus(&[BonusInput::Continue]);
-            let done = !matches!(g.screen, Screen::Bonus(_));
-            json!({"signals": if done { vec!["done"] } else { vec![] }})
+            let buttons: Vec<Value> = results(&g)
+                .map(|b| screen_layout::bonus_buttons(b).into_iter().map(rect).collect())
+                .unwrap_or_default();
+            json!({"texts": results_texts(&g), "buttons": buttons})
+        });
+    }
+    for (n, story) in [false, true, true].into_iter().enumerate() {
+        r.run(4007 + n as u32, move || {
+            let mut g = results_game(500, 0, 0, story);
+            g.step_bonus(&[]);
+            g.step_bonus(&[]);
+            let tx = results_texts(&g);
+            results_click(&mut g, CONT);
+            let done = results(&g).is_none();
+            let tx = tx.as_array().cloned().unwrap_or_default();
+            json!({"label": tx.last(), "collected": tx.get(2),
+                "signals": if done { vec!["done"] } else { vec![] }})
         });
     }
     for (n, store) in [0, 3, 4, 5].into_iter().enumerate() {
-        // The "Not Enough Shells" dialog text is the app's.
-        r.partial(4010 + n as u32, move || {
-            let mut g = bonus_game(REMASTER_PRICES[store as usize] - 1, store);
+        r.run(4010 + n as u32, move || {
+            let mut g = results_game(REMASTER_PRICES[store as usize] - 1, store, 172, false);
             g.step_bonus(&[]);
-            g.step_bonus(&[BonusInput::Buy]);
             g.step_bonus(&[]);
-            json!({"state": bonus_state(&g)})
+            results_click(&mut g, BUY);
+            g.step_bonus(&[]);
+            let dialog = results_dialog(&g);
+            results_press(&mut g, "OK");
+            g.step_bonus(&[]);
+            json!({"dialog": dialog, "state": bonus_state(&g)})
         });
     }
-    r.skip_range(
-        4014,
-        4015,
-        Skip::AppLevel,
-        "the Yes/No purchase dialog is the app's; BonusInput::Buy is a confirmed purchase",
-    );
+    for (n, store) in [0, 4].into_iter().enumerate() {
+        r.run(4014 + n as u32, move || {
+            let mut g = results_game(REMASTER_PRICES[store as usize], store, 172, false);
+            g.step_bonus(&[]);
+            g.step_bonus(&[]);
+            results_click(&mut g, BUY);
+            g.step_bonus(&[]);
+            let dialog = results_dialog(&g);
+            results_press(&mut g, "No");
+            g.step_bonus(&[]);
+            json!({"dialog": dialog, "state": bonus_state(&g)})
+        });
+    }
     for store in 0..4 {
-        r.partial(4016 + store as u32, move || {
-            let mut g = bonus_game(REMASTER_PRICES[store as usize] + 777, store);
+        // "t" is the remaster's float animation clock, advanced by hand to 0.25 s; ours
+        // counts 28-ms ticks, so it is left out (the test fails on it).
+        r.run(4016 + store as u32, move || {
+            let mut g = results_game(REMASTER_PRICES[store as usize] + 777, store, 50, true);
             g.step_bonus(&[]);
-            g.step_bonus(&[BonusInput::Buy]);
             g.step_bonus(&[]);
-            json!({"state": bonus_state(&g)})
+            results_click(&mut g, BUY);
+            g.step_bonus(&[]);
+            results_press(&mut g, "Yes");
+            g.step_bonus(&[]);
+            g.step_bonus(&[]);
+            json!({"texts": results_texts(&g), "state": bonus_state(&g)})
         });
     }
-    r.partial(4020, || {
-        let mut g = bonus_game(40000, 4);
-        g.step_bonus(&[BonusInput::Buy]);
+    r.run(4020, || {
+        let mut g = results_game(40000, 4, 172, false);
         g.step_bonus(&[]);
-        json!({"state": bonus_state(&g)})
-    });
-    r.partial(4021, || {
-        let mut g = bonus_game(50000, 5);
-        g.step_bonus(&[BonusInput::Buy]);
         g.step_bonus(&[]);
-        json!({"state": bonus_state(&g)})
+        results_click(&mut g, BUY);
+        g.step_bonus(&[]);
+        let dialog = results_dialog(&g);
+        results_press(&mut g, "Yes");
+        g.step_bonus(&[]);
+        g.step_bonus(&[]);
+        json!({"dialog": dialog, "texts": results_texts(&g), "state": bonus_state(&g)})
     });
-    r.partial(4022, || {
+    r.run(4021, || {
+        let mut g = results_game(50000, 5, 172, false);
+        g.step_bonus(&[]);
+        g.step_bonus(&[]);
+        results_click(&mut g, BUY);
+        g.step_bonus(&[]);
+        results_press(&mut g, "Yes");
+        g.step_bonus(&[]);
+        g.step_bonus(&[]);
+        json!({"texts": results_texts(&g), "state": bonus_state(&g)})
+    });
+    r.run(4022, || {
+        let mut g = results_game(20000, 0, 172, false);
+        g.step_bonus(&[]);
+        g.step_bonus(&[]);
+        results_click(&mut g, BUY);
+        g.step_bonus(&[]);
         // Shells drop to 100 while the confirm dialog is up.
-        let mut g = bonus_game(20000, 0);
-        g.step_bonus(&[]);
         g.profile.shells = 100;
-        g.step_bonus(&[BonusInput::Buy]);
+        results_press(&mut g, "Yes");
         g.step_bonus(&[]);
-        json!({"state": bonus_state(&g)})
+        g.step_bonus(&[]);
+        let buttons = results(&g).map_or(0, |b| screen_layout::bonus_buttons(b).len());
+        json!({"state": bonus_state(&g), "buttons": buttons})
     });
     r.skip(
         4023,
@@ -488,8 +685,10 @@ fn register_story_ending(r: &mut Reg) {
         });
     }
     for (n, store) in [0, 1, 2, 3, 4, 6].into_iter().enumerate() {
-        // The cast digest hashes the remaster's own line records: no counterpart.
-        r.partial(4123 + n as u32, move || {
+        // The cast records are [name, kind, picture, row, size]; the picture is the image
+        // the app draws (`screen_layout::cast_sheet`) under the remaster's sheet naming
+        // (the Deluxe resource id, lowercase, without "IMAGE_").
+        r.run(4123 + n as u32, move || {
             let owned = std::array::from_fn(|k| (k as i32) < store);
             let e = Ending::new(11, owned);
             let at = e.lines.iter().position(|(t, _)| t == "PRESTO").unwrap_or(0) + 1;
@@ -497,16 +696,23 @@ fn register_story_ending(r: &mut Reg) {
             let bonus: Vec<Value> = (at..at + 4)
                 .map(|i| match e.art[i] {
                     Some(a) => {
-                        let sheet = match a.art {
-                            Art::Pet(id) => format!("scl_{}", key(id)),
-                            _ => String::new(),
-                        };
-                        json!([e.lines[i].0, kind(e.lines[i].1), sheet, a.row, a.size as f64])
+                        json!([e.lines[i].0, kind(e.lines[i].1), sheet_name(a.art), a.row, a.size as f64])
                     }
                     None => json!([e.lines[i].0, kind(e.lines[i].1), "", 0, 60.0]),
                 })
                 .collect();
-            json!({"height": e.total_height() as f64, "bonus": bonus})
+            let cast: Vec<Value> = e
+                .lines
+                .iter()
+                .zip(&e.art)
+                .filter(|((_, k), _)| *k == LineKind::Cast)
+                .map(|((t, k), a)| match a {
+                    Some(a) => json!([t, kind(*k), sheet_name(a.art), a.row, a.size as f64]),
+                    None => json!([t, kind(*k), "", 0, 60.0]),
+                })
+                .collect();
+            json!({"height": e.total_height() as f64, "bonus": bonus,
+                "cast": crate::t70::digest(&json!(cast))})
         });
     }
     r.run(4129, || {
@@ -572,6 +778,14 @@ fn register_story_ending(r: &mut Reg) {
     r.skip(4133, Skip::AppLevel, "crawl drawing");
 }
 
+/// A cast picture's sheet as the remaster names it: the app's image id, lowercase,
+/// without its "IMAGE_" prefix.
+fn sheet_name(a: Art) -> String {
+    screen_layout::cast_sheet(a)
+        .map(|id| id.trim_start_matches("IMAGE_").to_lowercase())
+        .unwrap_or_default()
+}
+
 /// Title-screen ticks so far, or `None` once it has left for the menu.
 fn title_ticks(g: &Game) -> Option<u32> {
     match g.screen {
@@ -620,12 +834,15 @@ fn register_menus(r: &mut Reg) {
     r.skip_range(4190, 4191, Skip::RemasterOnly, "widescreen layout");
     r.skip(4192, Skip::AppLevel, "title background layout");
     r.skip_range(4193, 4196, Skip::AppLevel, "main menu labels are the app's (our menu has no profile name, tank line or shells line yet)");
-    // Main-menu hit testing is the app's; the sim gets the pressed button. The quit
-    // request is our "Stop the insanity?" confirm opening.
-    let press = |b: MenuButton| {
+    // A click at the remaster test's spot, hit-tested by the app's menu layout
+    // (`screen_layout::menu_button_at`). The quit request is our "Stop the insanity?"
+    // confirm opening.
+    let press = |at: (i32, i32)| {
         move || {
             let mut g = Game::menu(Profile::default());
-            let out = g.step_menu(&[MenuInput::Press(b)]);
+            g.rules = crate::reg::RULES;
+            let b = screen_layout::menu_button_at(g.rules.remaster, at);
+            let out = g.step_menu(&b.map(MenuInput::Press).into_iter().collect::<Vec<_>>());
             let mut got = vec![];
             match out {
                 MenuOut::StartAdventure => got.push("adventure"),
@@ -639,18 +856,18 @@ fn register_menus(r: &mut Reg) {
             if matches!(&g.screen, Screen::Menu(m) if m.quit_confirm) {
                 got.push("quit");
             }
-            json!({"signals": got})
+            json!({"at": [at.0 as f64, at.1 as f64], "signals": got})
         }
     };
-    r.partial(4197, press(MenuButton::Adventure));
+    r.run(4197, press((465, 60)));
     r.skip(4198, Skip::NotInPort, "Time Trial mode");
     r.skip(4199, Skip::NotInPort, "Challenge mode");
-    r.partial(4200, press(MenuButton::VirtualTank));
+    r.run(4200, press((465, 300)));
     r.skip(4201, Skip::NotInPort, "Hall of Fame screen");
     r.skip(4202, Skip::RemasterOnly, "remaster main-menu store button");
-    r.partial(4203, press(MenuButton::Options));
+    r.run(4203, press((371, 427)));
     r.skip(4204, Skip::NotInPort, "Help screen");
-    r.partial(4205, press(MenuButton::Quit));
+    r.run(4205, press((558, 427)));
     r.skip(4206, Skip::AppLevel, "hit-testing 'If this is not you, click here.' is the app's (menus.rs); the sim takes MenuInput::SwitchUser (T3672)");
     r.skip(4207, Skip::AppLevel, "main-menu hit testing");
     r.skip_range(

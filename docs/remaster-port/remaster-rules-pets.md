@@ -128,7 +128,9 @@ Entities can't see the board's rules, so the board copies the flag in. `static`
 - **Ability counter (C34):** `_fpet_ability` counts `drop_cnt` up on every calm tick, even
   for the pets without a timed ability. For Seymour, Presto, Gumbo, Itchy, Angie and Nimbus
   we count `coin_timer` the same way (`Fish::update_fish_pet`); nothing reads it
-  (T0958–T0963). Wadsworth (id 9) is skipped there, as in the remaster. `static`
+  (T0958–T0963). Wadsworth (id 9) is skipped there, as in the remaster. Blip, Brinkley,
+  Walter and Stanley count it too; Stanley's counts twice a tick with no aliens (T0184,
+  `remaster-core.md` §5). `static`
 - **Amp (C33):** Amp's diamonds appear at each guppy's own corner, without the +15/+10
   offset. `static`
 - **Pets' food (C33):** the remaster's food pass runs before the pets, so these pellets don't

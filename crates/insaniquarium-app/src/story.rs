@@ -166,7 +166,7 @@ pub fn picture(page: i32) -> Option<(&'static str, u32, bool)> {
 }
 
 /// The buttons (remaster `StoryScreen.BUTTONS`): Back To Main Menu, Back, Next.
-pub const BUTTONS: [&str; 3] = ["Back To Main Menu", "Back", "Next"];
+pub use crate::screen_layout::STORY_BUTTONS as BUTTONS;
 
 /// The background blue (remaster `StoryScreen._draw`).
 const BLUE: [u8; 3] = [25, 105, 195];
@@ -224,27 +224,19 @@ impl StoryArt {
         }
     }
 
-    /// Button `i`'s rect (remaster `StoryScreen._button_rect`): the label
-    /// width + 20 by the font height; Back To Main Menu bottom-right, Back
-    /// right-aligned at x 220 and Next at x 420 in the top bar.
+    /// Button `i`'s rect (remaster `StoryScreen._button_rect`,
+    /// `screen_layout::story_button_rect`) for the button font.
     pub fn button_rect(&self, i: usize) -> Rect {
-        let (w, h) = match &self.button_font {
-            Some(f) => (f.width(BUTTONS[i].as_bytes()) + 20, f.height()),
-            None => (100, 16),
-        };
-        match i {
-            0 => (630 - w, 460 - h / 2, w, h),
-            1 => (220 - w, 15, w, h),
-            _ => (420, 15, w, h),
-        }
+        let size = self
+            .button_font
+            .as_ref()
+            .map(|f| (f.width(BUTTONS[i].as_bytes()), f.height()));
+        crate::screen_layout::story_button_rect(i, size)
     }
 
     /// The visible button under `p` (Back/Next only when browsing).
-    pub fn button_at(&self, s: &StoryScreen, (x, y): (i32, i32)) -> Option<usize> {
-        (0..3).filter(|&i| i == 0 || s.browse).find(|&i| {
-            let (rx, ry, rw, rh) = self.button_rect(i);
-            (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y)
-        })
+    pub fn button_at(&self, s: &StoryScreen, p: (i32, i32)) -> Option<usize> {
+        crate::screen_layout::story_button_at(s.browse, p, |i| self.button_rect(i))
     }
 
     /// The whole 640×480 story screen with button `hover` lit.

@@ -29,7 +29,8 @@ ft70 = []
 ft80 = []
 ft82 = []
 ft85 = []
-ft90 = []
+# t90 uses t70's `digest`.
+ft90 = ["ft70"]
 
 [lints]
 workspace = true

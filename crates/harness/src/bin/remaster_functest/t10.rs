@@ -89,6 +89,9 @@ pub fn empty(seed: u64, tank: i32, stage: i32) -> Board {
         timer: 0,
         ..Message::default()
     };
+    // A new board has given out no object ids and counted nothing yet.
+    b.next_seq = 0;
+    b.remaster_state = Default::default();
     b
 }
 
@@ -155,6 +158,8 @@ pub struct Tank {
     pub babies: Vec<Fish>,
     pub env: FishEnv,
     pub seed: u64,
+    /// remaster: the board's `potion_kills` (what the updates reported).
+    pub potion_kills: i32,
 }
 
 impl Tank {
@@ -185,6 +190,7 @@ impl Tank {
             babies: Vec::new(),
             env: FishEnv::default(),
             seed,
+            potion_kills: 0,
         }
     }
 
@@ -234,10 +240,13 @@ impl Tank {
             shelter: None,
             lure: None,
             fed: false,
+            potion_kills: 0,
             babies: &mut self.babies,
             remaster: crate::reg::RULES.remaster,
         };
-        run(&mut w, self.env)
+        let out = run(&mut w, self.env);
+        self.potion_kills += w.potion_kills;
+        out
     }
 
     pub fn step(&mut self, f: &mut Fish) {

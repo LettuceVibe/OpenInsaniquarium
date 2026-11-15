@@ -81,6 +81,9 @@ pub struct Coin {
     /// `+0x30`, `+0x34`: truncated position.
     pub widget_x: i32,
     pub widget_y: i32,
+    /// remaster: the object id (`id`), given by `Board::stamp_new`
+    /// (0: none yet). Not in the original.
+    pub seq: u64,
 }
 
 /// What a coin update asks the board to do.
@@ -119,6 +122,7 @@ impl Coin {
             colour: 0,
             widget_x: x,
             widget_y: y,
+            seq: 0,
         }
     }
 
@@ -134,6 +138,46 @@ impl Coin {
         let mut c = Coin::new(x, y, kind::PEARL);
         c.vy = 1.0;
         c
+    }
+
+    /// Widget width and height (the click box).
+    pub const SIZE: i32 = 72;
+
+    /// Has it come to rest on the floor (the remaster's `landed`)? Notes
+    /// (16), pearls (15) and Beetles (20) never land.
+    pub fn landed(&self) -> bool {
+        !matches!(self.kind, 15 | 16 | kind::BUG) && self.floor_time > 0
+    }
+
+    /// remaster: `coin_ticks_left`, for the view's blinking: the ticks left
+    /// before an uncollected coin goes, and the blink window (the last
+    /// `min(54, total · 3/4 + 5)` ticks), or `None` while it has no
+    /// countdown (falling, collected). `long_rest`/`seymour` as in
+    /// [`Self::update_with`]. Not for the bonus round's shells.
+    pub fn ticks_left(&self, long_rest: bool, seymour: bool) -> Option<(i32, i32)> {
+        if self.collected {
+            return None;
+        }
+        let (left, total) = if self.expire != 0 {
+            (self.expire, 20)
+        } else if self.kind == kind::PEARL {
+            (PEARL_LIFE - self.floor_time, PEARL_LIFE)
+        } else if self.landed() {
+            let total = if seymour {
+                200
+            } else if long_rest {
+                150
+            } else {
+                20
+            };
+            (total - self.floor_time + 5, total)
+        } else {
+            return None;
+        };
+        if left < 0 {
+            return None;
+        }
+        Some((left, 54.min(total * 3 / 4 + 5)))
     }
 
     /// Value in money when banked (`0x004d53a0`, normal game).
@@ -155,8 +199,8 @@ impl Coin {
 
     /// Does a click at board coordinates land on this coin's widget?
     pub fn hit(&self, x: i32, y: i32) -> bool {
-        (self.widget_x..self.widget_x + 72).contains(&x)
-            && (self.widget_y..self.widget_y + 72).contains(&y)
+        (self.widget_x..self.widget_x + Self::SIZE).contains(&x)
+            && (self.widget_y..self.widget_y + Self::SIZE).contains(&y)
     }
 
     /// `Coin` mouse-down → collect (`0x004e51f0`), basic coins.

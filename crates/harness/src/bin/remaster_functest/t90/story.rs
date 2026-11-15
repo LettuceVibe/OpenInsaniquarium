@@ -3,6 +3,7 @@
 //! rects and hover are drawn and hit-tested by the app (insaniquarium-app
 //! `story.rs`), which turns presses into `StoryInput`s.
 
+use super::screen_layout;
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::story::{StoryBook, StoryInput, StoryScreen};
 use serde_json::json;
@@ -45,9 +46,10 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "the last page read is tank-6 page 33",
     );
-    // "hits" is the app's hit test (insaniquarium-app story.rs button_at).
+    // "hits": the app's hit test (`screen_layout::story_button_at`) at each button's
+    // centre, with the button font's metrics from the install.
     for (n, mask) in [(4107, 0u32), (4108, 1 << 5)] {
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut b = StoryBook {
                 mask,
                 ..StoryBook::default()
@@ -56,7 +58,18 @@ pub fn register(r: &mut Reg) {
             let page0 = s.page;
             let closed = s.step(&mut b, &[StoryInput::Next, StoryInput::Back]);
             assert!(!closed && s.page == page0, "no Back/Next");
-            json!({"page": page0, "browse": s.browse})
+            let font = super::install().and_then(|i| i.c14.as_ref());
+            let rect = |i: usize| {
+                let size = font.map(|f| (f.width(screen_layout::STORY_BUTTONS[i].as_bytes()), f.height()));
+                screen_layout::story_button_rect(i, size)
+            };
+            let hits: Vec<i32> = (0..3)
+                .map(|i| {
+                    let at = screen_layout::centre(rect(i));
+                    screen_layout::story_button_at(s.browse, at, rect).map_or(-1, |k| k as i32)
+                })
+                .collect();
+            json!({"page": page0, "browse": s.browse, "hits": hits})
         });
     }
     // The ignored press elsewhere, release and right click never become a

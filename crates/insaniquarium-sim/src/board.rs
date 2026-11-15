@@ -32,6 +32,11 @@ mod virtual_board;
 mod remaster_update;
 pub use remaster_update::FishList;
 
+// The remaster's core-loop counters and hooks (remaster port, t_10).
+#[path = "remaster_core.rs"]
+mod remaster_core;
+pub use remaster_core::RemasterState;
+
 /// Player input, applied at the start of a tick.
 /// A board dialog's button stays disabled until the dialog has updated this
 /// many times (`MoneyDialog` slot 76 @ `0x00530a30` with 30 from
@@ -368,6 +373,9 @@ pub struct Board {
     /// remaster: C03, fish eaten during the running fish pass, still due
     /// their update this tick (`None` outside the pass).
     pub ghosts: Option<Vec<(FishList, Fish)>>,
+    /// remaster: the counters only the remaster's board keeps (earned
+    /// money, the last click, potion kills).
+    pub remaster_state: RemasterState,
 }
 
 impl Board {
@@ -469,6 +477,7 @@ impl Board {
             vt_meals: Vec::new(),
             next_seq: 0,
             ghosts: None,
+            remaster_state: RemasterState::default(),
         }
     }
 
@@ -576,6 +585,8 @@ impl Board {
         }
         if tank == 5 {
             b.populate_final_battle();
+            // remaster: the start pets have their ids (`next_id`).
+            b.stamp_new();
             return b;
         }
         // Owned pets in id order (`AddPet`), before the fish.
@@ -623,6 +634,8 @@ impl Board {
         {
             b.show_message(text, false, id);
         }
+        // remaster: the start pets and fish have their ids (`next_id`).
+        b.stamp_new();
         b
     }
 
@@ -1287,6 +1300,8 @@ impl Board {
         // food.md#clicking-on-a-guppy step 6).
         self.feed_hold = Some(self.level_ticks);
         self.hold_pos = (x, y);
+        // remaster: the press is held (`mouse_down`); its time is stamped.
+        self.note_click();
         // Guppies are next in z-order (the last one on top): a click on one
         // drops food through its own handler (food.md#clicking-on-a-guppy).
         if let Some(i) = self.guppies.iter().rposition(|f| {
@@ -1375,6 +1390,8 @@ impl Board {
         }
         let (acx, acy) = (self.aliens[0].widget_x.wrapping_add(80), self.aliens[0].widget_y.wrapping_add(80));
         let near = x - 35 < acx && acx < x + 75 && y - 35 < acy && acy < y + 75;
+        // remaster: Gus's free food stamps the click time.
+        self.note_click();
         self.add_food_delay(x - 10, y - 10, if near { 20 } else { 0 })
     }
 
@@ -1515,6 +1532,8 @@ impl Board {
             if !lasers {
                 self.log(Event::at("zap", fx, fy).with("zz", flags[0].1).with("rico", flags[1].1));
             }
+            // remaster: `fire_laser` stamps the click time.
+            self.note_click();
         }
         ClickResult::Ignored
     }
@@ -1752,7 +1771,13 @@ impl Board {
             let k = self.rng.next_range(3) as i32 + 3;
             let y = wy + self.rng.next_range(30) as i32 - 10;
             let x = wx + self.rng.next_range(30) as i32 - 10;
-            self.add_effect_shot(x, y, k);
+            if self.rules.remaster {
+                // remaster: `update_food`'s burst makes three bare draws per
+                // spark, nothing more.
+                crate::alien::push_spark(&mut self.shots, x, y, k);
+            } else {
+                self.add_effect_shot(x, y, k);
+            }
         }
     }
 
@@ -3936,6 +3961,8 @@ impl Board {
             // `0x004ddc40`: bank the coin, remove it, play its sound.
             let c = self.coins.remove(ci);
             self.money = (self.money + c.value() * c.multiplier).min(9_999_999);
+            // remaster: a pet's pickup is earned money too (`_pet_pickup`).
+            self.note_earned(c.value() * c.multiplier);
             self.collect_coin_sound(c.kind, c.x, c.y);
         }
         if let Some(sound) = out.sound {
@@ -3999,6 +4026,7 @@ impl Board {
                 .find(|f| f.kind == crate::fish::FishKind::Gumbo)
                 .map(|f| (f.widget_x, f.widget_y)),
             fed: false,
+            potion_kills: 0,
             babies: &mut Vec::new(),
             remaster: self.rules.remaster,
         };
@@ -4881,6 +4909,7 @@ impl Board {
                 .find(|f| f.kind == crate::fish::FishKind::Gumbo)
                 .map(|f| (f.widget_x, f.widget_y)),
             fed: false,
+            potion_kills: 0,
             babies: &mut Vec::new(),
             remaster: self.rules.remaster,
         };
@@ -4943,6 +4972,7 @@ impl Board {
                 shelter: self.shelter,
                 lure: None,
                 fed: false,
+                potion_kills: 0,
                 babies: &mut Vec::new(),
                 remaster: self.rules.remaster,
             };
@@ -4998,6 +5028,7 @@ impl Board {
                 shelter: self.shelter,
                 lure,
                 fed: false,
+                potion_kills: 0,
                 babies: &mut babies,
                 remaster: self.rules.remaster,
             };

@@ -16,11 +16,12 @@ use crate::reg::{Reg, Skip};
 use insaniquarium_sim::board::{Board, DIALOG_BUTTON_DELAY, Dialog, Input};
 use insaniquarium_sim::bonus::{BonusInput, bonus_price};
 use insaniquarium_sim::game::{
-    Game, HatchInput, MenuButton, MenuInput, MenuOut, Notice, Options, OptionsInput, Screen,
-    StoreDialog,
+    Game, HatchInput, MenuButton, MenuInput, MenuOut, Notice, Options, OptionsInput, SaveEvent,
+    Screen, StoreDialog,
 };
+use insaniquarium_sim::level_save::LevelLog;
 use insaniquarium_sim::pet_screen::PetInput;
-use insaniquarium_sim::profile::{PET_COUNT, PRESTO, Profile};
+use insaniquarium_sim::profile::{PET_COUNT, PRESTO, Profile, ticks_to_seconds};
 use insaniquarium_sim::shop::Slot;
 use insaniquarium_sim::virtual_screen::{VtButton, VtInput};
 use serde_json::{Map, Value, json};
@@ -85,7 +86,7 @@ fn before(tank: i32, level: i32) -> Profile {
     let mut p = insaniquarium_sim::players::new_profile();
     while (p.tank, p.level) < (tank, level) {
         if p.is_bonus_round() {
-            p.advance();
+            p.finish_bonus_round(0, true);
         } else {
             let (t, l) = (p.tank, p.level);
             p.finish_level_rules(t, l, true);
@@ -381,7 +382,13 @@ fn win_level(tank: i32, level: i32) -> Value {
     let mut s = S::menu(before(tank, level));
     s.play(tank, level, &[]);
     let mut o = json!({"start": s.play_obs()});
+    // The remaster test sets the level clock to 1000 ticks before winning.
+    s.board().level_ticks = 1000;
+    set(&mut o, "secs", json!(ticks_to_seconds(s.board().level_ticks)));
     s.win();
+    if let Some(&t) = s.g.profile.best_ticks.get(&(tank, level)) {
+        set(&mut o, "best", json!(ticks_to_seconds(t)));
+    }
     set(&mut o, "hatch", json!(screen_name(&s.g.screen)));
     if let Screen::Hatch(h) = &s.g.screen {
         set(&mut o, "pet", json!(pet_key(h.hatch.pet)));
@@ -433,6 +440,7 @@ fn bonus_round(tank: i32) -> Value {
         set(&mut o, "shells", json!(s.g.profile.shells));
         set(&mut o, "level_now", json!(level_now(&s.g.profile).0));
         set(&mut o, "story_tank", json!(s.g.story_tank));
+        set(&mut o, "bonuses", json!(s.g.profile.bonuses()));
         s.g.step_bonus(&[BonusInput::Continue]);
         s.classic();
         set(&mut o, "story", json!(screen_name(&s.g.screen)));
@@ -600,10 +608,15 @@ pub fn register(r: &mut Reg) {
     });
 
     // ---- adventure start
-    r.partial(3683, || {
+    r.run(3683, || {
         let mut s = S::menu(Profile::default());
         s.adventure();
-        s.st()
+        let mut o = s.st();
+        set(&mut o, "can_save", json!(s.g.can_save()));
+        if let Some(b) = s.g.board() {
+            set(&mut o, "relief", json!(b.boss_relief));
+        }
+        o
     });
     r.run(3684, || {
         let mut s = S::menu(before(1, 3));
@@ -678,15 +691,28 @@ pub fn register(r: &mut Reg) {
     for tank in 1..=4 {
         for level in 1..=5 {
             let n = 3725 + ((tank - 1) * 5 + level - 1) as u32;
-            // best/secs (best times per level) have no counterpart.
-            r.partial(n, move || win_level(tank, level));
+            r.run(n, move || win_level(tank, level));
         }
     }
-    r.partial(3745, || {
+    r.run(3745, || {
         let mut s = S::menu(before(1, 3));
         s.play(1, 3, &[0, 1]);
+        // The remaster test saves the level first (`BoardSave.write`): ours is
+        // saveable once it has a log, and writes the save.
+        s.g.level_log = Some(LevelLog::new(&s.g.profile, &MtRand::new(1), &MtRand::new(2)));
+        for _ in 0..5 {
+            s.g.step_tank(&[]);
+        }
+        let saved = s.g.level_save().is_some();
+        let ticks0 = s.board().level_ticks;
+        s.g.save_events.clear();
         s.lose();
         let mut o = s.st();
+        // A new board: restarted from its first tick.
+        let fresh = s.g.board().is_some_and(|b| b.level_ticks < ticks0);
+        set(&mut o, "new_view", json!(fresh));
+        let deleted = saved && s.g.save_events.last() == Some(&SaveEvent::Delete);
+        set(&mut o, "save_deleted", json!(deleted));
         set(&mut o, "progress_level", json!(level_now(&s.g.profile).0));
         o
     });
@@ -701,9 +727,9 @@ pub fn register(r: &mut Reg) {
         "'not ported' notice for unknown levels",
     );
 
-    // ---- bonus round and story (story time and the bonuses list have no counterpart)
+    // ---- bonus round and story (T3751: the remaster goes on to its tank 6)
     for tank in 1..=4 {
-        r.partial(3747 + tank as u32, move || bonus_round(tank));
+        r.run(3747 + tank as u32, move || bonus_round(tank));
     }
     r.skip(
         3752,

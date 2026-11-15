@@ -15,51 +15,13 @@ use crate::text::ImageFont;
 const W: u32 = 640;
 const H: u32 = 480;
 
-/// A screen rect (x, y, w, h).
-pub type Rect = (i32, i32, i32, i32);
-
-fn inside((x, y, w, h): Rect, (px, py): (i32, i32)) -> bool {
-    (x..x + w).contains(&px) && (y..y + h).contains(&py)
-}
-
-/// Main-menu buttons (`game-selector.md#widgets`), in drawing order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MenuWidget {
-    Adventure,
-    TimeTrial,
-    Challenge,
-    VirtualTank,
-    HallOfFame,
-    Options,
-    Help,
-    Quit,
-}
-
-pub const MENU_WIDGETS: [(MenuWidget, Rect); 8] = [
-    (MenuWidget::Adventure, (357, 48, 217, 66)),
-    (MenuWidget::TimeTrial, (359, 142, 213, 48)),
-    (MenuWidget::Challenge, (359, 212, 213, 48)),
-    (MenuWidget::VirtualTank, (357, 287, 217, 66)),
-    (MenuWidget::HallOfFame, (401, 380, 127, 29)),
-    (MenuWidget::Options, (325, 412, 92, 29)),
-    (MenuWidget::Help, (419, 412, 93, 29)),
-    (MenuWidget::Quit, (514, 412, 89, 29)),
-];
-
-/// The v0.1.0 preview acts only on these (`game-selector.md#deviations`).
-pub fn menu_widget_active(w: MenuWidget) -> bool {
-    matches!(
-        w,
-        MenuWidget::Adventure | MenuWidget::VirtualTank | MenuWidget::Options | MenuWidget::Quit
-    )
-}
-
-pub fn menu_widget_at(p: (i32, i32)) -> Option<MenuWidget> {
-    MENU_WIDGETS
-        .iter()
-        .find(|(_, r)| inside(*r, p))
-        .map(|(w, _)| *w)
-}
+// The main menu's and player dialog's layout live in `screen_layout.rs`
+// (shared with the remaster functest harness).
+pub use crate::screen_layout::{
+    MENU_WIDGETS, MenuWidget, ROW_H, Rect, STORE_LABEL_RECT, SWITCH_USER_RECT, UsersKind,
+    UsersLayout, menu_button_at, menu_widget_active, menu_widget_at, users_layout,
+};
+use crate::screen_layout::{BTN_H, inside};
 
 /// The tank's Menu button (`options-dialog.md#the-tanks-menu-button`).
 pub const TANK_MENU_BUTTON: Rect = (525, 3, 101, 29);
@@ -137,14 +99,6 @@ pub enum Layer {
     Users(UsersView),
 }
 
-/// The player dialogs' kinds, for their layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UsersKind {
-    List,
-    Prompt,
-    Transfer,
-}
-
 /// What a player dialog shows (built from `players::UserDialog`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UsersView {
@@ -160,65 +114,6 @@ pub struct UsersView {
     /// Buttons that are drawn greyed (Rename/Delete on the create row).
     pub dim: Vec<usize>,
     pub hot: Option<(usize, Btn)>,
-}
-
-/// Where a player dialog's parts are, in screen pixels.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsersLayout {
-    pub dialog: Rect,
-    pub list: Option<Rect>,
-    pub field: Option<Rect>,
-    pub buttons: Vec<(Rect, &'static str)>,
-}
-
-/// List row height (remaster `ProfileDialog._List`).
-pub const ROW_H: i32 = 16;
-
-/// The bubble's "If this is not you, click here." (remaster main menu).
-pub const SWITCH_USER_RECT: Rect = (55, 82, 230, 18);
-
-/// Layout of a player dialog, centred on the screen. Sizes and positions
-/// follow the remaster's `ProfileDialog`.
-pub fn users_layout(kind: UsersKind) -> UsersLayout {
-    let (w, h) = match kind {
-        UsersKind::List => (380, 315),
-        UsersKind::Prompt => (360, 220),
-        UsersKind::Transfer => (380, 305),
-    };
-    let (x, y) = ((W as i32 - w) / 2, (H as i32 - h) / 2);
-    let at = |(rx, ry, rw, rh): Rect| (x + rx, y + ry, rw, rh);
-    match kind {
-        UsersKind::List => UsersLayout {
-            dialog: (x, y, w, h),
-            list: Some(at((36, 61, 308, 130))),
-            field: None,
-            buttons: vec![
-                (at((27, 208, 160, 28)), "Rename"),
-                (at((193, 208, 160, 28)), "Delete"),
-                (at((27, 240, 160, 28)), "OK"),
-                (at((193, 240, 160, 28)), "Cancel"),
-                (at((27, 272, 326, 28)), "Transfer Shells"),
-            ],
-        },
-        UsersKind::Prompt => UsersLayout {
-            dialog: (x, y, w, h),
-            list: None,
-            field: Some(at((60, 108, 240, 30))),
-            buttons: vec![
-                (at((36, h - 36 - BTN_H, 140, BTN_H)), "OK"),
-                (at((184, h - 36 - BTN_H, 140, BTN_H)), "Cancel"),
-            ],
-        },
-        UsersKind::Transfer => UsersLayout {
-            dialog: (x, y, w, h),
-            list: Some(at((36, 74, 308, 128))),
-            field: Some(at((198, 212, 146, 26))),
-            buttons: vec![
-                (at((27, 252, 160, 28)), "OK"),
-                (at((193, 252, 160, 28)), "Cancel"),
-            ],
-        },
-    }
 }
 
 fn fill(out: &mut Rgba, (x, y, w, h): Rect, c: [u8; 3]) {
@@ -292,7 +187,6 @@ pub struct OptionsView {
     pub from_menu: bool,
 }
 const INSETS: (i32, i32, i32, i32) = (36, 15, 36, 36);
-const BTN_H: i32 = 33;
 
 impl MenuArt {
     pub fn load(data: &DataDir) -> Self {
@@ -1104,8 +998,6 @@ pub fn notice_text(n: insaniquarium_sim::game::Notice) -> (String, String, Vec<S
     }
 }
 
-/// remaster: C49 the main menu's "N SHELLS" label opens the store.
-pub const STORE_LABEL_RECT: Rect = (357, 326, 217, 20);
 
 /// remaster: C49 the BONUS PET STORE dialog (`main.gd _show_store`).
 pub fn store_text(

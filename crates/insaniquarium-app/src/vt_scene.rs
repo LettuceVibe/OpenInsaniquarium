@@ -63,33 +63,7 @@ const PET_NAMES: [&str; PET_COUNT] = [
 
 /// A pet's `IMAGE_SCL_*` icon (10 cels across).
 pub(crate) fn pet_scl(id: i32) -> Option<&'static str> {
-    const SCL: [&str; PET_COUNT] = [
-        "IMAGE_SCL_STINKY",
-        "IMAGE_SCL_NIKO",
-        "IMAGE_SCL_ITCHY",
-        "IMAGE_SCL_PREGO",
-        "IMAGE_SCL_ZORF",
-        "IMAGE_SCL_CLYDE",
-        "IMAGE_SCL_VERT",
-        "IMAGE_SCL_RUFUS",
-        "IMAGE_SCL_MERYL",
-        "IMAGE_SCL_WADSWORTH",
-        "IMAGE_SCL_SEYMOUR",
-        "IMAGE_SCL_SHRAPNEL",
-        "IMAGE_SCL_GUMBO",
-        "IMAGE_SCL_BLIP",
-        "IMAGE_SCL_RHUBARB",
-        "IMAGE_SCL_NIMBUS",
-        "IMAGE_SCL_AMP",
-        "IMAGE_SCL_GASH",
-        "IMAGE_SCL_ANGIE",
-        "IMAGE_SCL_PRESTO",
-        "IMAGE_SCL_BRINKLEY",
-        "IMAGE_SCL_NOSTRADAMUS",
-        "IMAGE_SCL_STANLEY",
-        "IMAGE_SCL_WALTER",
-    ];
-    usize::try_from(id).ok().and_then(|i| SCL.get(i)).copied()
+    crate::screen_layout::pet_scl(id)
 }
 
 /// The text edit's line with its caret.

@@ -5,6 +5,7 @@ use super::*;
 use crate::reg::{Reg, Skip, ev_types, events_json};
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::guppycruncher::Guppycruncher;
+use insaniquarium_sim::board::FishList;
 use insaniquarium_sim::starcatcher::Starcatcher;
 use serde_json::{Value, json};
 
@@ -201,7 +202,7 @@ fn pet_swim(id: i32) -> Value {
     let coins: Vec<i32> = b.coins.iter().map(|c| c.kind).collect();
     // Every pet in `fish_pets` is the remaster's kind "fpet".
     json!({"trace": trace, "coins": coins, "food": b.foods.len(), "fish": all_fish(&b),
-           "kind": "fpet", "events": ev_types(&b.events)})
+           "kind": "fpet", "events": ev_types(&b.events), "drop_cnt": b.fish_pets[i].coin_timer})
 }
 
 pub fn register(r: &mut Reg) {
@@ -275,13 +276,12 @@ pub fn register(r: &mut Reg) {
         });
     }
     for (i, vx) in [0.0, 1.0, 2.0, 3.0, -1.0].into_iter().enumerate() {
-        // `px`/`py` (the previous position) has no field here.
-        r.partial(143 + i as u32, move || {
+        r.run(143 + i as u32, move || {
             let mut t = Tank::new(7);
             let mut f = t.guppy(300, 200, 0, 5000);
             (f.mode, f.mode_timer, f.vx) = (7, 0, vx);
             t.step(&mut f);
-            json!({"x": f.x, "y": f.y, "vy": f.vy, "ix": f.widget_x, "iy": f.widget_y})
+            json!({"x": f.x, "y": f.y, "vy": f.vy, "ix": f.widget_x, "iy": f.widget_y, "px": f.prev.0, "py": f.prev.1})
         });
     }
     r.run(148, || {
@@ -367,8 +367,7 @@ pub fn register(r: &mut Reg) {
     .into_iter()
     .enumerate()
     {
-        // The pet's `drop_cnt`, `kind` and event list have no common counterpart.
-        r.partial(167 + i as u32, move || pet_swim(id));
+        r.run(167 + i as u32, move || pet_swim(id));
     }
     r.skip_range(186, 190, Skip::RemasterOnly, "tank-6 pets 24-28");
     r.skip(
@@ -454,7 +453,7 @@ pub fn register(r: &mut Reg) {
         json!({"500": at500, "499": at499, "vx": f.vx, "vy": f.vy})
     });
     for (n, kind) in [(286, 1), (287, 4)] {
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut t = Tank::new(7);
             let mut p = Food::new_pellet(100, 100, 0, &mut t.rng);
             p.delay = 0;
@@ -463,18 +462,28 @@ pub fn register(r: &mut Reg) {
             t.env.has_aliens = true;
             t.env.gus_first = a.kind == 4;
             let mut f = t.guppy(300, 200, 0, 100);
-            t.step(&mut f);
+            // The hunger step alone (the remaster's `_hunger_slot82`).
+            let seeking = t.with_world(&[], |w, env| f.hunger_only(env, w));
             assert_eq!(f.hunger, 100);
-            json!({"vx": f.vx})
+            json!({"vx": f.vx, "seeking": seeking})
         });
     }
     r.skip(288, Skip::NoEquivalent, "Bilaterus-only waves set FishEnv::has_aliens like any wave (Board::aliens_in); covered by T0286");
-    r.partial(289, || {
+    r.run(289, || {
         let mut t = Tank::new(7);
+        let mut p = Food::new_pellet(100, 100, 0, &mut t.rng);
+        p.delay = 0;
+        t.foods.push(p);
         let mut f = Fish::new_breeder(300, 200, &mut t.rng);
+        // The hunger step alone (the remaster's `_breeder_hunger`).
+        f.hunger = 501;
+        let at500 = t.with_world(&[], |w, env| f.hunger_only(env, w));
+        let at499 = t.with_world(&[], |w, env| f.hunger_only(env, w));
         f.hunger = 1;
-        t.step(&mut f);
-        json!({"corpse_class": t.dead.first().map_or(-1, |d| d.kind), "events": ev_types(&t.events)})
+        let dying = t.with_world(&[], |w, env| f.hunger_only(env, w));
+        assert!(!dying && f.dead);
+        json!({"corpse_class": t.dead.first().map_or(-1, |d| d.kind), "events": ev_types(&t.events),
+            "seek_500": at500, "seek_499": at499})
     });
     r.skip(
         290,
@@ -483,15 +492,20 @@ pub fn register(r: &mut Reg) {
     );
 
     // ---- death
-    r.partial(291, || {
-        let mut t = Tank::new(7);
-        let mut f = t.guppy(300, 200, 2, 1);
-        (f.vx, f.vy) = (1.5, 0.5);
-        t.step(&mut f);
-        let d = &t.dead[0];
+    r.run(291, || {
+        // On a new board, so the guppy (id 1) and its corpse (id 2) are
+        // numbered: one fish update starves it (hunger 1).
+        let mut b = quiet(7, 1, 2);
+        let i = board_guppy(&mut b, 300, 200, 2, 1);
+        (b.guppies[i].vx, b.guppies[i].vy) = (1.5, 0.5);
+        b.stamp_new();
+        b.update_one_fish(FishList::Guppy, i, false);
+        b.stamp_new();
+        let d = &b.dead_fish[0];
         json!({"corpse": {"cls": d.kind, "x": d.x, "y": d.y, "ix": d.widget_x, "iy": d.widget_y, "vx": d.vx,
-            "vy": d.vy, "div": d.divisor, "age": d.life, "revive": d.turn}, "fish": if f.dead { 0 } else { 1 },
-            "events": events_json(&t.events)})
+            "vy": d.vy, "div": d.divisor, "age": d.life, "revive": d.turn, "w": d.size(), "h": d.size(),
+            "face": if d.facing_right { 1.0 } else { -1.0 }, "kind": "dead", "id": d.seq},
+            "fish": b.guppies.len(), "events": events_json(&b.events)})
     });
     r.skip(292, Skip::NoEquivalent, "missile-on-fish link is cleared by the board's missile code; covered by the Stanley/alien missile tests (t_40b)");
     let cases = [
@@ -510,10 +524,9 @@ pub fn register(r: &mut Reg) {
         ("breeder", 2),
     ];
     for (i, (kind, stage)) in cases.into_iter().enumerate() {
-        // The corpse's widget size is not a field (always the fish's art).
-        r.partial(293 + i as u32, move || {
+        r.run(293 + i as u32, move || {
             let d = corpse_of(kind, stage);
-            json!({"cls": d.kind, "vx": d.vx, "vy": d.vy, "age": d.life, "revive": d.turn})
+            json!({"cls": d.kind, "vx": d.vx, "vy": d.vy, "age": d.life, "revive": d.turn, "w": d.size(), "h": d.size()})
         });
     }
     r.skip_range(306, 308, Skip::RemasterOnly, "tank-6 fish");

@@ -129,10 +129,16 @@ fn script(tank: i32, stage: i32) -> Value {
 
 pub fn register(r: &mut Reg) {
     // ---- coins
-    r.partial(446, || {
-        let c = Coin::new(100, 200, 3);
+    r.run(446, || {
+        // `add_coin` on a new board: the coin and its id (`stamp_new`).
+        let mut b = empty(7, 1, 2);
+        b.coins.push(Coin::new(100, 200, 3));
+        b.stamp_new();
+        assert_eq!(b.next_id(), 2);
+        let c = &b.coins[0];
         json!({"collected": c.collected, "expire": c.expire, "floor_t": c.floor_time, "ix": c.widget_x, "iy": c.widget_y,
-            "kind": c.kind, "x": c.x, "y": c.y})
+            "kind": c.kind, "x": c.x, "y": c.y, "id": c.seq, "w": Coin::SIZE, "h": Coin::SIZE, "landed": c.landed(),
+            "t16c": c.anim, "t170": c.age})
     });
     r.skip(467, Skip::RemasterOnly, "coin kind 21 is the tank-6 pearl cluster");
     for kind in 1..=20 {
@@ -154,15 +160,19 @@ pub fn register(r: &mut Reg) {
     r.skip(470, Skip::NoEquivalent, "sample throttling (sample_ready) is presentation; the RNG draw it gates is counted in T0447-T0467");
     r.skip(471, Skip::NoEquivalent, "Niko's pearl_taken flag is set for every Niko (no coin owner); covered by the Niko tests (t_30)");
     for (n, tutorial, seymour) in [(472, false, false), (473, true, false), (474, false, true)] {
-        // Our coins have no blink-window helper (drawing).
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut c = Coin::new(100, 100, 1);
+            assert_eq!(c.ticks_left(tutorial, seymour), None);
             let (mut k, mut landed, mut expiring) = (0, -1, -1);
+            let (mut left_at_landing, mut window) = (-2, Vec::new());
             loop {
                 k += 1;
                 let s = c.update_with(tutorial, seymour);
-                if landed < 0 && c.floor_time > 0 {
+                if landed < 0 && c.landed() {
                     landed = k;
+                    let t = c.ticks_left(tutorial, seymour);
+                    left_at_landing = t.map_or(-1, |t| t.0);
+                    window = t.map(|t| t.1).into_iter().collect();
                 }
                 if expiring < 0 && c.expire != 0 {
                     expiring = k;
@@ -171,25 +181,27 @@ pub fn register(r: &mut Reg) {
                     break;
                 }
             }
-            json!({"landed_tick": landed, "expire_starts_tick": expiring, "gone_tick": k, "y": c.y})
+            json!({"landed_tick": landed, "expire_starts_tick": expiring, "gone_tick": k, "y": c.y,
+                "ticks_left_at_landing": left_at_landing, "blink_window": window})
         });
     }
-    r.partial(475, || {
-        let mut c = Coin::new(100, 300, 2);
-        c.collect();
+    // The board's coin pass alone, which banks it.
+    r.run(475, || {
+        let mut b = empty(5, 1, 2);
+        b.coins.push(Coin::new(100, 300, 2));
+        b.coins[0].collect();
+        assert_eq!(b.pending_coin_value(), 35);
         let mut trace = Vec::new();
         let mut n = 0;
-        loop {
+        while !b.coins.is_empty() && n < 200 {
+            b.update_coins_only();
             n += 1;
-            let s = c.update(false);
             if n <= 3 {
+                let c = &b.coins[0];
                 trace.push(json!([c.x, c.y]));
             }
-            if s != CoinStep::Keep || n > 200 {
-                break;
-            }
         }
-        json!({"ticks": n, "first_steps": trace})
+        json!({"ticks": n, "first_steps": trace, "money": b.money, "earned": b.remaster_state.earned})
     });
     r.skip(476, Skip::RemasterOnly, "widescreen boards");
     r.skip(
@@ -197,18 +209,23 @@ pub fn register(r: &mut Reg) {
         Skip::NoEquivalent,
         "Virtual Tank coins are valued by the VT board (virtual_board.rs), not a coin-value table",
     );
-    r.partial(478, || {
-        let mut c = Coin::new(100, 369, 1);
+    r.run(478, || {
+        let mut b = empty(5, 1, 2);
+        b.coins.push(Coin::new(100, 369, 1));
         for _ in 0..22 {
-            c.update(false);
+            b.update_coins_only();
         }
-        let before = c.expire;
-        c.collect();
-        c.update(false);
-        assert_eq!(c.expire, 0);
-        let (_, v) = run_coin(&mut c, false, false, 3000);
-        assert_eq!(v, Some(15));
-        json!({"expire_before": before})
+        let before = b.coins[0].expire;
+        let (left, window) = b.coins[0].ticks_left(false, false).unwrap();
+        b.coins[0].collect();
+        b.update_coins_only();
+        assert_eq!(b.coins[0].expire, 0);
+        let mut n = 0;
+        while !b.coins.is_empty() && n < 3000 {
+            b.update_coins_only();
+            n += 1;
+        }
+        json!({"expire_before": before, "ticks_left": left, "window": [window], "money": b.money})
     });
     for (i, kind) in [5, 8, 11, 14, 18].into_iter().enumerate() {
         r.run(479 + i as u32, move || {
@@ -239,11 +256,16 @@ pub fn register(r: &mut Reg) {
         let (n2, _) = run_coin(&mut hi, false, false, 3000);
         json!({"ticks": n, "end_y": c.y, "ticks_from_y60": n2})
     });
-    r.partial(485, || {
+    r.run(485, || {
         let mut c = Coin::new(100, 300, 15);
+        let (left0, _) = c.ticks_left(false, false).unwrap();
+        for _ in 0..17 {
+            c.update(false);
+        }
+        let (left17, window) = c.ticks_left(false, false).unwrap();
         let (n, _) = run_coin(&mut c, false, false, 3000);
         assert_eq!(c.y, 300.0);
-        json!({"ticks": n})
+        json!({"ticks": 17 + n, "left_at_start": left0, "left_after_17": left17, "window": [window]})
     });
     r.skip(486, Skip::RemasterOnly, "tank-6 bubbles");
     r.skip(487, Skip::AppLevel, "coin blink timing is drawing code");
@@ -286,11 +308,14 @@ pub fn register(r: &mut Reg) {
         }
         Value::Object(o)
     });
-    r.partial(496, || {
+    // `mouse` is the held press (`feed_hold`, `hold_pos`).
+    r.run(496, || {
         let mut b = quiet(1, 1, 2);
+        b.tick = 50;
         b.click(300, 200);
         let f = &b.foods[0];
-        json!({"money": b.money, "pellet": [f.widget_x, f.widget_y, f.level, f.delay], "events": ev_types(&b.events)})
+        json!({"money": b.money, "pellet": [f.widget_x, f.widget_y, f.level, f.delay], "events": ev_types(&b.events),
+            "mouse": [b.feed_hold.is_some(), b.hold_pos.0, b.hold_pos.1], "last_click_ms": b.remaster_state.last_click_ms})
     });
     r.run(497, || {
         let mut b = quiet(1, 1, 2);
@@ -298,12 +323,12 @@ pub fn register(r: &mut Reg) {
         b.click(320, 200);
         json!({"money": b.money, "food": b.foods.len()})
     });
-    r.partial(498, || {
+    r.run(498, || {
         let mut b = quiet(1, 1, 2);
         b.money = 4;
         b.click(300, 200);
         assert!(b.foods.is_empty());
-        json!({"money": b.money})
+        json!({"money": b.money, "mouse_down": b.feed_hold.is_some()})
     });
     r.skip(
         499,
@@ -338,26 +363,35 @@ pub fn register(r: &mut Reg) {
         }
         Value::Object(o)
     });
-    r.partial(503, || {
+    r.run(503, || {
         let mut b = with_alien(5, 1);
         let hp0 = b.aliens[0].health;
+        b.tick = 10;
         b.click(380, 230);
+        let hit = ev_types(&b.events);
         let dmg = hp0 - b.aliens[0].health;
+        b.events.clear();
         b.click(50, 300);
-        assert!(b.foods.is_empty());
-        json!({"damage": dmg})
+        assert!(b.foods.is_empty() && b.feed_hold.is_none());
+        json!({"damage": dmg, "hit_events": hit, "miss_events": ev_types(&b.events),
+            "last_click_ms": b.remaster_state.last_click_ms})
     });
-    r.partial(504, || {
+    r.run(504, || {
         let mut b = with_alien(5, 1);
         let hp0 = b.aliens[0].health;
         b.coins.push(Coin::new(350, 200, 1));
         b.click(380, 230);
         assert!(b.coins[0].collected);
-        json!({"damage": hp0 - b.aliens[0].health})
+        b.coins.push(Coin::new(20, 300, 1));
+        b.events.clear();
+        b.click(30, 310);
+        assert!(b.coins[1].collected);
+        json!({"damage": hp0 - b.aliens[0].health, "away_from_alien_events": ev_types(&b.events)})
     });
-    r.partial(505, || {
+    r.run(505, || {
         let mut b = with_alien(5, 4);
         b.max_food = 5;
+        b.tick = 20;
         b.click(100, 300);
         b.click(380, 230);
         b.click(100, 390);
@@ -366,7 +400,10 @@ pub fn register(r: &mut Reg) {
             .iter()
             .map(|f| json!([f.widget_x, f.widget_y, f.delay]))
             .collect();
-        json!({"pellets": pellets, "money": b.money})
+        let lasers = b.events.iter().filter(|e| e.kind == "laser" || e.kind == "zap").count();
+        assert!(b.feed_hold.is_none());
+        json!({"pellets": pellets, "money": b.money, "laser_events": lasers,
+            "last_click_ms": b.remaster_state.last_click_ms})
     });
     r.partial(506, || {
         let mut b = empty(5, 5, 1);

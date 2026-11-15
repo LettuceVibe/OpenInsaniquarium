@@ -108,6 +108,7 @@ impl Board {
                     shelter: None,
                     lure: None,
                     fed: false,
+                    potion_kills: 0,
                     babies: $babies,
                     remaster: self.rules.remaster,
                 }

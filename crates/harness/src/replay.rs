@@ -167,6 +167,7 @@ pub fn fish_from_raw(b: &[u8]) -> Fish {
                 9 => b.get(0x250).is_some_and(|&v| v != 0),
                 _ => b.get(0x244).is_some_and(|&v| v != 0),
             },
+        prev: (0.0, 0.0),
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
     }
@@ -191,6 +192,8 @@ pub fn food_from_raw(b: &[u8]) -> Food {
         risen: b[0x184] != 0,
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
+        seq: 0,
+        prev: (0.0, 0.0),
     }
 }
 
@@ -216,6 +219,7 @@ pub fn coin_from_raw(b: &[u8]) -> Coin {
         colour: if b.len() > 0x1a4 { rd_i32(b, 0x1a0) } else { 0 },
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
+        seq: 0,
     }
 }
 
@@ -235,6 +239,7 @@ pub fn dead_fish_from_raw(b: &[u8]) -> DeadFish {
         life: rd_i32(b, 0x1a0),
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
+        seq: 0,
     }
 }
 

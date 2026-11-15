@@ -131,6 +131,7 @@ pub fn fish_tick(b: &mut Board, f: &mut Fish, prey: Prey) -> Tick {
             shelter: b.shelter,
             lure: None,
             fed: false,
+            potion_kills: 0,
             babies: &mut babies,
             remaster: crate::reg::RULES.remaster,
         };

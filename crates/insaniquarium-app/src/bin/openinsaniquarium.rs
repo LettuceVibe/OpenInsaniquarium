@@ -41,6 +41,7 @@ use insaniquarium_app::menus::{self, Btn, Layer, MenuArt};
 use insaniquarium_app::render::{View, render_view};
 use insaniquarium_app::players_store::Store;
 use insaniquarium_app::scene::{self, Fonts, HATCH_CONTINUE};
+use insaniquarium_app::screen_layout;
 use insaniquarium_app::settings::Settings;
 use insaniquarium_app::vt_save;
 use insaniquarium_app::song::Song;
@@ -50,7 +51,7 @@ use insaniquarium_sim::board::{Input, Rules};
 use insaniquarium_sim::bonus::BonusInput;
 use insaniquarium_sim::difficulty::Difficulty;
 use insaniquarium_sim::game::{
-    Game, HatchInput, MenuButton, MenuInput, MenuOut, Options, OptionsInput, PlayerEvent,
+    Game, HatchInput, MenuInput, MenuOut, Options, OptionsInput, PlayerEvent,
     SaveEvent, Screen,
 };
 use insaniquarium_sim::players::{Roster, UserInput};
@@ -1249,22 +1250,8 @@ fn mouse(
                                 None
                             }
                         })
-                } else if sim.game.rules.remaster && on(menus::STORE_LABEL_RECT) {
-                    Some(MenuInput::Press(MenuButton::Store))
                 } else {
-                    match menus::menu_widget_at((x, y)) {
-                        Some(menus::MenuWidget::Adventure) => {
-                            Some(MenuInput::Press(MenuButton::Adventure))
-                        }
-                        Some(menus::MenuWidget::Quit) => Some(MenuInput::Press(MenuButton::Quit)),
-                        Some(menus::MenuWidget::VirtualTank) => {
-                            Some(MenuInput::Press(MenuButton::VirtualTank))
-                        }
-                        Some(menus::MenuWidget::Options) => {
-                            Some(MenuInput::Press(MenuButton::Options))
-                        }
-                        _ => None,
-                    }
+                    menus::menu_button_at(sim.game.rules.remaster, (x, y)).map(MenuInput::Press)
                 };
                 sim.menu_inputs.extend(input);
             }
@@ -1427,6 +1414,42 @@ fn mouse(
         if buttons.just_pressed(MouseButton::Left) {
             sim.round_clicks.push((x, y));
         }
+        return;
+    }
+    if let Screen::Bonus(b) = &sim.game.screen
+        && b.screen.remaster
+    {
+        // remaster: C50 the bonus results screen: the price pill opens a
+        // dialog; Continue (no Menu button).
+        let s = &b.screen;
+        let on = |r: (i32, i32, i32, i32)| screen_layout::inside(r, (x, y));
+        let input = if !released {
+            None
+        } else if let Some((_, body, labels)) = screen_layout::bonus_dialog(s) {
+            let k = menus
+                .0
+                .vt_dialog_rects(&src.0, &body, labels.len())
+                .iter()
+                .position(|&r| on(r));
+            match (labels.len(), k) {
+                (1, Some(_)) => Some(BonusInput::DialogOk),
+                (_, Some(0)) => Some(BonusInput::Yes),
+                (_, Some(_)) => Some(BonusInput::No),
+                _ => None,
+            }
+        } else {
+            screen_layout::bonus_buttons(s)
+                .into_iter()
+                .find(|&r| on(r))
+                .map(|r| {
+                    if r == screen_layout::BONUS_BUY_RECT {
+                        BonusInput::AskBuy
+                    } else {
+                        BonusInput::Continue
+                    }
+                })
+        };
+        sim.bonus_inputs.extend(input);
         return;
     }
     if let Screen::Bonus(b) = &sim.game.screen {
@@ -1634,6 +1657,12 @@ fn menu_layers(
             }
         }
         Screen::PreviewEnd => layers.push(Layer::PreviewEnd),
+        Screen::Bonus(b) => {
+            if let Some((header, body, labels)) = screen_layout::bonus_dialog(&b.screen) {
+                let labels = labels.into_iter().map(str::to_string).collect();
+                layers.push(dialog_layer(menus, img, header, body, labels, cursor));
+            }
+        }
         Screen::Notice(n) => {
             let (header, body, labels) = menus::notice_text(*n);
             layers.push(dialog_layer(menus, img, header, body, labels, cursor));

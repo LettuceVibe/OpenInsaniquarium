@@ -219,6 +219,9 @@ pub struct Fish {
     /// Virtual Tank: the id of the `VtFish` record this board fish
     /// animates (0 = not an owned VT fish). Not in the original.
     pub vt_id: u32,
+    /// remaster: the position at the start of the last update (`px`, `py`,
+    /// the view's interpolation start). Not written under Deluxe rules.
+    pub prev: (f64, f64),
 }
 
 /// Board facts a guppy update reads.
@@ -291,6 +294,9 @@ pub struct World<'a> {
     pub babies: &'a mut Vec<Fish>,
     /// remaster: the board plays by the remaster's rules (`Rules::remaster`):
     /// the hunger flash, the meal and nose draws, Beetles as coins.
+    /// remaster: small or medium guppies a star potion killed in this
+    /// update (the board's `potion_kills`).
+    pub potion_kills: i32,
     pub remaster: bool,
 }
 
@@ -410,6 +416,7 @@ impl Fish {
             crosshair: 0,
             age: 0,
             vt_id: 0,
+            prev: (0.0, 0.0),
             widget_x: x,
             widget_y: y,
         }
@@ -511,6 +518,8 @@ impl Fish {
             self.update_body(env, w);
             return;
         }
+        // remaster: `update_fish` keeps the start position (`px`, `py`).
+        self.prev = (self.x, self.y);
         // remaster: C25, the flash is worked out at the start of the update
         // from the hunger the previous update started with; what the update
         // itself does to the Deluxe fade is dropped.
@@ -547,9 +556,12 @@ impl Fish {
     }
 
     /// One meal of `food` alone (the remaster's `_feed`): hunger, growth
-    /// and stage.
+    /// and stage. A potion (food kind 2) turns a small, medium or large
+    /// guppy into a nose; any other eater takes it as a plain pellet.
     pub fn feed_only(&mut self, food: &Food, w: &mut World<'_>) {
-        if self.is_breeder() {
+        if food.kind == 2 && self.kind == FishKind::Guppy && self.stage <= 2 {
+            self.turn_into_nose(w);
+        } else if self.is_breeder() {
             self.feed_breeder(food, w);
         } else {
             self.eat(food, w);
@@ -1712,20 +1724,7 @@ impl Fish {
             if bite && f.edible_by(self.stage, self.hunger) {
                 let food = w.foods.remove(i);
                 if food.kind == 2 {
-                    // A potion (`Fish::Eat`, pet-nostradamus.md): slurp,
-                    // then the guppy goes and a nose takes its place.
-                    // `AddPet(21, wx, wy)` happens right here, inside this
-                    // guppy's update: 6 + 1 + 1 draws (no position draws).
-                    w.play_slurp();
-                    let mut nose = Fish::new_nostradamus(self.widget_x, self.widget_y, w.rng);
-                    nose.count_240 = 1;
-                    // remaster: C02, no floor shadow, so no shadow draw.
-                    if !w.remaster {
-                        w.rng.next_range(5);
-                    }
-                    w.potions.push(nose);
-                    self.dead = true;
-                    self.eaten = true;
+                    self.turn_into_nose(w);
                     return;
                 }
                 self.eat(&food, w);
@@ -1747,6 +1746,23 @@ impl Fish {
         }
     }
 
+    /// A potion eaten (`Fish::Eat`, pet-nostradamus.md): slurp, then the
+    /// guppy goes and a nose takes its place. `AddPet(21, wx, wy)` happens
+    /// right here, inside this guppy's update: 6 + 1 + 1 draws (no
+    /// position draws).
+    fn turn_into_nose(&mut self, w: &mut World<'_>) {
+        w.play_slurp();
+        let mut nose = Fish::new_nostradamus(self.widget_x, self.widget_y, w.rng);
+        nose.count_240 = 1;
+        // remaster: C02, no floor shadow, so no shadow draw.
+        if !w.remaster {
+            w.rng.next_range(5);
+        }
+        w.potions.push(nose);
+        self.dead = true;
+        self.eaten = true;
+    }
+
     /// Eat (slot 77 @ `0x004f1ba0`), pellet outside Virtual Tank.
     fn eat(&mut self, food: &Food, w: &mut World<'_>) {
         let was_hungry = self.looks_hungry();
@@ -1766,11 +1782,21 @@ impl Fish {
                         let k = w.rng.next_range(3) as i32 + 3;
                         let y = self.widget_y + w.rng.next_range(30) as i32 - 10;
                         let x = self.widget_x + w.rng.next_range(30) as i32 - 10;
-                        crate::alien::add_effect_shot_with(w.shots, w.rng, x, y, k, w.artifacts);
+                        if w.remaster {
+                            // remaster: `_potion_effect` makes three bare
+                            // draws per spark; the spark draws nothing more.
+                            crate::alien::push_spark(w.shots, x, y, k);
+                        } else {
+                            crate::alien::add_effect_shot_with(w.shots, w.rng, x, y, k, w.artifacts);
+                        }
                     }
                     // The 0x1e..0x21 chain (food.md level 3; C19).
                     if w.star_hints {
                         message::show_chain_desc(w.message, w.hints, &message::POTION_DIED);
+                    }
+                    // remaster: the board's `potion_kills` counts it.
+                    if w.remaster {
+                        w.potion_kills += 1;
                     }
                     self.die(w);
                 }
@@ -2177,9 +2203,18 @@ pub struct DeadFish {
     pub life: i32,
     pub widget_x: i32,
     pub widget_y: i32,
+    /// remaster: the object id (`id`), given by `Board::stamp_new`
+    /// (0: none yet). Not in the original.
+    pub seq: u64,
 }
 
 impl DeadFish {
+    /// Widget size: 160 for an Ultravore's corpse (class 6), else 80, like
+    /// the creature's [`Fish::size`] (remaster `_make_dead_fish` `w`/`h`).
+    pub fn size(&self) -> i32 {
+        if self.kind == 6 { 160 } else { 80 }
+    }
+
     /// Angie's revival finished this update (counter run down from 10).
     pub fn revive_due(&self) -> bool {
         self.turn < 1 && self.life >= 1
@@ -2210,6 +2245,7 @@ impl DeadFish {
             life: 125,
             widget_x: x as i32,
             widget_y: y as i32,
+            seq: 0,
         }
     }
 
@@ -2243,6 +2279,7 @@ impl DeadFish {
             life: 125,
             widget_x: x as i32,
             widget_y: y as i32,
+            seq: 0,
         }
     }
 
@@ -2264,6 +2301,7 @@ impl DeadFish {
             life: 125,
             widget_x: x as i32,
             widget_y: y as i32,
+            seq: 0,
         }
     }
 

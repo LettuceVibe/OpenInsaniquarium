@@ -63,6 +63,28 @@ pub struct BonusScreen {
     pub anim: i32,
     /// A purchase was made this visit (`+0xe0`).
     pub purchased: bool,
+    /// remaster: C50 the remaster's bonus results screen
+    /// (`ui/bonus_results.gd`) rather than Deluxe's; the fields below are
+    /// used only then.
+    pub remaster: bool,
+    /// remaster: the shells the bonus round paid (`shells_collected`).
+    pub collected: i32,
+    /// remaster: Continue leads to Story Time (`story_tank > 0`).
+    pub story: bool,
+    /// remaster: the dialog over the screen, if any.
+    pub dialog: Option<BonusDialog>,
+    /// remaster: the bonus pet just bought: the screen shows it, and only
+    /// Continue is left (`_show_bought`).
+    pub bought_pet: Option<i32>,
+}
+
+/// remaster: C50 the bonus results screen's dialogs (`_ask_buy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BonusDialog {
+    /// "Not Enough Shells": OK.
+    NotEnough,
+    /// "Confirm Purchase": Yes / No.
+    Confirm,
 }
 
 /// Inputs to the bonus screen.
@@ -76,6 +98,13 @@ pub enum BonusInput {
     Buy,
     /// Mouse held down on the screen (skips the count-up animation).
     Held,
+    /// remaster: the price pill pressed: "Not Enough Shells" or "Confirm
+    /// Purchase" opens.
+    AskBuy,
+    /// remaster: the open dialog's OK / Yes / No.
+    DialogOk,
+    Yes,
+    No,
 }
 
 /// What a bonus-screen tick asks the game to do.
@@ -99,7 +128,62 @@ impl BonusScreen {
             offer: Offer::for_purchase(n),
             anim: 0,
             purchased: false,
+            remaster: false,
+            collected: 0,
+            story: false,
+            dialog: None,
+            bought_pet: None,
         }
+    }
+
+    /// remaster: C50 the remaster's bonus results screen after a round
+    /// that paid `collected` shells; `story`: Continue opens Story Time.
+    pub fn new_remaster(profile: &Profile, collected: i32, story: bool) -> Self {
+        BonusScreen {
+            remaster: true,
+            collected,
+            story,
+            ..BonusScreen::new(profile)
+        }
+    }
+
+    /// remaster: C50 the price pill and the dialogs (`_ask_buy`, `_buy`).
+    /// Returns whether something was bought. Unlike Deluxe, an upgrade
+    /// bought here is followed by the next offer on the same visit; a
+    /// bonus pet bought shows the pet, with only Continue left. A purchase
+    /// that can't be paid any more when confirmed is dropped.
+    pub fn dialog_input(&mut self, i: BonusInput, profile: &mut Profile) -> bool {
+        match (self.dialog, i) {
+            (None, BonusInput::AskBuy) if self.price > 0 && self.bought_pet.is_none() => {
+                self.dialog = Some(if profile.shells < self.price {
+                    BonusDialog::NotEnough
+                } else {
+                    BonusDialog::Confirm
+                });
+            }
+            (Some(BonusDialog::NotEnough), BonusInput::DialogOk)
+            | (Some(BonusDialog::Confirm), BonusInput::No) => self.dialog = None,
+            (Some(BonusDialog::Confirm), BonusInput::Yes) => {
+                self.dialog = None;
+                let offer = self.offer;
+                if !self.buy(profile) {
+                    return false;
+                }
+                match offer {
+                    Offer::Pet(id) => self.bought_pet = Some(id),
+                    _ => {
+                        // `_build()`: the next offer.
+                        let n = profile.bonus_purchases;
+                        self.price = bonus_price(n);
+                        self.offer = Offer::for_purchase(n);
+                        self.purchased = false;
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     /// `BonusScreen::Update` (`0x00517090`). No RNG.

@@ -130,6 +130,9 @@ under any rules, so the Rust tests can ask the same question: `static`
 | `boss_counters_only()` | the final-battle boss counters only |
 | `stamp_new()`, `fish_order()`, `find_fish(seq)`, `no_fish()` | the insertion order helpers |
 
+More hooks for the core loop (`new_fish`, `new_food`, `spawn_food`, `update_coins_only`, …) and
+the board counters `earned`, `last_click_ms` and `potion_kills`: `remaster-core.md`.
+
 ## 5. Board events
 
 The remaster's board keeps `board["events"]`: a list of plain records (`type` plus fields) that

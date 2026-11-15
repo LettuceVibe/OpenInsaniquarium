@@ -81,20 +81,36 @@ fn growth_reveals(tank: i32, stage: i32, to_stage: i32) -> Vec<usize> {
     unlocked(&b)
 }
 
+/// The shop unlocks a new tank-`tank` stage-`stage` board makes for the
+/// growth stages a fish reached (`stage_ups`, the remaster's
+/// `growth_unlock`), from `new_board`'s `{0: true}`.
+fn stage_up_unlocks(tank: i32, stage: i32, stage_ups: &[i32]) -> Vec<usize> {
+    let mut b = quiet(4, tank, stage);
+    b.shop.lock_all();
+    b.shop.unlock_at_creation();
+    for &s in stage_ups {
+        b.stage_up_only(s);
+    }
+    unlocked(&b)
+}
+
 pub fn register(r: &mut Reg) {
     // ---- food pellets
     for (i, launch) in [0, 1, 2, 3].into_iter().enumerate() {
-        // The ctor alone (`Food::new`, the remaster's `new_food`); ids,
-        // `special`, `landed` and the removal countdown have no separate field.
-        r.partial(336 + i as u32, move || {
-            let mut m = rng(4);
-            let f = Food::new(120, 80, launch, &mut m);
-            assert_eq!(draws(4, &m), 1);
+        // The ctor alone on a new board (`Board::new_food`, the remaster's
+        // `new_food`). `special`/`landed` are Nimbus's tossed/risen flags,
+        // `remove_cd` the fade countdown.
+        r.run(336 + i as u32, move || {
+            let mut b = empty(4, 1, 2);
+            let f = b.new_food(120, 80, launch);
+            assert_eq!(draws(4, &b.rng), 1);
             json!({"x": f.x, "y": f.y, "ix": f.widget_x, "iy": f.widget_y, "vx": f.vx, "vy": f.vy, "launch": f.motion,
-                "category": f.kind, "nutrition": f.level, "blocked": f.delay, "anim_len": f.anim_speed, "consumed": f.carried})
+                "category": f.kind, "nutrition": f.level, "blocked": f.delay, "anim_len": f.anim_speed, "consumed": f.carried,
+                "id": f.seq, "w": Food::SIZE, "h": Food::SIZE, "special": i32::from(f.tossed), "landed": f.risen,
+                "remove_cd": f.fade})
         });
     }
-    r.partial(340, || {
+    r.run(340, || {
         let mut f = Food::new_pellet(200, 100, 0, &mut rng(4));
         let (mut n, mut landed) = (0, -1);
         loop {
@@ -107,25 +123,41 @@ pub fn register(r: &mut Reg) {
                 break;
             }
         }
-        json!({"landed_tick": landed, "gone_tick": n, "rest_y": f.y, "iy": f.widget_y})
+        json!({"landed_tick": landed, "gone_tick": n, "rest_y": f.y, "iy": f.widget_y, "py": f.prev.1})
     });
-    // A player pellet has no edible delay of its own (AddFood sets it), so only the animation loop is compared.
-    r.partial(341, || {
-        let mut f = Food::new_pellet(200, 100, 0, &mut rng(4));
-        let mut wraps = Vec::new();
+    // The pellet object alone (`Food::new`: edible after 20 ticks).
+    r.run(341, || {
+        let mut f = Food::new(200, 100, 0, &mut rng(4));
+        let (mut wraps, mut blocked) = (Vec::new(), Vec::new());
         for i in 0..85 {
-            f.update();
+            f.update_with(crate::reg::RULES.remaster);
+            if i < 22 {
+                blocked.push(f.delay);
+            }
             if f.anim == 0 {
                 wraps.push(i + 1);
             }
         }
-        json!({"anim_len": f.anim_speed, "anim_wraps_at": wraps})
+        json!({"anim_len": f.anim_speed, "anim_wraps_at": wraps, "blocked": blocked})
     });
-    // The potion's explosion draws are the board's (star_explosion), not the pellet's.
-    r.partial(342, || {
+    // The potion's burst draws are the board's (its food pass), so the
+    // draws come from a board run; the pellet alone gives its last y.
+    r.run(342, || {
+        let mut b = empty(4, 1, 2);
+        b.potion_armed = true;
+        assert!(b.spawn_food(200, 380, 0));
+        assert_eq!(b.foods[0].level, 3);
+        let d0 = draws(4, &b.rng);
+        let mut ticks = 0;
+        while !b.foods.is_empty() && ticks < 100 {
+            b.update_foods_only();
+            ticks += 1;
+        }
+        let sparks = draws(4, &b.rng) - d0;
         let mut f = Food::new_pellet(200, 380, 3, &mut rng(4));
         let n = run_food(&mut f, 100);
-        json!({"ticks": n, "y": f.y})
+        assert_eq!(n, ticks);
+        json!({"ticks": ticks, "y": f.y, "rng_draws_for_sparkles": sparks})
     });
     r.run(343, || {
         let mut f = Food::new_potion(200, 395, &mut rng(4));
@@ -164,26 +196,26 @@ pub fn register(r: &mut Reg) {
         json!([l.x, rr.x, l.widget_x, rr.widget_x])
     });
 
-    // ---- dropping food (our clicks pay for the pellet, so money is not compared)
+    // ---- dropping food (`Board::spawn_food`: the drop without the price)
     for (i, cap) in [1, 2, 3, 5, 10].into_iter().enumerate() {
-        r.partial(348 + i as u32, move || {
+        r.run(348 + i as u32, move || {
             let mut b = quiet(4, 1, 2);
             b.max_food = cap;
             let ok = (0..cap + 2)
-                .filter(|&i| drop_at(&mut b, 100 + i * 10, 100))
+                .filter(|&i| b.spawn_food(100 + i * 10, 100, 0))
                 .count();
             assert_eq!(b.foods.len(), ok);
-            json!({"accepted": ok, "hint": b.message.text})
+            json!({"accepted": ok, "hint": b.message.text, "money": b.money, "drop_events": b.events.len()})
         });
     }
     for (i, q) in [0, 1, 2].into_iter().enumerate() {
-        // The remaster passes an edible delay of 7; an open-water click has none.
-        r.partial(353 + i as u32, move || {
+        r.run(353 + i as u32, move || {
             let mut b = quiet(4, 1, 2);
             b.food_level = q;
-            drop_at(&mut b, 150, 120);
+            b.spawn_food(150, 120, 7);
             let f = &b.foods[0];
-            json!({"nutrition": f.level, "pos": [f.widget_x, f.widget_y]})
+            json!({"nutrition": f.level, "pos": [f.widget_x, f.widget_y], "blocked": f.delay,
+                "event": events_json(&b.events)[0]})
         });
     }
     r.run(356, || {
@@ -214,14 +246,14 @@ pub fn register(r: &mut Reg) {
         json!({"first": first, "second": second, "in_water": b.foods.len()})
     });
     for (n, stage) in [(359, 1), (360, 2)] {
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut b = quiet(4, 1, stage);
-            drop_at(&mut b, 150, 120);
-            drop_at(&mut b, 170, 120);
+            b.spawn_food(150, 120, 0);
+            b.spawn_food(170, 120, 0);
             let first = b.message.text.clone();
             b.message.text.clear();
-            drop_at(&mut b, 170, 120);
-            json!({"first_refusal": first, "second_refusal": b.message.text})
+            b.spawn_food(170, 120, 0);
+            json!({"first_refusal": first, "second_refusal": b.message.text, "money": b.money})
         });
     }
     r.skip(
@@ -366,9 +398,10 @@ pub fn register(r: &mut Reg) {
         let mut f = Fish::new_breeder(200, 200, &mut t.rng);
         (f.hunger, f.vx, f.vy, f.mode_timer) = (101, 0.0, 0.0, 3);
         mouth_pellet(&mut t, &f, 0);
-        t.step(&mut f);
+        // The hunger step alone (the remaster calls `_seek_food`).
+        let seeking = t.with_world(&[], |w, env| f.hunger_only(env, w));
         assert!(t.foods.is_empty());
-        json!({"reserve": f.hunger, "vx": f.vx, "vy": f.vy})
+        json!({"reserve": f.hunger, "vx": f.vx, "vy": f.vy, "seeking": seeking})
     });
     r.skip_range(377, 379, Skip::NoEquivalent, "the remaster feeds fish with hunger 700/1300 directly; ours only eat while hungry (< 500). Gains and caps: T0371, T0380, T0396-T0398");
     r.run(380, || {
@@ -383,18 +416,26 @@ pub fn register(r: &mut Reg) {
         json!({"breeder": [f.hunger, f.growth]})
     });
     for (i, stage) in [0, 1, 2, 3].into_iter().enumerate() {
-        // The nose pet our potion makes is checked by the Nostradamus tests.
-        r.partial(382 + i as u32, move || {
+        // One meal alone (`Fish::feed_only`, the remaster's `_feed`); the
+        // remaster's second guppy (400, 200) is the `+ 1` in `fish`.
+        r.run(382 + i as u32, move || {
             let mut t = Tank::new(4);
-            let mut f = t.guppy(200, 200, stage, 101);
-            let mut p = Food::new_potion(f.widget_x + 20, f.widget_y + 20, &mut t.rng);
+            let mut f = t.guppy(200, 200, stage, 100);
+            let other = t.guppy(400, 200, 0, 600);
+            let mut p = Food::new_potion(0, 0, &mut rng(4));
             p.delay = 0;
-            t.foods.push(p);
-            t.step(&mut f);
-            json!({"still_a_fish": !f.dead, "dead_flag": f.dead})
+            t.with_world(std::slice::from_ref(&other), |w, _| f.feed_only(&p, w));
+            // A guppy-made nose carries `+0x240` (the remaster's `transformed`).
+            let pets: Vec<Value> = t
+                .potions
+                .iter()
+                .map(|n| json!(["fpet", pet_id(n.kind), n.x, n.y, n.count_240 > 0]))
+                .collect();
+            json!({"still_a_fish": !f.dead, "dead_flag": f.dead, "pets": pets, "reserve": f.hunger,
+                "fish": 1 + usize::from(!f.dead)})
         });
     }
-    r.partial(386, || {
+    r.run(386, || {
         let mut b = quiet(4, 1, 2);
         let i = board_guppy(&mut b, 200, 200, 0, 100);
         let f = &b.guppies[i];
@@ -409,13 +450,12 @@ pub fn register(r: &mut Reg) {
             }
         }
         let n = b.guppies.iter().find(|g| !g.dead);
-        json!({"new_fish": n.map(|g| json!(["fish", g.stage, g.y, g.vy_damp_timer > 0]))})
+        json!({"new_fish": n.map(|g| json!(["fish", g.stage, g.y, g.vy_damp_timer > 0])), "money": b.money})
     });
 
     // ---- star potion
     for (i, stage) in [0, 1, 2, 3, 4].into_iter().enumerate() {
-        // Draws and the event list are the board's; hunger is compared for survivors only.
-        r.partial(387 + i as u32, move || {
+        r.run(387 + i as u32, move || {
             let mut t = Tank::new(4);
             let mut f = t.guppy(200, 200, stage, 500);
             f.growth = 1;
@@ -423,12 +463,9 @@ pub fn register(r: &mut Reg) {
             let potion = Food::new_pellet(0, 0, 3, &mut rng(4));
             let d0 = t.draws();
             t.with_world(&[], |w, _| f.feed_only(&potion, w));
-            let mut o = json!({"alive": !f.dead, "stage": f.stage, "progress": f.growth, "hint": t.message.text,
-                "events": ev_types(&t.events), "draws": t.draws() - d0});
-            if !f.dead {
-                o["reserve"] = json!(f.hunger);
-            }
-            o
+            json!({"alive": !f.dead, "stage": f.stage, "progress": f.growth, "hint": t.message.text,
+                "events": ev_types(&t.events), "draws": t.draws() - d0, "reserve": f.hunger,
+                "potion_kills": t.potion_kills})
         });
     }
     r.skip(392, Skip::NoEquivalent, "potion helper called directly at hunger 1400; ours eat only below 500 (T0389-T0391 show the +1100 / 1400 cap)");
@@ -451,7 +488,7 @@ pub fn register(r: &mut Reg) {
     // ---- growth
     for (i, q) in [0, 1, 2].into_iter().enumerate() {
         // One meal at a time (`Fish::feed_only`, the remaster's `_feed`).
-        r.partial(396 + i as u32, move || {
+        r.run(396 + i as u32, move || {
             let mut t = Tank::new(4);
             let mut f = t.guppy(200, 200, 0, 100);
             let (mut at, mut n) = (Map::new(), 0);
@@ -464,16 +501,17 @@ pub fn register(r: &mut Reg) {
                     at.insert(f.stage.to_string(), json!([n, f.growth, f.pulse_timer]));
                 }
             }
-            json!({"pellets_at_stage": at})
+            json!({"pellets_at_stage": at, "unlocked": stage_up_unlocks(3, 3, &t.stage_ups)})
         });
     }
-    r.partial(399, || {
+    r.run(399, || {
         let (mut t, mut f) = (Tank::new(4), Fish::new(200, 200, &mut rng(4)));
         pinned(&mut f, 3, 101);
         f.growth = 74;
         mouth_pellet(&mut t, &f, 0);
         t.step(&mut f);
-        json!({"stage": f.stage})
+        let grew = t.events.iter().filter(|e| e.kind == "grew").count();
+        json!({"stage": f.stage, "grew_events": grew})
     });
     for (i, (tank, stage, size)) in [(1, 1, 1), (1, 1, 2), (1, 2, 1), (1, 2, 2), (2, 1, 2)]
         .into_iter()
@@ -514,6 +552,8 @@ pub fn register(r: &mut Reg) {
         json!([during, b.message.text])
     });
     // One meal at a time (`Fish::feed_only`, the remaster's `_feed`).
+    // Our Breeder's growth reveals no slot (tank 4 shows the Breeder from
+    // the start), so the remaster's `unlocked` is left out.
     r.partial(406, || {
         let mut t = Tank::new(4);
         let mut f = Fish::new_breeder(200, 200, &mut t.rng);

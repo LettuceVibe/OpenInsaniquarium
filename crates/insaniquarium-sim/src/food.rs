@@ -36,6 +36,12 @@ pub struct Food {
     /// `+0x30`, `+0x34`: truncated position.
     pub widget_x: i32,
     pub widget_y: i32,
+    /// remaster: the object id (`id`), given by `Board::stamp_new`
+    /// (0: none yet). Not in the original.
+    pub seq: u64,
+    /// remaster: the position at the start of the last update (`px`,
+    /// `py`). Not written under Deluxe rules.
+    pub prev: (f64, f64),
 }
 
 /// What a food update asks the board to do.
@@ -51,6 +57,9 @@ pub enum FoodStep {
 }
 
 impl Food {
+    /// Widget width and height.
+    pub const SIZE: i32 = 40;
+
     /// `Food::Food` (`0x004ef840`) alone (the remaster's `new_food`): level
     /// 0, edible after 20 ticks, thrown right (vx 3) for motion 2 and left
     /// (vx −3) otherwise. One app-RNG draw. `static`.
@@ -73,6 +82,8 @@ impl Food {
             risen: false,
             widget_x: x,
             widget_y: y,
+            seq: 0,
+            prev: (0.0, 0.0),
         }
     }
 
@@ -117,8 +128,8 @@ impl Food {
 
     /// Does a click land on this 40 × 40 widget?
     pub fn hit(&self, x: i32, y: i32) -> bool {
-        (self.widget_x..self.widget_x + 40).contains(&x)
-            && (self.widget_y..self.widget_y + 40).contains(&y)
+        (self.widget_x..self.widget_x + Self::SIZE).contains(&x)
+            && (self.widget_y..self.widget_y + Self::SIZE).contains(&y)
     }
 
     /// `Food::Update` (`0x004f8aa0`), basic pellet.
@@ -129,6 +140,10 @@ impl Food {
     /// [`Self::update`]; `remaster`: a pellet that reaches the floor stays
     /// where it is (y just past 410) instead of being put at 410 (C18).
     pub fn update_with(&mut self, remaster: bool) -> FoodStep {
+        if remaster {
+            // remaster: `update_food` keeps the start position (`px`, `py`).
+            self.prev = (self.x, self.y);
+        }
         if self.delay != 0 {
             self.delay -= 1;
         }

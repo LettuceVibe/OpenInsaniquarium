@@ -195,9 +195,15 @@ fn idx(name: &str) -> usize {
 
 pub fn register(r: &mut Reg) {
     // "list_rect" is the app's layout (menus.rs `users_layout`).
-    r.partial(4240, || {
+    r.run(4240, || {
         let d = D::open(trio("Bob"));
-        json!({"rows": d.rows(), "selected": d.selected(), "texts": d.texts()})
+        // The list's rect inside the dialog, from the app's layout.
+        let lay = super::screen_layout::users_layout(super::screen_layout::UsersKind::List);
+        let list = lay.list.map(|(x, y, w, h)| {
+            let (dx, dy, ..) = lay.dialog;
+            json!([(x - dx) as f64, (y - dy) as f64, w as f64, h as f64])
+        });
+        json!({"rows": d.rows(), "selected": d.selected(), "texts": d.texts(), "list_rect": list})
     });
     for row in 0..4usize {
         r.run(4241 + row as u32, move || {

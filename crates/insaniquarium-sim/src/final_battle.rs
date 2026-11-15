@@ -123,6 +123,8 @@ impl Board {
             }
         }
         self.money = (self.money + banked).min(9_999_999);
+        // remaster: coins reaching the counter are earned (`_credit`).
+        self.note_earned(banked);
         // Every pet gone while Cyrax lives: game over (§2.10). There's no
         // "no fish" check on tank 5.
         if self.boss.is_some()

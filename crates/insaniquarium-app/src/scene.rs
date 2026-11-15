@@ -433,6 +433,10 @@ pub struct Fonts {
     vt: HashMap<String, Arc<Rgba>>,
     /// Virtual Tank texts read from the install's exe (`vt_text.rs`).
     vt_texts: crate::vt_text::VtTexts,
+    /// Pet names and descriptions read from the install's exe (`pet_text.rs`).
+    pet_texts: crate::pet_text::PetTexts,
+    /// remaster: C50 the bonus results screen's layer and what it shows.
+    bonus_remaster: Option<(Vec<String>, Arc<Rgba>)>,
 }
 
 impl Fonts {
@@ -493,6 +497,8 @@ impl Fonts {
             ending_bg: None,
             vt: HashMap::new(),
             vt_texts: crate::vt_text::VtTexts::load(data.root()),
+            pet_texts: crate::pet_text::PetTexts::load(data.root()),
+            bonus_remaster: None,
         }
     }
 
@@ -529,6 +535,8 @@ impl Fonts {
             ending_bg: None,
             vt: HashMap::new(),
             vt_texts: crate::vt_text::VtTexts::default(),
+            pet_texts: crate::pet_text::PetTexts::default(),
+            bonus_remaster: None,
         }
     }
 
@@ -545,7 +553,11 @@ impl Fonts {
             return;
         }
         if let Screen::Bonus(b) = &game.screen {
-            self.update_bonus(&b.screen, game.profile.shells, images);
+            if b.screen.remaster {
+                self.update_bonus_remaster(&b.screen, game.profile.shells, images);
+            } else {
+                self.update_bonus(&b.screen, game.profile.shells, images);
+            }
             return;
         }
         if let Screen::Pets(p) = &game.screen {
@@ -556,7 +568,12 @@ impl Fonts {
             let hatch = &h.hatch;
             if self.hatch.as_ref().is_none_or(|h| h.0 != hatch.pet)
                 && let Some(fonts) = &self.hatch_fonts
-                && let Some(imgs) = render_hatch_text(images, fonts, hatch.pet)
+                && let Some(imgs) = render_hatch_text(
+                    images,
+                    fonts,
+                    hatch.pet,
+                    &pet_name_lines(&self.pet_texts, hatch.pet),
+                )
             {
                 self.hatch = Some((hatch.pet, imgs.map(Arc::new)));
             }
@@ -877,7 +894,7 @@ impl Fonts {
         }
         for id in [s.card(), s.fallback] {
             if id >= 0 && !self.pets_info.contains_key(&id) {
-                let img = render_pet_info(f15, tiny, id);
+                let img = render_pet_info(f15, tiny, &pet_name_lines(&self.pet_texts, id));
                 self.pets_info.insert(id, Arc::new(img));
             }
         }
@@ -971,6 +988,38 @@ impl Fonts {
         }
     }
 
+    /// remaster: C50 a bought bonus pet's name lines (wrapped to 270 px in
+    /// JungleFever12outline, `PetText.wrap`) and description, from the
+    /// install.
+    pub fn bought_lines(&self, id: i32) -> (Vec<String>, Vec<String>) {
+        let Some((name, lines)) = self.pet_texts.bought(id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let name = match &self.hatch_fonts {
+            Some([_, _, f12, _]) => {
+                crate::pet_text::wrap_words(name, 270, |t| f12.width(t.as_bytes()))
+            }
+            None => vec![name.to_string()],
+        };
+        (name, lines.to_vec())
+    }
+
+    /// remaster: C50 render the bonus results screen when what it shows
+    /// changed (`ui/bonus_results.gd` `_build`, `_show_bought`).
+    fn update_bonus_remaster(&mut self, bs: &BonusScreen, shells: i32, images: &GameImages) {
+        let texts = crate::screen_layout::bonus_texts(bs, shells, |id| self.bought_lines(id));
+        if self.bonus_remaster.as_ref().is_some_and(|(t, _)| *t == texts) {
+            return;
+        }
+        let (Some(fonts), Some(white)) = (&self.hatch_fonts, &self.outline12) else {
+            return;
+        };
+        let bought = bs.bought_pet.map(|id| self.bought_lines(id));
+        if let Some(img) = render_bonus_remaster(images, fonts, white, &texts, bought) {
+            self.bonus_remaster = Some((texts, Arc::new(img)));
+        }
+    }
+
     fn bonus_round_text(&self, r: &BonusRound) -> Vec<Text> {
         round_labels(r)
             .into_iter()
@@ -998,6 +1047,10 @@ impl Fonts {
             colour: [255; 3],
         };
         let mut out = Vec::new();
+        if bs.remaster {
+            out.extend(self.bonus_remaster.as_ref().map(|(_, img)| at(img, 5.0)));
+            return out;
+        }
         if let Some(bg) = &self.bonus_bg {
             out.push(at(bg, 5.0));
         }
@@ -1067,7 +1120,7 @@ pub fn frame(
             texts: fonts.pets_text(&p.screen),
         },
         Screen::Bonus(b) => Frame {
-            cels: Vec::new(),
+            cels: bonus_cels(&b.screen),
             texts: fonts.bonus_text(&b.screen),
         },
         Screen::BonusRound(b) => Frame {
@@ -1142,33 +1195,15 @@ fn ending_labels(
 
 /// The ending's cast pictures (C52, `ending_screen.gd` `_draw`): each
 /// creature `size` px wide, centred on (325, top + size / 2 + 2), animated
-/// at 80 ms a frame. Bilaterus's segmented art isn't drawn (its cels aren't
-/// a single sprite in Deluxe's art).
+/// at 80 ms a frame. Bilaterus is its segment sheet's head row (row 3), as
+/// the remaster draws it (`screen_layout::cast_sheet`).
 fn ending_cels(e: &insaniquarium_sim::ending::Ending) -> Vec<Cel> {
-    use insaniquarium_sim::ending::Art;
     let frame = (e.ticks as i32 * 28 / 80) % 10;
     let mut out = Vec::new();
     for (_, _, y, art) in e.visible() {
         let Some(a) = art else { continue };
-        let sheet = match a.art {
-            Art::SmallSwim => "IMAGE_SMALLSWIM",
-            Art::Starcatcher => "IMAGE_STARCATCHER",
-            Art::Guppycruncher => "IMAGE_GRUBBER",
-            Art::Beetlemuncher => "IMAGE_GEKKO",
-            Art::Breeder => "IMAGE_BREEDER",
-            Art::Ultravore => "IMAGE_ULTRA",
-            Art::Sylvester => "IMAGE_SYLV",
-            Art::Balrog => "IMAGE_BALROG",
-            Art::Gus => "IMAGE_GUS",
-            Art::Destructor => "IMAGE_DESTRUCTOR",
-            Art::Ulysses => "IMAGE_ULYSSES",
-            Art::Psychosquid => "IMAGE_PSYCHOSQUID",
-            Art::Cyrax => "IMAGE_BOSS",
-            Art::Bilaterus => continue,
-            Art::Pet(id) => match vt_scene::pet_scl(id) {
-                Some(s) => s,
-                None => continue,
-            },
+        let Some(sheet) = crate::screen_layout::cast_sheet(a.art) else {
+            continue;
         };
         let mut c = Cel::new(sheet, frame, a.row, 325 - a.size / 2, y as i32 + 2, 1.0);
         c.size = Some((a.size, a.size));
@@ -2611,6 +2646,16 @@ fn pet_text(pet: i32) -> (&'static str, &'static [&'static str]) {
     }
 }
 
+/// Pet `id`'s name (on one line) and description: the install's
+/// (`pet_text.rs`), else the few the app carries.
+fn pet_name_lines(t: &crate::pet_text::PetTexts, id: i32) -> (String, Vec<String>) {
+    if let Some(p) = t.pet(id) {
+        return (p.full_name(), p.lines.clone());
+    }
+    let (name, lines) = pet_text(id);
+    (name.to_string(), lines.iter().map(|l| l.to_string()).collect())
+}
+
 /// The hatch screen's text layers (`hatch-screen.md#5`): three 640×480
 /// layers [title bar + "You have found:", name, description + "saved"],
 /// then the Continue button's two states cut to its rect ("Please Wait...",
@@ -2620,10 +2665,10 @@ fn render_hatch_text(
     img: &GameImages,
     [f17, f15, f12, f10]: &[ImageFont; 4],
     pet: i32,
+    (name, lines): &(String, Vec<String>),
 ) -> Option<[Rgba; 5]> {
     let centre = |f: &ImageFont, t: &str| ((650 - f.width(t.as_bytes())) >> 1) - 3;
     let layer = || Rgba::new_transparent(WIDTH, HEIGHT);
-    let (name, lines) = pet_text(pet);
     let mut title = layer();
     if let Some(t) = img.get("IMAGE_SCREENTITLE") {
         title.draw_image_box(t, (20, 0, 600, t.height as i32));
@@ -2940,12 +2985,13 @@ fn render_pets_background(
             }
         }
     }
-    f17.draw(&mut bg, b"Choose Your Pets", 215, 25, [255, 200, 0]);
+    let title = crate::screen_layout::PETS_TITLE.as_bytes();
+    f17.draw(&mut bg, title, 215, 25, [255, 200, 0]);
     let b = img.get("IMAGE_MAINBUTTON")?;
     let up = b.crop(0, 0, b.width / 3, b.height);
     for (label, (x, y, w, _)) in [
-        ("Click Here To Continue", buttons.0),
-        ("Menu", buttons.1),
+        (crate::screen_layout::CONTINUE_LABEL, buttons.0),
+        (crate::screen_layout::MENU_LABEL, buttons.1),
     ] {
         let r = (x, y, w, b.height as i32);
         bg.draw_image_box(&up, r);
@@ -2957,17 +3003,11 @@ fn render_pets_background(
 
 /// A pet's name and description for the panel: `FONT_JUNGLEFEVER15OUTLINE`
 /// name (mixed case) centred at y 180, `FONT_TINY` lines at 200, 215, 230.
-fn render_pet_info(f15: &ImageFont, tiny: &ImageFont, id: i32) -> Rgba {
+fn render_pet_info(f15: &ImageFont, tiny: &ImageFont, (full, lines): &(String, Vec<String>)) -> Rgba {
     let centre = |f: &ImageFont, t: &str| ((650 - f.width(t.as_bytes())) >> 1) - 3;
     let mut l = Rgba::new_transparent(WIDTH, HEIGHT);
-    let (full, lines) = pet_text(id);
     // "STINKY the Snail" → "Stinky" (`0x00500e80`).
-    let word = full.split(' ').next().unwrap_or("");
-    let name: String = word
-        .chars()
-        .enumerate()
-        .map(|(i, c)| if i == 0 { c } else { c.to_ascii_lowercase() })
-        .collect();
+    let name = crate::screen_layout::card_name(full);
     f15.draw(
         &mut l,
         name.as_bytes(),
@@ -3040,6 +3080,77 @@ fn render_bonus_background(img: &GameImages, f17: &ImageFont, f10: &ImageFont) -
         f10.draw(&mut bg, label, lx, ly, [255, 240, 0]);
     }
     Some(bg)
+}
+
+/// remaster: C50 the bought bonus pet, animated at 12 frames a second,
+/// 1.7 × its 60 px frame, centred on (320, 127) (`_draw_pet`).
+fn bonus_cels(bs: &BonusScreen) -> Vec<Cel> {
+    let Some(sheet) = bs.bought_pet.and_then(crate::screen_layout::pet_scl) else {
+        return Vec::new();
+    };
+    let size = 60 * 17 / 10;
+    let frame = (bs.anim * 28 * 12 / 1000) % 10;
+    let mut c = Cel::new(sheet, frame, 0, 320 - size / 2, 127 - size / 2, 6.0);
+    c.size = Some((size, size));
+    vec![c]
+}
+
+/// remaster: C50 the bonus results screen (`ui/bonus_results.gd`) as one
+/// layer: the hatch screen's background, the "BONUS RESULTS" bar, the
+/// texts of `screen_layout::bonus_texts` at the remaster's rects, and the
+/// price and Continue pills.
+fn render_bonus_remaster(
+    img: &GameImages,
+    [f17, f15, f12, f10]: &[ImageFont; 4],
+    white: &ImageFont,
+    texts: &[String],
+    bought: Option<(Vec<String>, Vec<String>)>,
+) -> Option<Rgba> {
+    use crate::screen_layout::{BONUS_BUY_RECT, BONUS_CONTINUE_RECT};
+    let mut l = Rgba::new_transparent(WIDTH, HEIGHT);
+    let back = img.get("IMAGE_HATCHSCREEN").or_else(|| img.get("IMAGE_SCREENBACK"))?;
+    l.draw_image_box(back, (0, 0, WIDTH as i32, HEIGHT as i32));
+    let bar = img.get("IMAGE_SCREENTITLE")?;
+    l.draw_image_box(bar, (20, 0, 600, bar.height as i32));
+    // Centred in a box: x from `left` over `w`, baseline below `top`.
+    let put = |l: &mut Rgba, f: &ImageFont, t: &str, (left, top, w, h): (i32, i32, i32, i32), c| {
+        let x = left + (w - f.width(t.as_bytes())) / 2;
+        let y = top + (h + f.ascent()) / 2;
+        f.draw(l, t.as_bytes(), x, y, c);
+    };
+    let gold = [255, 200, 0];
+    put(&mut l, f17, &texts[0], (0, 8, 640, 30), gold);
+    let b = img.get("IMAGE_MAINBUTTON")?;
+    let up = b.crop(0, 0, b.width / 3, b.height);
+    let pill = |l: &mut Rgba, t: &str, r: (i32, i32, i32, i32)| {
+        l.draw_image_box(&up, r);
+        let f = [f15, f12, f10]
+            .into_iter()
+            .find(|f| f.width(t.as_bytes()) <= r.2 - 36)
+            .unwrap_or(f10);
+        put(l, f, t, (r.0, r.1 + 3, r.2, r.3 - 6), [255, 217, 25]);
+    };
+    let last = texts.len() - 1;
+    pill(&mut l, &texts[last], BONUS_CONTINUE_RECT);
+    if let Some((names, lines)) = bought {
+        // "You Have Bought", the name lines, the description lines.
+        put(&mut l, white, &texts[1], (3, 232, 640, 24), [255; 3]);
+        for (k, t) in names.iter().enumerate() {
+            put(&mut l, f12, t, (3, 253 + 17 * k as i32, 640, 24), gold);
+        }
+        for (k, t) in lines.iter().enumerate() {
+            put(&mut l, white, t, (3, 316 + 20 * k as i32, 640, 24), [255; 3]);
+        }
+        return Some(l);
+    }
+    put(&mut l, white, &texts[1], (182, 232, 276, 24), [255; 3]);
+    put(&mut l, f15, &texts[2], (182, 254, 276, 30), [255, 245, 102]);
+    put(&mut l, white, &texts[3], (182, 292, 276, 24), [255; 3]);
+    if last > 4 {
+        put(&mut l, f12, &texts[4], (182, 336, 276, 24), [255, 255, 0]);
+        pill(&mut l, &texts[5], BONUS_BUY_RECT);
+    }
+    Some(l)
 }
 
 /// The offer description for bonus purchase `n` (`bonus-screen.md#the-offer`).
