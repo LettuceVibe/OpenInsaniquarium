@@ -42,8 +42,12 @@ fn options_dialog_shows_its_settings() {
     checked.toggle(1);
     let checks = render("checks", checked, false);
     let menu = render("from_menu", base, true);
+    let mut deluxe = base;
+    deluxe.toggle(3);
+    let deluxe = render("deluxe_rules", deluxe, false);
     assert_ne!(full.2, quiet.2, "slider thumbs move");
     assert_ne!(full.2, checks.2, "checkboxes redraw");
+    assert_ne!(full.2, deluxe.2, "the Remastered checkbox redraws");
     assert!(menu.1 < full.1, "from the menu: no Back to Main Menu row");
 }
 

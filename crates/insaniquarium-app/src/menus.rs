@@ -159,19 +159,22 @@ pub const DIALOG_X: i32 = 143;
 pub const DIALOG_Y: i32 = 142;
 const OPTIONS_POS: (i32, i32) = (143, 26);
 const OPTIONS_W: i32 = 348;
-/// Options' height (slot 73 `0x00530e60`): 0x148 + 0x22 for the Help row.
-const OPTIONS_H: i32 = 0x148 + 0x22;
+/// Options' height (slot 73 `0x00530e60`): 0x148 + 0x22 for the Help row,
+/// + 0x2c for our Remastered checkbox row (not in Deluxe).
+const OPTIONS_H: i32 = 0x148 + 0x22 + 0x2c;
 /// Slider tracks relative to the dialog: x, y (music, sound), width, height.
 const SLIDER_X: i32 = 0x98;
 const SLIDER_YS: [i32; 2] = [0x3a, 0x5a];
 const SLIDER_W: i32 = OPTIONS_W - 0xc0;
 const SLIDER_H: i32 = 33;
 /// Checkboxes relative to the dialog (46×45): Fullscreen, Custom Cursors,
-/// Hardware Acceleration.
-const CHECKBOXES: [(i32, i32, &str); 3] = [
+/// Hardware Acceleration, then our own Remastered row (the rules switch,
+/// `settings.rs`), one row (0x2c) below.
+const CHECKBOXES: [(i32, i32, &str); 4] = [
     (0x21, 0x80, "Fullscreen"),
     (0xa1, 0x80, "Custom Cursors"),
     (0x21, 0xac, "Hardware Acceleration"),
+    (0x21, 0xd8, "Remastered"),
 ];
 const CHECKBOX_SIZE: (i32, i32) = (46, 45);
 
@@ -181,8 +184,8 @@ const CHECKBOX_SIZE: (i32, i32) = (46, 45);
 pub struct OptionsView {
     pub music: u8,
     pub sound: u8,
-    /// Fullscreen, Custom Cursors, Hardware Acceleration.
-    pub checks: [bool; 3],
+    /// Fullscreen, Custom Cursors, Hardware Acceleration, Remastered.
+    pub checks: [bool; 4],
     /// Opened from the main menu: Back to Main Menu is hidden.
     pub from_menu: bool,
 }
@@ -734,8 +737,8 @@ pub fn options_slider_value(x: i32, thumb_w: i32) -> u8 {
 }
 
 /// Options' checkboxes (Fullscreen, Custom Cursors, Hardware
-/// Acceleration) in screen pixels.
-pub fn options_checkbox_rects() -> [Rect; 3] {
+/// Acceleration, Remastered) in screen pixels.
+pub fn options_checkbox_rects() -> [Rect; 4] {
     CHECKBOXES.map(|(x, y, _)| to_screen((x, y, CHECKBOX_SIZE.0, CHECKBOX_SIZE.1)))
 }
 

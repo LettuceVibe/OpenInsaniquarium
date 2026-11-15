@@ -22,8 +22,12 @@ trace tests check that. `static`
 - Saved levels record the rules: `LevelLog::rules`, written as a `rules=<classic> <remaster>`
   line. A resume replays its inputs under the same rules. A log without the line loads with the
   default rules.
-- The app (`openinsaniquarium`) defaults to `Rules::REMASTER`. `--rules deluxe` gives the Deluxe
-  rules; any other value exits with status 2.
+- The app (`openinsaniquarium`) picks the rules from Options → **Remastered** (saved as
+  `remastered=` in `settings.txt`; on by default, so `Rules::REMASTER`). Off gives `Rules::default()`
+  (Deluxe) and the original difficulty. A change applies to new levels and screens; a running level
+  or Virtual Tank keeps the rules it started with until it is left. `--rules deluxe|remaster`
+  overrides the setting for one session; any other value exits with status 2. `--difficulty`
+  overrides the difficulty either way.
 - The remaster functest builds its boards with `reg::RULES` (classic and remaster both on). The
   Deluxe replay and trace tests keep their own rules.
 

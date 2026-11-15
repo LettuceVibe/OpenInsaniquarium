@@ -18,6 +18,10 @@ pub struct Settings {
     pub custom_cursors: bool,
     /// Stored and shown only: this engine always draws through the GPU.
     pub hardware_acceleration: bool,
+    /// Play by the Insaniquarium Remaster's rules (`Rules::REMASTER` and
+    /// its Normal difficulty) instead of Deluxe's. New levels and screens
+    /// pick it up; a level already running keeps its rules.
+    pub remastered: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +32,7 @@ impl Default for Settings {
             fullscreen: false,
             custom_cursors: false,
             hardware_acceleration: true,
+            remastered: true,
         }
     }
 }
@@ -49,18 +54,20 @@ impl Settings {
                 self.fullscreen,
                 self.custom_cursors,
                 self.hardware_acceleration,
+                self.remastered,
             ],
             from_menu,
         }
     }
 
     /// Flip checkbox `k` (Fullscreen, Custom Cursors, Hardware
-    /// Acceleration).
+    /// Acceleration, Remastered).
     pub fn toggle(&mut self, k: usize) {
         match k {
             0 => self.fullscreen ^= true,
             1 => self.custom_cursors ^= true,
             2 => self.hardware_acceleration ^= true,
+            3 => self.remastered ^= true,
             _ => {}
         }
     }
@@ -118,6 +125,7 @@ impl Settings {
                 "hardware_acceleration" => {
                     s.hardware_acceleration = flag().unwrap_or(s.hardware_acceleration);
                 }
+                "remastered" => s.remastered = flag().unwrap_or(s.remastered),
                 _ => {}
             }
         }
@@ -128,12 +136,13 @@ impl Settings {
         format!(
             "# OpenInsaniquarium settings (the Options dialog writes this file).\n\
              music_volume={}\nsound_volume={}\nfullscreen={}\ncustom_cursors={}\n\
-             hardware_acceleration={}\n",
+             hardware_acceleration={}\nremastered={}\n",
             self.music,
             self.sound,
             self.fullscreen as u8,
             self.custom_cursors as u8,
             self.hardware_acceleration as u8,
+            self.remastered as u8,
         )
     }
 
@@ -168,6 +177,7 @@ mod tests {
             fullscreen: true,
             custom_cursors: true,
             hardware_acceleration: false,
+            remastered: false,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }
@@ -185,7 +195,7 @@ mod tests {
         let mut s = Settings::default();
         let mut drag = None;
         let [music, sound] = menus::options_slider_rects();
-        let [full, cursors, _] = menus::options_checkbox_rects();
+        let [full, cursors, _, remastered] = menus::options_checkbox_rects();
         let mid = |r: menus::Rect| (r.0 + r.2 / 2, r.1 + r.3 / 2);
         // Press near the music track's left end, then drag to its right end.
         s.pointer(&mut drag, (music.0, mid(music).1), true, 30);
@@ -203,6 +213,9 @@ mod tests {
         // Moving without a press changes nothing.
         s.pointer(&mut drag, mid(full), false, 30);
         assert!(s.fullscreen);
+        assert!(s.remastered, "on by default");
+        s.pointer(&mut drag, mid(remastered), true, 30);
+        assert!(!s.remastered);
     }
 
     #[test]

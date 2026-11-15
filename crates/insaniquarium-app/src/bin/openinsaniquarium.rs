@@ -217,11 +217,18 @@ fn main() {
             }
         }
     }
-    // `--rules deluxe|remaster`: which game's rules the boards play by.
-    // The default is the remaster's (`docs/remaster-port/remaster-rules.md`).
+    // Options → Remastered picks the rules (saved in settings.txt; on by
+    // default). `--rules deluxe|remaster` overrides it for this session.
+    let settings_path = Settings::file();
+    let mut settings = settings_path
+        .as_deref()
+        .map(Settings::load_from)
+        .unwrap_or_default();
     let rules = match arg("--rules").map(String::as_str) {
+        None if settings.remastered => Rules::REMASTER,
+        None => Rules::default(),
         Some("deluxe") => Rules::default(),
-        None | Some("remaster") => Rules::REMASTER,
+        Some("remaster") => Rules::REMASTER,
         Some(other) => {
             eprintln!("--rules {other}: expected deluxe or remaster");
             std::process::exit(2);
@@ -230,15 +237,17 @@ fn main() {
     // `--difficulty normal|original`: the remaster's difficulty (alien
     // health, egg prices). The default follows the rules: the remaster's
     // Normal under its rules, the original's values under Deluxe's.
-    let difficulty = match arg("--difficulty").map(String::as_str) {
-        None => Difficulty::for_rules(rules),
-        Some("normal") => Difficulty::Normal,
-        Some("original") => Difficulty::Original,
+    settings.remastered = rules.remaster;
+    let difficulty_arg = match arg("--difficulty").map(String::as_str) {
+        None => None,
+        Some("normal") => Some(Difficulty::Normal),
+        Some("original") => Some(Difficulty::Original),
         Some(other) => {
             eprintln!("--difficulty {other}: expected normal or original");
             std::process::exit(2);
         }
     };
+    let difficulty = difficulty_arg.unwrap_or(Difficulty::for_rules(rules));
     // The main menu first; `--level N` / `--finish` (dev) go straight in.
     let direct =
         arg("--level").is_some() || start.is_some() || args.iter().any(|a| a == "--finish");
@@ -284,12 +293,6 @@ fn main() {
         let rng = MtRand::new(global.next_u31());
         game.open_virtual(rng, vt_save::today());
     }
-
-    let settings_path = Settings::file();
-    let settings = settings_path
-        .as_deref()
-        .map(Settings::load_from)
-        .unwrap_or_default();
 
     App::new()
         .add_plugins(
@@ -368,6 +371,7 @@ fn main() {
             s: settings,
             path: settings_path,
             dragging: None,
+            difficulty_arg,
         })
         .insert_resource(SoundBytes(sounds))
         .insert_resource(songs)
@@ -556,6 +560,8 @@ struct Prefs {
     s: Settings,
     path: Option<PathBuf>,
     dragging: Option<usize>,
+    /// `--difficulty`, which a Remastered toggle doesn't override.
+    difficulty_arg: Option<Difficulty>,
 }
 
 /// Typing in the Virtual Tank's name fields ("Name Your Fish", Rename):
@@ -598,14 +604,27 @@ fn fullscreen(keys: Res<ButtonInput<KeyCode>>, mut prefs: ResMut<Prefs>) {
 }
 
 /// Apply changed settings to the window (fullscreen, system cursor) and
-/// save them. Volumes are read where sounds and songs play. Saving waits
-/// for the end of a slider drag.
+/// the game (Remastered: the rules and difficulty new boards and screens
+/// use; a running level keeps its own) and save them. Volumes are read
+/// where sounds and songs play. Saving waits for the end of a slider drag.
 fn apply_settings(
     prefs: Res<Prefs>,
+    mut sim: ResMut<Sim>,
     mut window: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut saved: Local<Option<Settings>>,
 ) {
     let s = prefs.s;
+    // A level (or the Virtual Tank) in progress finishes under the rules
+    // it started with; the switch lands once it's left.
+    let playing = matches!(
+        sim.game.screen,
+        Screen::Tank(_) | Screen::BonusRound(_) | Screen::Virtual(_)
+    );
+    if sim.game.rules.remaster != s.remastered && !playing {
+        let rules = if s.remastered { Rules::REMASTER } else { Rules::default() };
+        sim.game.rules = rules;
+        sim.game.difficulty = prefs.difficulty_arg.unwrap_or(Difficulty::for_rules(rules));
+    }
     if let Ok((mut w, mut c)) = window.single_mut() {
         let full = !matches!(w.mode, WindowMode::Windowed);
         if full != s.fullscreen {
