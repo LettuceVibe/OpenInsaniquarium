@@ -44,8 +44,9 @@ pub type TestFn = Box<dyn Fn() -> Value>;
 pub enum Entry {
     /// Compare the whole observation.
     Run(TestFn),
-    /// Compare only the keys (recursively, for objects) the Rust observation has; the
-    /// remaster fields left out have no counterpart. Reported as PASS-PART when they match.
+    /// A test whose Rust observation is known to leave out some remaster fields. It is
+    /// still compared in full, so the missing fields make it FAIL; the marker only
+    /// records which tests still need those fields filled in.
     Partial(TestFn),
     Skip(Skip, String),
 }
@@ -239,7 +240,9 @@ pub fn run(r: &Reg, catalog: &[Value], only: &[u32], module: Option<&str>) -> Ve
                 obs: Value::Null,
             },
             Some(Entry::Run(f)) | Some(Entry::Partial(f)) => {
-                let partial = matches!(r.tests.get(&n), Some(Entry::Partial(_)));
+                // Every test is compared in full: a field the remaster recorded
+                // that our test leaves out is a failure, not a partial pass.
+                let partial = false;
                 match catch_unwind(AssertUnwindSafe(f)) {
                     Err(e) => {
                         let msg = e
@@ -249,8 +252,8 @@ pub fn run(r: &Reg, catalog: &[Value], only: &[u32], module: Option<&str>) -> Ve
                             .unwrap_or_default();
                         Res {
                             n,
-                            status: "PANIC",
-                            reason: msg,
+                            status: "FAIL",
+                            reason: format!("panicked: {msg}"),
                             diffs: vec![],
                             obs: Value::Null,
                         }
@@ -271,11 +274,7 @@ pub fn run(r: &Reg, catalog: &[Value], only: &[u32], module: Option<&str>) -> Ve
                         } else {
                             let mut d = Vec::new();
                             diff(&t["expected"], &v, partial, "", &mut d, 8);
-                            let status = match (d.is_empty(), partial) {
-                                (true, false) => "PASS",
-                                (true, true) => "PASS-PART",
-                                (false, _) => "DIFF",
-                            };
+                            let status = if d.is_empty() { "PASS" } else { "FAIL" };
                             Res {
                                 n,
                                 status,
@@ -304,11 +303,9 @@ pub fn write_jsonl(path: &std::path::Path, res: &[Res]) {
     std::fs::write(path, s).expect("write results");
 }
 
-const ORDER: [&str; 7] = [
+const ORDER: [&str; 5] = [
     "PASS",
-    "PASS-PART",
-    "DIFF",
-    "PANIC",
+    "FAIL",
     "NO-REF",
     "SKIP",
     "TODO",
@@ -343,7 +340,7 @@ pub fn summary(catalog: &[Value], res: &[Res], list: bool) -> String {
         fmt_counts(&counts(res.iter()))
     );
     for r in res {
-        let show = list || matches!(r.status, "DIFF" | "PANIC");
+        let show = list || r.status == "FAIL";
         if show {
             let title = by_n[&r.n]["title"].as_str().unwrap_or("");
             let _ = writeln!(
@@ -383,7 +380,7 @@ pub fn report(catalog: &[Value], res: &[Res]) -> String {
     );
     let _ = writeln!(
         s,
-        "Status: `PASS` same observation; `PASS-PART` same on the fields our port has; `DIFF` differs (first differences listed); `PANIC` the Rust test panicked; `NO-REF` ran, but the remaster result is not a reference value; `SKIP` no Rust counterpart (reason given); `TODO` not ported yet.\n"
+        "Status: `PASS` the same observation as the remaster, every field; `FAIL` anything else: a field differs or is missing (first differences listed), or the Rust test panicked; `NO-REF` ran, but the remaster result is not a reference value; `SKIP` no Rust counterpart (reason given); `TODO` not ported yet.\n"
     );
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     for r in res.iter().filter(|r| r.status == "SKIP") {
@@ -428,8 +425,9 @@ pub fn report(catalog: &[Value], res: &[Res]) -> String {
             area = a;
         }
         let extra = match r.status {
-            "DIFF" => format!(" — {}", r.diffs.join("; ")),
-            "SKIP" | "PANIC" | "NO-REF" => format!(" — {}", r.reason),
+            "FAIL" if !r.diffs.is_empty() => format!(" — {}", r.diffs.join("; ")),
+            "SKIP" | "NO-REF" => format!(" — {}", r.reason),
+            "FAIL" => format!(" — {}", r.reason),
             _ => String::new(),
         };
         let _ = writeln!(
