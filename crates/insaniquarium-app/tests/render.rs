@@ -33,7 +33,7 @@ fn renders_tank_1_2() {
     };
     assert_eq!((b.tank, b.level), (1, 2));
 
-    let frame = scene::frame(&game, None, false, &mut fonts, &images);
+    let frame = scene::frame(&game, None, None, false, &mut fonts, &images);
     assert!(!frame.cels.is_empty());
     assert!(!frame.texts.is_empty(), "money and prices are drawn");
     let img = render(&frame, &sheets);
@@ -43,7 +43,7 @@ fn renders_tank_1_2() {
 
     // Same state, same frame (the font cache is warm the second time).
     let again = render(
-        &scene::frame(&game, None, false, &mut fonts, &images),
+        &scene::frame(&game, None, None, false, &mut fonts, &images),
         &sheets,
     );
     assert_eq!(img.as_bytes(), again.as_bytes());
@@ -98,7 +98,7 @@ fn renders_tank_4_creatures() {
         panic!("not in the tank")
     };
     assert_eq!(b.bilaterus.len(), 1, "wave kind 8 spawned");
-    let frame = scene::frame(&game, None, false, &mut fonts, &images);
+    let frame = scene::frame(&game, None, None, false, &mut fonts, &images);
     for sheet in ["IMAGE_BILATERUS", "IMAGE_ULTRA", "IMAGE_SCL_BREEDER"] {
         assert!(frame.cels.iter().any(|c| c.sheet == sheet), "{sheet} drawn");
         assert!(sheets.contains_key(sheet), "{sheet} loaded");

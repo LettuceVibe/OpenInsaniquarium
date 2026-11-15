@@ -59,11 +59,16 @@ pub fn register(r: &mut Reg) {
         b.apply_inputs(&[Input::Click { x: 300, y: 76 }]);
         json!({"y75": y75, "y76": [b.foods.len(), b.foods.len() > n, b.money]})
     });
-    // "mouse": our board doesn't track the pointer (the remaster's hover tracking, T3113).
-    r.partial(3109, || {
+    // "mouse": the pointer the view passes on (`view_fx::ViewFx::mouse`), not
+    // while paused.
+    r.run(3109, || {
         let mut b = board(1, 3);
+        let mut fx = view_fx::ViewFx::default();
         b.apply_inputs(&[Input::SetPaused(true), Input::Click { x: 300, y: 200 }]);
-        json!({"food": b.foods.len(), "money": b.money})
+        if view_fx::takes_input(&b) {
+            fx.mouse = (320, 220);
+        }
+        json!({"food": b.foods.len(), "money": b.money, "mouse": [fx.mouse.0, fx.mouse.1]})
     });
     r.skip(3110, Skip::AppLevel, "screen-to-board transform");
     // T3111: t10/autofeed.rs.
@@ -84,30 +89,49 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "hover-collect option and mouse tracking",
     );
+    // The view's effects (`view_fx.rs`) take the click's records at once; then one
+    // tick of the game for its music.
     for (n, w) in [(3114, 2), (3115, 5), (3116, 10)] {
-        r.partial(n, move || {
-            let mut b = alien_board(1, w);
+        r.run(n, move || {
+            let mut g = game(2, 3);
+            let mut fx = view_fx::ViewFx::default();
+            let b = gb_mut(&mut g);
+            *b = alien_board(1, w);
             b.click(380, 230);
-            json!({"damage": damage(&b), "sounds": sounds(&b), "food": b.foods.len()})
+            fx_take(&mut fx, b);
+            let gl = view_glow_list(b, &fx);
+            let mut out = json!({"damage": damage(b), "sounds": sounds(b), "food": b.foods.len(),
+                "fx": fx_json(&fx), "glow": view_glows(b, &fx),
+                "tint": gl.first().map(|g| tint_json(g.tint))});
+            g.step_tank(&[]);
+            out["music"] = json!(music_name(&g.music));
+            out
         });
     }
-    r.partial(3117, || {
+    r.run(3117, || {
         let mut b = alien_board(1, 2);
+        let mut fx = view_fx::ViewFx::default();
         b.click(100, 300);
-        json!({"damage": damage(&b), "fx": {"shots": b.shots.len()}, "sounds_has_zap": sounds(&b).contains(&"zap")})
+        fx_take(&mut fx, &mut b);
+        json!({"damage": damage(&b), "fx": fx_json(&fx), "sounds_has_zap": sounds(&b).contains(&"zap")})
     });
-    r.partial(3118, || {
+    r.run(3118, || {
         let mut b = alien_board(4, 2);
+        let mut fx = view_fx::ViewFx::default();
         b.click(100, 300);
-        json!({"food": b.foods.len(), "money": b.money, "fx": {"shots": b.shots.len()}})
+        fx_take(&mut fx, &mut b);
+        json!({"food": b.foods.len(), "money": b.money, "fx": fx_json(&fx)})
     });
     r.partial(3119, || {
         let mut b = board(5, 1);
+        let mut fx = view_fx::ViewFx::default();
         b.click(300, 200);
+        fx_take(&mut fx, &mut b);
         let before = json!([b.foods.len(), b.money]);
         b.wave_countdown = 2;
         for _ in 0..3 {
             b.step(&[]);
+            fx_tick(&mut fx, &mut b);
         }
         let mut out = json!({"click_before_boss": before, "weapon": b.laser});
         let Some(boss) = &mut b.boss else { return out };
@@ -115,8 +139,11 @@ pub fn register(r: &mut Reg) {
         let (x, y) = (boss.widget_x + 80, boss.widget_y + 80);
         b.sounds.clear();
         b.click(x, y);
+        fx_take(&mut fx, &mut b);
         let boss = b.boss.as_ref().unwrap();
         out["boss_damage"] = json!(boss.max_health - boss.health);
+        out["fx"] = fx_json(&fx);
+        out["boss_xy"] = json!([boss.x, boss.y]);
         out
     });
     r.partial(3120, || {
@@ -133,14 +160,20 @@ pub fn register(r: &mut Reg) {
         let amp = b.fish_pets.last_mut().unwrap();
         amp.coin_timer = amp.coin_interval;
         let (x, y) = last_pet_centre(&b);
+        let mut fx = view_fx::ViewFx::default();
         let mut steps = Vec::new();
+        // "glow": Amp's charge glow (`ampcharge`) is not modelled (no pet glow pulse).
         for _ in 0..3 {
             b.sounds.clear();
             b.click(x, y);
-            steps.push(json!({"sounds": sounds(&b)}));
+            fx_take(&mut fx, &mut b);
+            let amp = b.fish_pets.last().unwrap();
+            steps.push(json!({"sounds": sounds(&b), "confirm": amp.clicks}));
         }
         let coins: Vec<i32> = b.coins.iter().map(|c| c.kind).collect();
-        json!({"coins": coins, "steps": steps})
+        let amp = b.fish_pets.last().unwrap();
+        json!({"coins": coins, "steps": steps, "fish": fish_count(&b), "fx": fx_json(&fx),
+            "drop_cnt": amp.coin_timer})
     });
     r.partial(3122, || {
         let mut b = board(2, 3);
@@ -163,14 +196,35 @@ pub fn register(r: &mut Reg) {
         b.apply_inputs(&[Input::RightClick { x, y }]);
         let menus = b.pet_dialog.is_some() as i32;
         b.pet_dialog = None;
+        let mut fx = view_fx::ViewFx::default();
+        // The morph's sounds: ours play at the pick, the remaster's when the step
+        // takes its record.
+        b.sounds.clear();
         b.presto_change(23);
+        let mut snd = sounds(&b);
         b.step(&[]);
-        let now = b
-            .fish_pets
-            .iter()
-            .find(|f| f.presto)
-            .and_then(|f| fish_pet_id(f.kind));
-        json!({"menus": menus, "pet_now": now})
+        fx_tick(&mut fx, &mut b);
+        snd.extend(sounds(&b));
+        snd.sort();
+        snd.dedup();
+        let presto = |b: &Board| b.fish_pets.iter().find(|f| f.presto).cloned();
+        let p = presto(&b);
+        let mut out = json!({"menus": menus, "pet_now": p.as_ref().and_then(|f| fish_pet_id(f.kind)),
+            "presto_src": p.as_ref().map(|f| f.presto), "morph_cd": p.as_ref().map(|f| f.recharge),
+            "sounds": snd, "glow": view_glows(&b, &fx)});
+        // A second change at once (Brinkley, the menu's first item) is refused.
+        b.sounds.clear();
+        b.presto_change(20);
+        let mut snd = sounds(&b);
+        b.step(&[]);
+        fx_tick(&mut fx, &mut b);
+        snd.extend(sounds(&b));
+        snd.sort();
+        snd.dedup();
+        out["second_try_pet"] = json!(presto(&b).and_then(|f| fish_pet_id(f.kind)));
+        out["second_try_fx"] = fx_json(&fx);
+        out["second_try_sounds"] = json!(snd);
+        out
     });
     r.skip_range(
         3124,

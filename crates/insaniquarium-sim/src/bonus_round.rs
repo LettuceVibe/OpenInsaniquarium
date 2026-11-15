@@ -71,6 +71,10 @@ pub struct BonusRound {
     /// remaster: C42, the extra play width of a wide tank (`TankBounds.extra`,
     /// 213 on the remaster's 853-px view). 0 keeps the 640-wide tank.
     pub extra: i32,
+    /// remaster: the round's board money, which `start_level` zeroes for
+    /// a bonus round and nothing pays into (shells go to `shells`); its
+    /// view still shows the counter.
+    pub money: i32,
     rng: MtRand,
 }
 
@@ -89,6 +93,7 @@ impl BonusRound {
             rules: Rules::default(),
             sound_last: [None; 4],
             extra: 0,
+            money: 0,
             rng,
         }
     }

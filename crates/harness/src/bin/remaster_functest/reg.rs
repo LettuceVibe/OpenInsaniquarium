@@ -40,6 +40,14 @@ impl Skip {
     }
 }
 
+/// The remaster's functest folder (catalogue, results): `REMASTER_FUNCTEST`,
+/// else next to this checkout.
+pub fn functest_root() -> std::path::PathBuf {
+    std::env::var_os("REMASTER_FUNCTEST")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "../InsaniquariDeluv1.1/Remastered/tools/functest".into())
+}
+
 pub type TestFn = Box<dyn Fn() -> Value>;
 
 pub enum Entry {

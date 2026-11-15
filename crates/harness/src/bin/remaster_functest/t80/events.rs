@@ -140,6 +140,18 @@ fn shop_button(tank: i32, slot: Slot) -> Value {
     out
 }
 
+/// The remaster's game-over strings, from its project
+/// (`INSANIQUARIUM_REMASTER_PROJECT`, else `Remastered/project` next to the functest).
+fn loss_texts() -> Option<view_fx::LossTexts> {
+    let dir = std::env::var_os("INSANIQUARIUM_REMASTER_PROJECT")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let f = crate::reg::functest_root();
+            Some(f.parent()?.parent()?.join("project"))
+        })?;
+    view_fx::LossTexts::load(&dir)
+}
+
 pub fn register(r: &mut Reg) {
     r.skip_range(3199, 3244, Skip::NoEquivalent, "the remaster view's event-record → sound table; our sim plays samples at the call site (T3107 drop, T3112 coin, T3114 laser, T3120 punch, T3254 win, T3255+ arrivals, T3284+ buy)");
     r.skip_range(3245, 3251, Skip::RemasterOnly, "tank-6 events");
@@ -149,16 +161,36 @@ pub fn register(r: &mut Reg) {
         Skip::NoEquivalent,
         "view effect/sound for injected eaten/Gus events",
     );
-    r.partial(3254, || {
+    // The remaster injects the "won" record into a running 2-3 view: the hatch
+    // sound now, the applause from the view's timer (`view_fx.rs`) 0.6 s later; the
+    // board isn't won, so no `level_done`.
+    r.run(3254, || {
         let mut b = board(1, 3);
         b.money = 100_000;
         b.egg_count = 3;
         b.shop.reveal(Slot::EggPiece, false);
         b.purchase(Slot::EggPiece);
-        // The remaster injects the win event alone; leave out the
-        // purchase's own sound.
+        // Leave out the purchase's own sound.
         let now: Vec<&str> = sounds(&b).into_iter().filter(|s| *s != "buy").collect();
-        json!({"now": now})
+        let won: Vec<_> = b.take_events().into_iter().filter(|e| e.kind == "won").collect();
+        let mut fx = view_fx::ViewFx::default();
+        fx.consume(&won, false, false);
+        let mut later: Vec<&str> = now.clone();
+        let mut done = Vec::new();
+        for _ in 0..200 {
+            let cues = fx.advance(view_fx::TICK);
+            for c in &cues {
+                match c {
+                    view_fx::Cue::Applause => later.push("applause"),
+                    view_fx::Cue::LevelDone(w) => done.push(*w),
+                }
+            }
+            if later.contains(&"applause") {
+                break;
+            }
+        }
+        later.sort();
+        json!({"now": now, "later": later, "level_done": done})
     });
     let kinds = [1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23, 24, 28, 99];
     for (i, k) in kinds.into_iter().enumerate() {
@@ -191,12 +223,27 @@ pub fn register(r: &mut Reg) {
             f.hunger = 1;
             f.state_ac = -1;
         }
+        let mut fx = view_fx::ViewFx::default();
         let mut snds = Vec::new();
         for _ in 0..2 {
             b.step(&[]);
+            fx_tick(&mut fx, &mut b);
             snds.extend(sounds(&b));
         }
-        json!({"over": b.dialog == Some(Dialog::GameOver), "dead_fish": b.dead_fish.len(), "sounds": snds})
+        // "dlg_x": the dialog's x on the remaster's 853-px wide view (C42).
+        let mut out = json!({"over": b.dialog == Some(Dialog::GameOver), "dead_fish": b.dead_fish.len(),
+            "sounds": snds, "tick": b.level_ticks, "lost": [fx.lost_starved, fx.lost_eaten]});
+        if fx.over_dialog
+            && let Some(t) = loss_texts()
+        {
+            out["texts"] = json!([t.body(&fx)]);
+        }
+        for _ in 0..5 {
+            b.step(&[]);
+            fx_tick(&mut fx, &mut b);
+        }
+        out["tick_after"] = json!(b.level_ticks);
+        out
     });
     r.skip_range(
         3271,
@@ -204,19 +251,33 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "loss summary text in the game-over dialog",
     );
-    r.partial(3276, || {
+    // "texts": the game-over dialog's body (`view_fx::LossTexts`, the remaster's
+    // strings read from its project; left out without it).
+    r.run(3276, || {
         let mut b = board(5, 1);
+        let mut fx = view_fx::ViewFx::default();
         b.wave_countdown = 2;
         for _ in 0..3 {
             b.step(&[]);
+            fx_tick(&mut fx, &mut b);
         }
+        // The final battle's roster: the pets in the tank and those lost.
+        let roster = (pet_count(&b) + b.pets_lost.len()) as i64;
         let lost: Vec<i32> = pet_ids(&b);
         b.pets_lost.extend(lost);
         b.pets.clear();
         b.fish_pets.clear();
         b.step(&[]);
+        fx_tick(&mut fx, &mut b);
         let over = b.dialog == Some(Dialog::GameOver);
-        json!({"over": over, "dialog": over})
+        let mut out = json!({"over": over, "dialog": fx.over_dialog,
+            "pets_saved": roster - b.pets_lost.len() as i64});
+        if fx.over_dialog
+            && let Some(t) = loss_texts()
+        {
+            out["texts"] = json!([t.body(&fx)]);
+        }
+        out
     });
     r.skip(3277, Skip::RemasterOnly, "tank 6");
     r.partial(3278, || {

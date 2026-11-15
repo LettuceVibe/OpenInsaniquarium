@@ -17,6 +17,11 @@ mod setup;
 #[path = "../../../../insaniquarium-app/src/hud.rs"]
 mod hud;
 
+/// The remaster view's own effect lists (Bevy-free, shared with the app).
+#[allow(dead_code)]
+#[path = "../../../../insaniquarium-app/src/view_fx.rs"]
+mod view_fx;
+
 use crate::reg::Reg;
 use insaniquarium_sim::Board;
 use insaniquarium_sim::difficulty::Difficulty;
@@ -331,4 +336,52 @@ fn glows(b: &Board) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The view takes the board's queued records at once (`_consume_events`
+/// right after a click), without ageing them.
+fn fx_take(fx: &mut view_fx::ViewFx, b: &mut Board) {
+    fx.consume_board(b);
+}
+
+/// One view frame after a board tick: take the tick's records, then age a tick.
+fn fx_tick(fx: &mut view_fx::ViewFx, b: &mut Board) -> Vec<view_fx::Cue> {
+    fx_take(fx, b);
+    fx.advance(view_fx::TICK)
+}
+
+/// The view's effect lists as `H.fx` reports them.
+fn fx_json(fx: &view_fx::ViewFx) -> Value {
+    let effects: Vec<&str> = fx.effects.iter().map(|e| e.kind.name()).collect();
+    let floaters: Vec<&str> = fx.floaters.iter().map(|f| f.text).collect();
+    json!({"warps": fx.warps.len(), "beams": fx.beams.len(), "shots": fx.shots.len(),
+        "effects": effects, "floaters": floaters, "alarm": fx.alarm})
+}
+
+/// The frame's glow passes with their tints, in draw order: the creature
+/// flashes (`hud::creature_glows`), then the view's shot marks.
+fn view_glow_list(b: &Board, fx: &view_fx::ViewFx) -> Vec<hud::Glow> {
+    let mut v = hud::creature_glows(b);
+    v.extend(fx.shot_glows(b.laser).into_iter().map(|(g, _, _)| g));
+    v
+}
+
+fn glow_str(g: &hud::Glow) -> String {
+    format!(
+        "{} c{} r{} a{:.2}",
+        sheet_name(g.sheet),
+        g.col,
+        g.row,
+        f64::from(g.alpha) / 255.0
+    )
+}
+
+/// [`view_glow_list`] in the `H.glows` form.
+fn view_glows(b: &Board, fx: &view_fx::ViewFx) -> Vec<String> {
+    view_glow_list(b, fx).iter().map(glow_str).collect()
+}
+
+/// A glow's tint as a Godot colour.
+fn tint_json(t: [u8; 3]) -> Value {
+    json!([f64::from(t[0]) / 255.0, f64::from(t[1]) / 255.0, f64::from(t[2]) / 255.0, 1.0])
 }

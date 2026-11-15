@@ -184,13 +184,14 @@ Read from NT (`native_tank.gd`); each row's point is the matching remaster line.
 | `hit` | x, y | Stanley's ball hitting its alien (at the ball's centre) |
 | `itchy` | x, y, snd | a pet punch (Rufus, Itchy, Gash; at the alien or head punched); `snd`: PUNCH played |
 | `rattle` | — | a Bilaterus made or swapping heads |
+| `amp_boom` | x, y | Amp's zap, at Amp, after the victims |
 | `recharging`, `presto` | x, y | Presto still recharging; Presto changed (at the new pet) |
 
 ### 5.2 Not logged
 
 Tank 6 (`t6_*`) and the time trial (`tt_done`) have no counterpart, so their records are not
 logged. These are not logged yet: Walter's `punch`/`glove_hit`, Niko's `niko_open`/`close`,
-Amp's `amp_boom`/`eel2`/`eel3`, Meryl's `sing`, the Virtual Tank's records and `button`. A test
+Amp's `eel2`/`eel3`, Meryl's `sing`, the Virtual Tank's records and `button`. A test
 that checks one of them still fails. `static`
 
 ### 5.3 Known deviations

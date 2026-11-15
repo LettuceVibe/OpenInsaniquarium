@@ -212,7 +212,7 @@ fn check(name: &str) -> Vec<String> {
             .or_else(|| pets_game(&snap.state["pres"]))
             .or_else(|| tank_game(trace))
             .expect("a hatch, pet screen or tank frame");
-        let frame = scene::frame(&game, cursor_of(name, i), false, &mut r.fonts, &r.images);
+        let frame = scene::frame(&game, None, cursor_of(name, i), false, &mut r.fonts, &r.images);
         let ours = render(&frame, &r.sheets);
         let original = load_png(png).unwrap();
         let mask = ignore_regions(name);

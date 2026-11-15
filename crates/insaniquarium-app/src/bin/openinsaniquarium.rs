@@ -43,6 +43,7 @@ use insaniquarium_app::players_store::Store;
 use insaniquarium_app::scene::{self, Fonts, HATCH_CONTINUE};
 use insaniquarium_app::screen_layout;
 use insaniquarium_app::settings::Settings;
+use insaniquarium_app::view_fx::{self, Cue, ViewFx};
 use insaniquarium_app::vt_save;
 use insaniquarium_app::song::Song;
 use insaniquarium_app::story::{REMASTER_PROJECT_ENV, StoryArt};
@@ -145,7 +146,9 @@ fn main() {
     let win_k = 2.0_f32.min(layout.scale as f32).max(1.0) / layout.scale as f32;
     let sounds: HashMap<&'static str, Vec<u8>> = ALL_SOUNDS
         .iter()
-        .filter_map(|s| Some((s.id(), load_sound_bytes(&data, &manifest, s.id())?)))
+        .map(|s| s.id())
+        .chain([APPLAUSE])
+        .filter_map(|id| Some((id, load_sound_bytes(&data, &manifest, id)?)))
         .collect();
     // Songs stream live through libopenmpt (`song.rs`); the sim decides
     // which track plays from which order at what volume.
@@ -348,6 +351,9 @@ fn main() {
             notice_button: None,
             global,
             store,
+            fx: ViewFx::default(),
+            fx_level: None,
+            view_sounds: Vec::new(),
         })
         .insert_resource(Menus({
             let mut m = MenuArt::load(&data);
@@ -375,7 +381,11 @@ fn main() {
         })
         .insert_resource(SoundBytes(sounds))
         .insert_resource(songs)
-        .insert_resource(Hud(Fonts::load(&data)))
+        .insert_resource(Hud({
+            let mut f = Fonts::load(&data);
+            f.set_loss_texts(remaster_project.as_deref().and_then(view_fx::LossTexts::load));
+            f
+        }))
         .insert_resource(Story(story_art))
         .add_systems(Startup, setup)
         .add_systems(
@@ -419,6 +429,12 @@ struct Sim {
     global: MtRand,
     /// Where the players are saved (`None`: dev starts save nothing).
     store: Option<Store>,
+    /// remaster: the in-level view's own effects (`view_fx.rs`), and the
+    /// level they belong to (tank, level, level ticks last step).
+    fx: ViewFx,
+    fx_level: Option<(i32, i32, i32)>,
+    /// Sample ids the view plays this tick (the win's applause).
+    view_sounds: Vec<&'static str>,
 }
 
 #[derive(Resource)]
@@ -901,9 +917,46 @@ fn step(
         mermaid.update();
     }
     step_screen(&mut sim, &mut exit, &auto_pets);
+    step_view_fx(&mut sim);
     drain_events(&mut sim);
     save_virtual(&mut sim);
 }
+
+/// remaster: the in-level view's effects (`view_fx.rs`) take the step's
+/// event records, then age one tick. They restart with each level; the
+/// pending timers (the win's applause) outlive the tank screen, as the
+/// remaster's scene-tree timers outlive its view.
+fn step_view_fx(sim: &mut Sim) {
+    let sim = &mut *sim;
+    sim.view_sounds.clear();
+    match &sim.game.screen {
+        Screen::Tank(b) if b.rules.remaster => {
+            let key = (b.tank, b.level, b.level_ticks);
+            if sim
+                .fx_level
+                .is_none_or(|(t, l, ticks)| (t, l) != (key.0, key.1) || key.2 < ticks)
+            {
+                sim.fx.restart();
+            }
+            sim.fx_level = Some(key);
+            let over = b.dialog == Some(insaniquarium_sim::board::Dialog::GameOver);
+            sim.fx.consume(&b.events, b.level_complete, over);
+        }
+        _ => {
+            if sim.fx_level.take().is_some() {
+                sim.fx.restart();
+            }
+        }
+    }
+    for cue in sim.fx.advance(view_fx::TICK) {
+        if cue == Cue::Applause {
+            sim.view_sounds.push(APPLAUSE);
+        }
+    }
+}
+
+/// The win's applause (`SOUND_APPLAUSE`, remaster only).
+const APPLAUSE: &str = "SOUND_APPLAUSE";
 
 /// remaster: the remaster's view drains its board's event queue every
 /// frame (docs/remaster-port/remaster-rules.md#board-events). We play
@@ -1014,8 +1067,13 @@ fn play_sounds(
         Screen::Virtual(v) => &v.board.sounds[..],
         _ => sim.board().map_or(&[][..], |b| &b.sounds[..]),
     };
-    for p in sounds.iter().chain(&hatch) {
-        let id = p.sound.id();
+    let view = sim.view_sounds.iter().map(|&id| (id, 1.0));
+    for (id, volume) in sounds
+        .iter()
+        .chain(&hatch)
+        .map(|p| (p.sound.id(), p.volume))
+        .chain(view)
+    {
         let h = match handles.0.get(id) {
             Some(h) => h.clone(),
             None => {
@@ -1030,7 +1088,7 @@ fn play_sounds(
         commands.spawn((
             AudioPlayer::new(h),
             PlaybackSettings::DESPAWN
-                .with_volume(Volume::Linear(p.volume as f32 * prefs.s.sound_volume())),
+                .with_volume(Volume::Linear(volume as f32 * prefs.s.sound_volume())),
         ));
     }
 }
@@ -1361,6 +1419,14 @@ fn mouse(
     // Hold-to-auto-feed: the sim decides when a held button drops food;
     // the app reports where it is held and when it goes up.
     sim.held_at = (sim.board().is_some() && cursor.down).then_some((x, y));
+    // remaster: the view passes the pointer to the running tank (`mouse_move`).
+    if sim.game.options.is_none()
+        && sim
+            .board()
+            .is_some_and(|b| b.rules.remaster && view_fx::takes_input(b))
+    {
+        sim.fx.mouse = (x, y);
+    }
     if let Some(b) = sim.board()
         && b.focus_paused
         && b.dialog.is_none()
@@ -1864,7 +1930,7 @@ fn draw(
     mermaid: Res<Mermaid>,
     mut story: ResMut<Story>,
 ) {
-    let mut frame = scene::frame(&sim.game, cursor.pos, cursor.down, &mut hud.0, &src.0);
+    let mut frame = scene::frame(&sim.game, Some(&sim.fx), cursor.pos, cursor.down, &mut hud.0, &src.0);
     if matches!(sim.game.screen, Screen::Menu(_)) {
         frame.cels.extend(mermaid.cels());
     }

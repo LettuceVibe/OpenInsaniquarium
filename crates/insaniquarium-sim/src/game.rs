@@ -849,6 +849,20 @@ impl Game {
             return;
         };
         self.music.cue(board.music, board.tank);
+        if self.rules.remaster && board.music.is_none() {
+            // remaster: the view picks its song from the board every frame
+            // (`NativeTank.music_state`): with a threat in the tank it is
+            // the alien fight, however the threat came in. Our cues give
+            // the same song in play; this covers a threat that arrived
+            // without one.
+            let threat =
+                !board.aliens.is_empty() || !board.bilaterus.is_empty() || board.boss.is_some();
+            let a = &self.music.tracks[crate::music::ALIEN as usize];
+            let fighting = a.playing && a.fade >= 0.0 && a.order != 0;
+            if threat && !fighting {
+                self.music.cue(Some(crate::sound::Music::AlienFight), board.tank);
+            }
+        }
         self.music.update();
         if board.level_complete {
             if board.tank == 5 {

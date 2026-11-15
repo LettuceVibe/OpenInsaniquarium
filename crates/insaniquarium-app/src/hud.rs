@@ -128,6 +128,8 @@ pub struct Glow {
     pub col: i32,
     pub row: i32,
     pub alpha: i32,
+    /// The pass's colour (white for the alien and warp flashes).
+    pub tint: [u8; 3],
 }
 
 /// An alien kind's sprite sheet (`Alien::DrawSprite` @ `0x004dae20`,
@@ -196,6 +198,7 @@ pub fn alien_glow(a: &Alien, remaster: bool) -> Option<Glow> {
         col,
         row,
         alpha,
+        tint: [255; 3],
     })
 }
 
@@ -212,6 +215,7 @@ pub fn warp_glow(w: &Warp) -> Option<Glow> {
         col,
         row: 0,
         alpha: 255,
+        tint: [255; 3],
     })
 }
 

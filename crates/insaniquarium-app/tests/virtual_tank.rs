@@ -29,7 +29,7 @@ struct Shot {
 impl Shot {
     /// Render the game as the app would (scene + the dialog layer).
     fn frame(&mut self, game: &Game, cursor: Option<(i32, i32)>) -> Frame {
-        let mut frame = scene::frame(game, cursor, false, &mut self.fonts, &self.images);
+        let mut frame = scene::frame(game, None, cursor, false, &mut self.fonts, &self.images);
         if let Screen::Virtual(v) = &game.screen
             && let Some(d) = &v.dialog
         {

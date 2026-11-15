@@ -437,6 +437,14 @@ pub struct Fonts {
     pet_texts: crate::pet_text::PetTexts,
     /// remaster: C50 the bonus results screen's layer and what it shows.
     bonus_remaster: Option<(Vec<String>, Arc<Rgba>)>,
+    /// remaster: the view's red alarm wash (a 640×480 layer of (255, 0, 0)
+    /// at alpha 0.12) and its floating texts by text.
+    alarm_wash: Arc<Rgba>,
+    floaters: HashMap<&'static str, (Arc<Rgba>, i32)>,
+    /// remaster: the game-over dialog's strings (`view_fx::LossTexts`,
+    /// from the remaster project) and the dialog rendered with them.
+    loss_texts: Option<crate::view_fx::LossTexts>,
+    loss_dialog: Option<(String, Arc<Rgba>, Rect)>,
 }
 
 impl Fonts {
@@ -499,6 +507,10 @@ impl Fonts {
             vt_texts: crate::vt_text::VtTexts::load(data.root()),
             pet_texts: crate::pet_text::PetTexts::load(data.root()),
             bonus_remaster: None,
+            alarm_wash: alarm_wash(),
+            floaters: HashMap::new(),
+            loss_texts: None,
+            loss_dialog: None,
         }
     }
 
@@ -537,13 +549,17 @@ impl Fonts {
             vt_texts: crate::vt_text::VtTexts::default(),
             pet_texts: crate::pet_text::PetTexts::default(),
             bonus_remaster: None,
+            alarm_wash: alarm_wash(),
+            floaters: HashMap::new(),
+            loss_texts: None,
+            loss_dialog: None,
         }
     }
 
     /// The open dialog's button rect (x, y, w, h) in screen pixels, once
     /// its image has been rendered.
     pub fn dialog_button(&self) -> Option<(i32, i32, i32, i32)> {
-        self.dialog_button
+        self.loss_dialog.as_ref().map(|d| d.2).or(self.dialog_button)
     }
 
     /// Render whatever text the current screen needs and isn't cached yet.
@@ -582,6 +598,15 @@ impl Fonts {
         if let Screen::BonusRound(r) = &game.screen {
             for (font, text, ..) in round_labels(&r.round) {
                 self.round_label(font, text);
+            }
+            // remaster: the round's view shows its money counter.
+            let money = r.round.money;
+            if r.round.rules.remaster
+                && self.money.as_ref().is_none_or(|m| m.0 != money)
+                && let Some(f) = &self.font
+            {
+                let t = hud::money_text(money);
+                self.money = Some((money, Arc::new(f.render(t.as_bytes()))));
             }
             return;
         }
@@ -835,7 +860,9 @@ impl Fonts {
                 [255; 3],
             );
         }
-        if let Some((_, img)) = &self.dialog {
+        if let Some((_, img, _)) = &self.loss_dialog {
+            text(img, DIALOG_POS.0, DIALOG_POS.1, 12.0, [255; 3]);
+        } else if let Some((_, img)) = &self.dialog {
             text(img, DIALOG_POS.0, DIALOG_POS.1, 12.0, [255; 3]);
         }
         // "Presto" under each changed pet: green, the recharging part red
@@ -870,6 +897,74 @@ impl Fonts {
             text(img, 0.0, 0.0, 12.5, [255; 3]);
         }
         out
+    }
+
+    /// remaster: the view's red alarm wash and floating texts
+    /// (`native_view._draw`): a text rises 36 px a second from 12 px left
+    /// of where it was made. (It doesn't fade: our text layers are opaque.)
+    fn fx_text(&self, fx: &crate::view_fx::ViewFx) -> Vec<Text> {
+        let mut out = Vec::new();
+        if fx.alarm_on() {
+            out.push(Text {
+                image: self.alarm_wash.clone(),
+                x: 0.0,
+                y: 0.0,
+                z: 3.6,
+                colour: [255; 3],
+            });
+        }
+        for f in &fx.floaters {
+            if let Some((img, ascent)) = self.floaters.get(f.text) {
+                // `draw_string` puts the baseline at the point; the bitmap
+                // has a 4 px pad.
+                out.push(Text {
+                    image: img.clone(),
+                    x: (f.x - 12.0) as f32 - 4.0,
+                    y: (f.y - f.age * 36.0) as f32 - *ascent as f32 - 4.0,
+                    z: 3.7,
+                    colour: f.colour,
+                });
+            }
+        }
+        out
+    }
+
+    /// remaster: the game-over dialog's strings, when the remaster
+    /// project is there; without them the dialog stays Deluxe's.
+    pub fn set_loss_texts(&mut self, t: Option<crate::view_fx::LossTexts>) {
+        self.loss_texts = t;
+    }
+
+    /// The remaster's game-over dialog ("Oops!", the loss summary and
+    /// Retry), for a lost remaster board, once its strings are loaded.
+    fn update_loss_dialog(&mut self, game: &Game, fx: &crate::view_fx::ViewFx, images: &GameImages) {
+        let lost = game
+            .board()
+            .is_some_and(|b| b.rules.remaster && b.dialog == Some(Dialog::GameOver));
+        let (Some(t), Some(df), true) = (&self.loss_texts, &self.dialog_fonts, lost) else {
+            self.loss_dialog = None;
+            return;
+        };
+        let body = t.body(fx);
+        if self.loss_dialog.as_ref().is_some_and(|d| d.0 == body) {
+            return;
+        }
+        if let Some((img, button)) = render_text_dialog(images, df, &t.title, &body, "Retry") {
+            self.loss_dialog = Some((body, Arc::new(img), button));
+            self.dialog_button = Some(button);
+        }
+    }
+
+    /// Render the floating texts `fx` shows that aren't cached yet.
+    pub fn update_fx(&mut self, fx: &crate::view_fx::ViewFx) {
+        for f in &fx.floaters {
+            if !self.floaters.contains_key(f.text)
+                && let Some([_, plain]) = &self.message_fonts
+            {
+                let img = Arc::new(plain.render(f.text.as_bytes()));
+                self.floaters.insert(f.text, (img, plain.ascent()));
+            }
+        }
     }
 
     fn update_pets(&mut self, s: &PetScreen, images: &GameImages) {
@@ -1021,6 +1116,18 @@ impl Fonts {
     }
 
     fn bonus_round_text(&self, r: &BonusRound) -> Vec<Text> {
+        // remaster: the money counter, where the tank draws it.
+        let money = self
+            .money
+            .as_ref()
+            .filter(|(m, _)| r.rules.remaster && *m == r.money)
+            .map(|(_, img)| Text {
+                image: img.clone(),
+                x: 615.0 + 4.0 - img.width as f32,
+                y: 40.0 - 4.0,
+                z: 10.0,
+                colour: [180, 255, 90],
+            });
         round_labels(r)
             .into_iter()
             .filter_map(|(font, text, x, y, colour, centred)| {
@@ -1035,6 +1142,7 @@ impl Fonts {
                     colour,
                 })
             })
+            .chain(money)
             .collect()
     }
 
@@ -1100,17 +1208,30 @@ impl Fonts {
 /// (button hover/press art). Renders and caches any new text in `fonts`.
 pub fn frame(
     game: &Game,
+    fx: Option<&crate::view_fx::ViewFx>,
     cursor: Option<(i32, i32)>,
     mouse_down: bool,
     fonts: &mut Fonts,
     images: &GameImages,
 ) -> Frame {
     fonts.update(game, images);
+    if let Some(fx) = fx {
+        fonts.update_fx(fx);
+        fonts.update_loss_dialog(game, fx, images);
+    }
     match &game.screen {
-        Screen::Tank(b) => Frame {
-            cels: tank_cels(b, cursor, mouse_down),
-            texts: fonts.tank_text(b),
-        },
+        Screen::Tank(b) => {
+            let mut cels = tank_cels(b, cursor, mouse_down);
+            let mut texts = fonts.tank_text(b);
+            // remaster: the view's own effects replace the board's shots.
+            if b.rules.remaster
+                && let Some(fx) = fx
+            {
+                fx_cels(fx, b.laser, &mut cels);
+                texts.extend(fonts.fx_text(fx));
+            }
+            Frame { cels, texts }
+        }
         Screen::Hatch(h) => Frame {
             cels: hatch_cels(&h.hatch),
             texts: fonts.hatch_text(&h.hatch),
@@ -2039,6 +2160,25 @@ fn shot_cels(s: &Shot, laser: i32, z: f32, cels: &mut Vec<Cel>) {
     }
 }
 
+/// remaster: the view's shot marks (crosshair glows), sparks, booms and
+/// blood puffs (`view_fx.rs`), over the missiles and under the coins.
+fn fx_cels(fx: &crate::view_fx::ViewFx, laser: i32, cels: &mut Vec<Cel>) {
+    // A cel `w` px wide (80-px source cels) centred on (x, y).
+    let centred = |sheet, col, x: f64, y: f64, w: f64, z| {
+        let w = w.round() as i32;
+        let mut c = Cel::new(sheet, col, 0, x as i32 - w / 2, y as i32 - w / 2, z);
+        c.size = Some((w, w));
+        c
+    };
+    for (i, (g, x, y)) in fx.shot_glows(laser).into_iter().enumerate() {
+        let c = Cel::new(g.sheet, g.col, g.row, x as i32 - 40, y as i32 - 40, 2.8 + i as f32 * 0.001);
+        cels.push(c.tint(g.tint).alpha(g.alpha).additive());
+    }
+    for (i, (sheet, col, x, y, w)) in fx.effect_cels().into_iter().enumerate() {
+        cels.push(centred(sheet, col, x, y, w, 2.85 + i as f32 * 0.001));
+    }
+}
+
 /// Sinking corpse (alien-sylvester.md#74-dead-alien).
 fn dead_alien_cels(d: &DeadAlien, z: f32, cels: &mut Vec<Cel>) {
     let c = Cel::new(alien_sheet(d.kind), d.cel, 0, d.widget_x, d.widget_y, z)
@@ -2090,16 +2230,32 @@ fn dialog_text(d: Dialog) -> (&'static str, &'static str) {
 /// button. Drawn at `DIALOG_POS`.
 fn render_dialog(
     img: &GameImages,
-    [head, body, btn]: &[ImageFont; 3],
+    fonts: &[ImageFont; 3],
     d: Dialog,
+) -> Option<(Rgba, (i32, i32, i32, i32))> {
+    let (header, text) = dialog_text(d);
+    render_text_dialog(img, fonts, header, text, "Click to Continue")
+}
+
+/// [`render_dialog`] with its own header, body (lines broken at `\n` and
+/// wrapped) and button label.
+fn render_text_dialog(
+    img: &GameImages,
+    [head, body, btn]: &[ImageFont; 3],
+    header: &str,
+    text: &str,
+    label: &str,
 ) -> Option<(Rgba, (i32, i32, i32, i32))> {
     let panel = img.get("IMAGE_DIALOG")?;
     let button = img.get("IMAGE_DIALOGBUTTON")?;
-    let (header, text) = dialog_text(d);
     let (left, top, right, bottom) = (36, 15, 36, 36);
     let w = (head.width(header.as_bytes()) + 150).max(348);
     let inner = w - left - right;
-    let lines = body.wrap(text, inner - 4);
+    let lines: Vec<String> = text
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .flat_map(|l| body.wrap(l, inner - 4))
+        .collect();
     let bh = button.height as i32;
     // Dialog::GetPreferredHeight (`0x00476570`): insets, the header line,
     // 10 px, the body lines (each line spacing apart), 8 px, the button.
@@ -2130,7 +2286,7 @@ fn render_dialog(
     let normal = button.crop(0, 0, button.width / 3, button.height);
     let (bx, by, bw) = (left, h - bottom - bh, inner);
     out.draw_image_box(&normal, (bx, by, bw, bh));
-    let label = b"Click to Continue";
+    let label = label.as_bytes();
     let (lx, ly) = button_label_origin(btn, label, (bx, by, bw, bh));
     btn.draw(&mut out, label, lx, ly, [255, 255, 100]);
     let (px, py) = (DIALOG_POS.0 as i32, DIALOG_POS.1 as i32);
@@ -2228,6 +2384,13 @@ fn render_message([outline, plain]: &[ImageFont; 2], text: &str, warning: bool) 
 /// so a coin gliding to the counter passes over the bar. `offset` in
 /// −0.1..0.6 orders the HUD's own parts; the backdrop is below 0.04 and
 /// shadows start at 0.5.
+/// remaster: the alarm wash layer (`Color(1, 0, 0, 0.12)` over the tank).
+fn alarm_wash() -> Arc<Rgba> {
+    let mut img = Rgba::new_transparent(WIDTH, HEIGHT);
+    img.pixels.fill([255, 0, 0, 31]);
+    Arc::new(img)
+}
+
 fn hud_z(offset: f32) -> f32 {
     0.1 + offset * 0.5
 }
@@ -2540,7 +2703,9 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             cels.push(Cel::new("IMAGE_CROSSHAIR", col, 0, x, y, 2.79).additive());
         }
     }
-    for (i, s) in b.shots.iter().enumerate() {
+    // remaster: the view draws its own shot marks and sparks
+    // (`fx_cels`), not the board's effect shots.
+    for (i, s) in b.shots.iter().enumerate().filter(|_| !b.rules.remaster) {
         shot_cels(s, b.laser, 2.8 + i as f32 * 0.001, &mut cels);
     }
     for (i, c) in b.coins.iter().enumerate() {
@@ -3295,7 +3460,7 @@ mod tests {
         // frame function doesn't panic and returns the expected structure.
         let images = GameImages::default();
         let mut fonts = Fonts::load_empty();
-        let f = frame(&game, None, false, &mut fonts, &images);
+        let f = frame(&game, None, None, false, &mut fonts, &images);
         // Without fonts, the text layers won't render, but the function
         // must not panic.
         assert!(f.cels.is_empty(), "bonus screen has no cel sprites");

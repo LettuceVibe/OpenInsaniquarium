@@ -1068,6 +1068,9 @@ impl Board {
         f.coin_interval += 200;
         f.coin_timer = -20;
         f.clicks = 0;
+        // remaster: the zap queues "amp_boom" at Amp (the view's boom).
+        let (x, y) = (f.x, f.y);
+        self.log(Event::at("amp_boom", x, y));
     }
 
     /// `Board::AddGuppyAt` (`0x00546ef0`): constructed in place, plus shadow.

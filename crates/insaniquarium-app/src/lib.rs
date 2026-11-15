@@ -21,3 +21,4 @@ pub mod text;
 pub mod vt_save;
 pub mod vt_layout;
 pub mod vt_text;
+pub mod view_fx;

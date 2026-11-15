@@ -66,13 +66,71 @@ Cyrax, aliens), which is what the functest compares with the remaster's `glow_ca
 
 `static`.
 
-- The remaster view's own effect lists: laser beams, sparks, blood, booms, floating texts
-  ("Recharging..."), shot marks drawn as crosshair glows, the red alarm wash after the wave
-  warning (`_alarm`), and its Amp charge glow. Our shots are the original's effect shots.
-- Its 853-px wide view (`world_w`, `wallet_x`), game speed, mode clock label, time trial and
-  challenge modes.
+- Amp's charge glow (`ampcharge`, T3121) and the other pet glow passes (Shrapnel, Gumbo's
+  light, Angie's halo): they need the remaster's per-pet `glow` pulse (`_glow_step` in the
+  pet swim pass), which our fish pets don't have yet.
+- Its 853-px wide view (`world_w`, `wallet_x`, the game-over dialog's `dlg_x`), game speed
+  (`speed`, `speed_shown`), the mode clock label (`info_label`), time trial and challenge
+  modes.
 - Shop icon regions (`icon_region`, `laser_icon_x`, `food_icon_y`): rects in the remaster's
-  own HD sprite sheets.
-- A money counter in the bonus round (the remaster's reads "0"; ours draws none).
-- The game-over dialog's loss summary text, the applause 0.6 s after a win, hover tracking of
-  the pointer.
+  own HD sheets, which are 4× the original (`smallswim` region 48, 64, 224, 192; `lazergunz`,
+  `scl_*`). Our HD pack is 2× the original's sheets and the app's shop icons are Deluxe's
+  button art, so no code of ours computes these rects.
+- Presto's right-click menu of pet names (T3123 `items`): the app shows Deluxe's PRESTO
+  CHANGE-O icon grid.
+
+## 5. View effects
+
+`static` (read from `native_view.gd`; the remaster functest compares the lists, not frames).
+
+`view_fx.rs` (Bevy-free; included by path in the functest next to `hud.rs`) holds the
+remaster view's own state for one level, fed from the board's event log
+(`remaster-rules.md#5-board-events`). The app (`openinsaniquarium.rs` `step_view_fx`) gives it
+each step's records, then ages it by one 28-ms tick, also while paused; a new level clears it
+(`restart`), but pending timers outlive the tank screen, as the remaster's scene-tree timers
+outlive its view. Ages are in seconds (`TICK` = 0.028 per step) with the remaster's limits.
+
+| record | effect |
+|---|---|
+| `alien` | a warp hole (kind 8: at x − 10, y − 70; kind 20: none; else x + 30, y − 40, kinds 5/6 at y 280 − 40); 36 ticks |
+| `warning` | alarm wash for 3 s |
+| `laser`, `hit` | a beam (0.18 s), a shot mark (14 ticks) and a spark (0.6 s) |
+| `zap` | a shot mark |
+| `explosion`, `amp_boom` | a boom at x + 80, y + 80 (0.6 s) |
+| `explode` | a spark |
+| `eaten` | 2–4 blood puffs at +15..34 px (0.12 s; a view-only stream), counts a fish eaten |
+| `starved` | counts a fish starved |
+| `recharging` | "Recharging..." floats up from x + 20, y − 10 (1.1 s) |
+| `won` | the applause 0.6 s later |
+
+After the records: a lost board raises the game-over dialog; a won one schedules the view's
+`level_done(true)` 0.8 s later (kept as state; our `Game` moves to the hatch screen itself).
+With 28-ms steps the applause fires on the 22nd step after the win.
+
+Drawing under remaster rules (`scene.rs` `fx_cels`, `Fonts::fx_text`): the board's effect
+shots are not drawn; instead each shot mark draws `IMAGE_CROSSHAIR` additively, frame
+`age / TICK / 2` while below 5, tinted by laser level (`_shot_tint`); sparks and booms draw
+`IMAGE_EXPLOSION` frame `min(9, age · 40)` (boom `age · 22`) 50 or 150 px wide, centred;
+blood `IMAGE_CHOMP` frames 0–4 from its second tick, 30 px wide at +15, +15; the alarm is a
+640×480 (255, 0, 0) layer at alpha 0.12 while `floor(alarm · 4)` is even; floating texts in
+ContinuumBold14 rise 36 px a second. Deviations: floating texts don't fade (our text layers
+have no alpha), warp holes are still drawn from the board's warps (the same picture), and
+the wash also covers the menu bar.
+
+The view also keeps the pointer (`mouse`, the remaster's `board.mouse_x/y`): the app passes
+cursor moves over a running remaster tank, not while paused, under the in-game menu, or
+once the level is won or lost (`takes_input`).
+
+The money counter shows in the bonus round too: the remaster's bonus board zeroes its money
+at start (`start_level`) and its view still draws the counter, so `BonusRound::money` (0,
+nothing pays into it) is drawn where the tank draws its counter.
+
+The game-over dialog under remaster rules is "Oops!", "All of your fish have died!" and the
+loss summary (`_loss_summary`: "%d starved, %d eaten." and a tip for the bigger cause), with
+a Retry button. The strings are the remaster's: `view_fx::LossTexts` finds them by FNV-1a
+hash among the English keys of `<project>/data/lang/vi.json` (`--remaster-project`); without
+the project the dialog stays Deluxe's.
+
+The music follows the threat (`NativeTank.music_state`, in `Game::step_tank`): with aliens,
+a Bilaterus or Cyrax in the tank and no alien fight playing, the fight is cued, as when a
+threat arrives without the wave's own cue.

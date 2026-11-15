@@ -40,7 +40,11 @@ fn bonus_start(tank: i32) -> Value {
         "can_save": g.can_save(),
         "bg": bg_name(tank),
     });
-    // "money_label": our bonus round draws no money counter.
+    if let Screen::BonusRound(r) = &g.screen {
+        // The round's own (zeroed) money and the counter showing it.
+        out["money"] = json!(r.round.money);
+        out["money_label"] = json!(hud::money_text(r.round.money));
+    }
     for _ in 0..20 {
         g.step_bonus_round(&[]);
     }
@@ -141,24 +145,30 @@ pub fn register(r: &mut Reg) {
         "screen effects and shake are drawn by the app",
     );
     // Music by threat: wave timer set to 277, then to 2 (alien in).
-    r.partial(3091, || {
+    // "alarm" and "warps" are the view's (`view_fx.rs`), fed every step.
+    r.run(3091, || {
         let mut g = game(2, 2);
-        g.step_tank(&[]);
+        let mut fx = view_fx::ViewFx::default();
+        let step = |g: &mut Game, fx: &mut view_fx::ViewFx| {
+            g.step_tank(&[]);
+            fx_tick(fx, gb_mut(g));
+        };
+        step(&mut g, &mut fx);
         let calm = music_name(&g.music);
         gb_mut(&mut g).wave_countdown = 277;
         let mut snds = Vec::new();
         for _ in 0..2 {
-            g.step_tank(&[]);
+            step(&mut g, &mut fx);
             snds.extend(sounds(gb(&g)));
         }
         let warning = music_name(&g.music);
+        let alarm = fx.alarm;
         gb_mut(&mut g).wave_countdown = 2;
         for _ in 0..3 {
-            g.step_tank(&[]);
+            step(&mut g, &mut fx);
         }
-        // "alarm": the remaster view's red alarm flash has no counterpart.
         json!({"calm": calm, "warning": warning, "warning_sounds": snds, "attack": music_name(&g.music),
-            "aliens": gb(&g).aliens.len(), "warps": gb(&g).warps.len()})
+            "alarm": alarm, "aliens": gb(&g).aliens.len(), "warps": fx.warps.len()})
     });
     r.skip(3092, Skip::RemasterOnly, "timed cheats");
     r.skip_range(

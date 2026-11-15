@@ -66,9 +66,7 @@ fn register_all(r: &mut Reg) {
 }
 
 fn main() {
-    let root = std::env::var("REMASTER_FUNCTEST")
-        .unwrap_or_else(|_| "../InsaniquariDeluv1.1/Remastered/tools/functest".into());
-    let root = std::path::PathBuf::from(root);
+    let root = reg::functest_root();
     let Ok(text) = std::fs::read_to_string(root.join("catalog/tests.json")) else {
         println!(
             "remaster_functest: no catalogue at {}/catalog/tests.json (set REMASTER_FUNCTEST); skipped",
