@@ -7,7 +7,7 @@ use super::{DAY, Rig, TICK_S, add_fish, brief, tank, upgrades_json, view_name};
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::virtual_screen::{VtButton, VtDialog, VtInput, VtView};
 use insaniquarium_sim::virtual_tank::VirtualTank;
-use insaniquarium_sim::vt_store::{self, OfferKind};
+use insaniquarium_sim::vt_store::{self, Offer, OfferKind, Upgrade};
 use serde_json::{Value, json};
 
 fn fresh() -> VirtualTank {
@@ -44,7 +44,7 @@ fn purchase_named(g: &mut Rig, i: usize, typed: &str) -> Value {
     let (shells0, fish0) = (g.shells, g.t.fish.len());
     g.step(&[VtInput::StoreBuy(i)]);
     let (title, text) = g.dlg_info();
-    let mut out = json!({"offer": brief(&o), "dialog": title, "text": text});
+    let mut out = json!({"offer": brief(&o), "dialog": title, "text": text, "buttons": g.dlg_frame()["buttons"]});
     if matches!(g.s.dialog, Some(VtDialog::NameFish(_))) {
         let keys: Vec<VtInput> = typed.chars().map(VtInput::Char).collect();
         g.step(&keys);
@@ -90,18 +90,22 @@ fn hover_test(r: &mut Reg, n: u32, slot: usize, owned: bool) {
 }
 
 pub fn register(r: &mut Reg) {
-    r.partial(3549, || {
+    r.run(3549, || {
         let mut g = Rig::open(fresh());
         open_store(&mut g);
         let mut out = stock_json(&g);
+        out["clickable"] = json!(g.hit_count());
+        out["buttons"] = json!(g.buttons());
+        out["size"] = Rig::size();
         g.step(&[VtInput::StoreBack]);
         out["after_back"] = json!(view_name(g.s.view));
         out
     });
-    r.partial(3550, || {
+    r.run(3550, || {
         let mut g = Rig::open(all_owned());
         open_store(&mut g);
         let mut out = stock_json(&g);
+        out["clickable"] = json!(g.hit_count());
         out["left3_name"] = json!(match &g.offer(2).kind {
             OfferKind::Fish(f) => f.name.clone(),
             _ => String::new(),
@@ -109,12 +113,12 @@ pub fn register(r: &mut Reg) {
         out
     });
     for i in 0..8 {
-        r.partial(3551 + i as u32, move || {
+        r.run(3551 + i as u32, move || {
             purchase(&mut Rig::open(fresh()), i)
         });
     }
     for (n, i) in [(3559, 2), (3560, 7)] {
-        r.partial(n, move || purchase(&mut Rig::open(all_owned()), i));
+        r.run(n, move || purchase(&mut Rig::open(all_owned()), i));
     }
     for (k, (typed, _)) in [("Bubbles", "Bubbles"), ("  Finn  ", "Finn"), ("", "Guppy"), ("   ", "Guppy")]
         .into_iter()
@@ -132,23 +136,27 @@ pub fn register(r: &mut Reg) {
         g.step(&[VtInput::DialogCancel]);
         json!({"shells": g.shells, "fish": g.t.fish.len(), "dialogs": g.dialogs(), "sold": g.t.sold_slots})
     });
-    r.partial(3566, || {
+    r.run(3566, || {
         let mut g = Rig::open(fresh());
         open_store(&mut g);
         g.step(&[VtInput::StoreBuy(2)]);
         let (title, text) = g.dlg_info();
+        let f = g.dlg_frame();
         g.step(&[VtInput::DialogCancel]);
-        json!({"dialog": title, "text": text, "bubbulator": g.t.upgrades.bubbulator, "shells": g.shells, "dialogs": g.dialogs()})
+        json!({"dialog": title, "text": text, "bubbulator": g.t.upgrades.bubbulator, "shells": g.shells, "dialogs": g.dialogs(),
+            "size": f["size"], "buttons": f["buttons"]})
     });
     for (n, slot) in [(3567, 0), (3568, 2), (3569, 7)] {
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut g = Rig::open(fresh());
             g.shells = 10;
             open_store(&mut g);
             g.step(&[VtInput::StoreBuy(slot)]);
             let (title, text) = g.dlg_info();
+            let f = g.dlg_frame();
             g.step(&[VtInput::DialogOk]);
-            json!({"dialog": title, "text": text, "shells": g.shells, "fish": g.t.fish.len(), "dialogs": g.dialogs()})
+            json!({"dialog": title, "text": text, "shells": g.shells, "fish": g.t.fish.len(), "dialogs": g.dialogs(),
+                "size": f["size"], "buttons": f["buttons"]})
         });
     }
     for (n, count, bub) in [(3570, 10, false), (3571, 10, true), (3572, 20, true)] {
@@ -166,10 +174,13 @@ pub fn register(r: &mut Reg) {
             json!({"capacity": g.t.capacity(), "dialog": title, "text": text, "fish_after": g.t.fish.len(), "shells": g.shells})
         });
     }
-    r.partial(3573, || {
+    r.run(3573, || {
         let mut g = Rig::open(fresh());
         purchase(&mut g, 0);
-        let mut out = json!({"sold_day": g.t.sold_day, "sold_today": g.t.sold(g.s.day, 0), "other_slot_sold": g.t.sold(g.s.day, 1)});
+        // `offer_in_rects`: the sold slot's offer is gone from the clickable slots.
+        let gone = !super::vt_layout::hits(&g.s, &g.t).iter().any(|(_, i)| *i == VtInput::StoreBuy(0));
+        let mut out = json!({"sold_day": g.t.sold_day, "sold_today": g.t.sold(g.s.day, 0), "other_slot_sold": g.t.sold(g.s.day, 1),
+            "offer_in_rects": gone});
         g.step(&[VtInput::StoreBuy(0)]);
         out["dialog_on_click"] = json!(g.dialogs());
         purchase(&mut g, 5);
@@ -177,20 +188,31 @@ pub fn register(r: &mut Reg) {
         g.day = DAY + 1;
         g.step(&[]);
         out["sold_next_day"] = json!(g.t.sold(g.s.day, 0));
+        out["clickable_next_day"] = json!(g.hit_count());
         purchase(&mut g, 1);
         out["sold_slots_after_next_day_purchase"] = json!(g.t.sold_slots);
         out["sold_day_after"] = json!(g.t.sold_day);
         out
     });
     // Already owned, through the screen: the Bubbulator offer confirmed after buying it.
-    r.partial(3574, || {
+    r.run(3574, || {
         let mut g = Rig::open(fresh());
         g.shells = 30_000;
         open_store(&mut g);
         g.t.upgrades.bubbulator = true;
-        g.step(&[VtInput::StoreBuy(2)]);
-        g.step(&[VtInput::DialogOk]);
-        json!({"shells": g.shells, "thanks": f64::from(g.s.thanks) * TICK_S, "sold": g.t.sold_slots})
+        // `_finish_buy` straight on three offers the model refuses.
+        for o in [
+            Offer { kind: OfferKind::Upgrade(Upgrade::Bubbulator), price: 20_000 },
+            Offer { kind: OfferKind::Backdrop(0), price: 15_000 },
+            Offer { kind: OfferKind::Upgrade(Upgrade::AlienAttractor), price: 50_000 },
+        ] {
+            g.s.finish_buy(&mut g.t, &mut g.shells, &o, None);
+        }
+        let msgs: Vec<Value> = g.s.popups.iter().map(|p| {
+            let text = p.reason.map_or_else(|| format!("+{}", p.shells), str::to_string);
+            json!([text, f64::from(p.x), f64::from(p.y)])
+        }).collect();
+        json!({"shells": g.shells, "thanks": f64::from(g.s.thanks) * TICK_S, "sold": g.t.sold_slots, "msgs": msgs})
     });
     r.skip(3575, Skip::AppLevel, "store slot hit boxes are app layout");
     for i in 0..8 {

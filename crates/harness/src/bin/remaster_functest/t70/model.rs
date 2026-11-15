@@ -77,12 +77,16 @@ fn record(f: &VtFish) -> Value {
         "growthThreshold": f.growth_threshold, "dropCounter": f.drop_counter, "dropBaseline": f.drop_baseline,
         "pentaFeedCounter": f.penta_feeds, "hidden": f.hidden,
         "x": f64::from(f.centre().0), "y": f64::from(f.centre().1),
+        "special": f.special, "vx": f.vx, "vy": f.vy, "frame": f.frame, "ticks": f.ticks,
     })
 }
 
-/// `{"ok": ...}` of a purchase (the remaster's reason texts have no counterpart).
+/// `{"ok": ...}` of a purchase, with the refusal's reason.
 fn ok(r: Result<Option<u32>, BuyError>) -> Value {
-    json!({"ok": r.is_ok()})
+    match r {
+        Ok(_) => json!({"ok": true}),
+        Err(e) => json!({"ok": false, "reason": e.reason()}),
+    }
 }
 
 fn guppy_offer(price: i32) -> Offer {
@@ -104,6 +108,14 @@ fn backdrop_offer(id: i32) -> Offer {
         kind: OfferKind::Backdrop(id),
         price: vt::BACKDROP_PRICE,
     }
+}
+
+/// `petCounters`, by the pet's profile id (the remaster keys them by pet
+/// key; the harness compares the id-keyed counts of the new-tank test).
+fn pet_counters(t: &VirtualTank) -> Value {
+    let m: serde_json::Map<String, Value> =
+        t.pet_counters.iter().map(|&(p, c)| (p.to_string(), json!(c))).collect();
+    Value::Object(m)
 }
 
 fn upgrades_json(t: &VirtualTank) -> Value {
@@ -173,13 +185,14 @@ pub fn register(r: &mut Reg) {
     );
 
     // --- state ---
-    // `petCounters`, `runtime.activeAlien`/`alienEffect` have no counterpart.
-    r.partial(2482, || {
+    r.run(2482, || {
         let t = VirtualTank::new(12345);
         let s = t.settings;
         json!({
             "fish": [], "next_id": t.next_id, "ownedBackdrops": t.owned_backdrops, "pets": t.pets,
-            "runtime": {"alienCountdown": t.alien_countdown, "bubbulatorCounter": t.bubbulator_counter},
+            "runtime": {"alienCountdown": t.alien_countdown, "bubbulatorCounter": t.bubbulator_counter,
+                "activeAlien": t.active_alien, "alienEffect": t.alien_effect},
+            "petCounters": pet_counters(&t),
             "selectedBackdrop": t.selected_backdrop, "upgrades": upgrades_json(&t),
             "settings": {"alienAttractor": s.alien_attractor, "allowShellDrops": s.allow_shell_drops,
                 "alwaysShowHungry": s.always_show_hungry, "showBubbulator": s.show_bubbulator, "showNames": s.show_names},
@@ -311,8 +324,7 @@ pub fn register(r: &mut Reg) {
 
     // --- new fish ---
     r.skip(2506, Skip::NoEquivalent, "records have no velocity (motion is the Board's); ids, positions and thresholds are compared in T2507/T2508");
-    // `frame`, `ticks`, `vx`, `vy`, `special` have no counterpart in the record.
-    r.partial(2507, || {
+    r.run(2507, || {
         record(&vstate().new_fish(
             &FishOffer::plain(Species::Guppy),
             25,
@@ -320,7 +332,7 @@ pub fn register(r: &mut Reg) {
             &mut MtRand::new(1),
         ))
     });
-    r.partial(2508, || {
+    r.run(2508, || {
         let mut t = vstate();
         t.next_id = 4;
         let o = fish_offer(vt_store::special_fish(&mut MtRand::new(1), 0));
@@ -490,7 +502,7 @@ pub fn register(r: &mut Reg) {
         let f = &t.fish[0];
         json!({"shells": shells, "fish": t.fish.len(), "id": f.id, "born": f.born, "paid": f.purchase_price})
     });
-    r.partial(2530, move || {
+    r.run(2530, move || {
         let mut t = vstate();
         let mut shells = 24;
         json!(
@@ -518,7 +530,7 @@ pub fn register(r: &mut Reg) {
     .into_iter()
     .enumerate()
     {
-        r.partial(2532 + i as u32, move || {
+        r.run(2532 + i as u32, move || {
             let mut t = vstate();
             let mut shells = 100_000;
             t.buy(&upgrade_offer(u), &mut shells, 100, &mut rng()).unwrap();
@@ -535,7 +547,7 @@ pub fn register(r: &mut Reg) {
         let _ = t.buy(&backdrop_offer(2), &mut shells, 100, &mut rng());
         json!({"owned": t.owned_backdrops, "selected": t.selected_backdrop, "shells": shells, "ok": ok})
     });
-    r.partial(2536, move || {
+    r.run(2536, move || {
         let mut t = vstate();
         let mut shells = 100_000;
         for _ in 0..10 {
@@ -590,8 +602,7 @@ pub fn register(r: &mut Reg) {
         let tank5 = t.sell_backdrop(6, &mut shells);
         json!([last, not_owned, tank5, shells, t.owned_backdrops])
     });
-    // `petCounters` has no counterpart (pets keep no per-tank counters here).
-    r.partial(2541, || {
+    r.run(2541, || {
         // Our pet ids (profile order) for the remaster's keys.
         const KEYS: [&str; 4] = ["stinky", "niko", "itchy", "prego"];
         let id = |k: &str| KEYS.iter().position(|&x| x == k).unwrap() as i32;
@@ -600,7 +611,9 @@ pub fn register(r: &mut Reg) {
         out.push(t.toggle_pet(id("niko"), 3));
         out.push(t.toggle_pet(id("prego"), 3));
         let pets: Vec<&str> = t.pets.iter().map(|&p| KEYS[p as usize]).collect();
-        json!({"results": out, "pets": pets})
+        let counters: serde_json::Map<String, Value> =
+            t.pet_counters.iter().map(|&(p, c)| (KEYS[p as usize].to_string(), json!(c))).collect();
+        json!({"results": out, "pets": pets, "counters": counters})
     });
 
     // --- simulation step ---

@@ -268,6 +268,19 @@ pub struct VtFish {
     pub hometown: i32,
     pub interests: [i32; 3],
     pub mood_variant: i32,
+    /// remaster: the offer was a featured fish (`special`: category ≠ 9,
+    /// `VM new_fish`), kept with the record.
+    pub special: bool,
+    /// remaster: the record's motion fields (`VM new_fish`): `vx` starts
+    /// ±0.35 by id (odd ids left), `vy` 0.12; while the tank is shown the
+    /// screen sets `vx` to the body's facing (±1) and `frame` to its
+    /// animation column each tick (`VV _nb_step`). `ticks` only counts in
+    /// the remaster's record-level `step`, which isn't used (motion is the
+    /// board's here), so it stays 0.
+    pub vx: f64,
+    pub vy: f64,
+    pub frame: i32,
+    pub ticks: i32,
 }
 
 /// Bought upgrades (`upgrades`).
@@ -332,6 +345,16 @@ pub struct VirtualTank {
     /// Store slots sold on `sold_day`.
     pub sold_day: i64,
     pub sold_slots: Vec<usize>,
+    /// remaster: one counter per displayed pet, by pet id, in the order
+    /// the pets went in (`petCounters`): 0 when put in, gone when taken
+    /// out (`VM toggle_pet`). Nothing else reads them yet.
+    pub pet_counters: Vec<(i32, i32)>,
+    /// remaster: the Alien Attractor's runtime (`runtime.activeAlien`,
+    /// `runtime.alienEffect`): the alien type it called (none until it
+    /// fires) and the 35-tick arrival glow. The countdown that sets them is
+    /// not built (spec phase 4), so they hold their new-tank values.
+    pub active_alien: Option<i32>,
+    pub alien_effect: i32,
 }
 
 /// What a purchase can fail on (`VM buy`).
@@ -340,6 +363,18 @@ pub enum BuyError {
     NotEnoughShells,
     TankFull,
     AlreadyOwned,
+}
+
+impl BuyError {
+    /// The refusal's text (`VM buy`'s `reason`; the screen floats it over
+    /// the store, `VV _finish_buy`).
+    pub fn reason(self) -> &'static str {
+        match self {
+            BuyError::NotEnoughShells => "Not enough shells.",
+            BuyError::TankFull => "Your tank is full.",
+            BuyError::AlreadyOwned => "Already owned.",
+        }
+    }
 }
 
 /// A shell drop asked for by [`VirtualTank::tick_drops`].
@@ -593,6 +628,9 @@ impl VirtualTank {
             store_seed: store_seed & 0x7FFF_FFFF,
             sold_day: i64::MIN,
             sold_slots: Vec::new(),
+            pet_counters: Vec::new(),
+            active_alien: None,
+            alien_effect: 0,
         }
     }
 
@@ -700,6 +738,11 @@ impl VirtualTank {
             hometown,
             interests,
             mood_variant,
+            special: o.category() != 9,
+            vx: if n % 2 == 1 { -0.35 } else { 0.35 },
+            vy: 0.12,
+            frame: 0,
+            ticks: 0,
         }
     }
 
@@ -771,12 +814,16 @@ impl VirtualTank {
     pub fn toggle_pet(&mut self, id: i32, limit: usize) -> bool {
         if let Some(i) = self.pets.iter().position(|&p| p == id) {
             self.pets.remove(i);
+            self.pet_counters.retain(|&(p, _)| p != id);
             return true;
         }
         if self.pets.len() >= limit {
             return false;
         }
         self.pets.push(id);
+        // remaster: a fresh counter (`petCounters[key] = 0`).
+        self.pet_counters.retain(|&(p, _)| p != id);
+        self.pet_counters.push((id, 0));
         true
     }
 
@@ -931,6 +978,18 @@ impl VirtualTank {
         kv("selected_backdrop", self.selected_backdrop.to_string());
         kv("bubbulator_counter", self.bubbulator_counter.to_string());
         kv("alien_countdown", self.alien_countdown.to_string());
+        kv(
+            "pet_counters",
+            self.pet_counters
+                .iter()
+                .map(|(p, c)| format!("{p}:{c}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        if let Some(a) = self.active_alien {
+            kv("active_alien", a.to_string());
+        }
+        kv("alien_effect", self.alien_effect.to_string());
         if self.sold_day != i64::MIN {
             kv("sold_day", self.sold_day.to_string());
             kv("sold_slots", join(&self.sold_slots));
@@ -978,6 +1037,11 @@ impl VirtualTank {
             fk("hometown", f.hometown.to_string());
             fk("interests", join(&f.interests));
             fk("mood_variant", f.mood_variant.to_string());
+            fk("special", b(f.special).to_string());
+            fk("vx", f.vx.to_string());
+            fk("vy", f.vy.to_string());
+            fk("frame", f.frame.to_string());
+            fk("ticks", f.ticks.to_string());
         }
         s
     }
@@ -1045,6 +1109,17 @@ impl VirtualTank {
                 "selected_backdrop" => set!(t.selected_backdrop, v.parse().ok()),
                 "bubbulator_counter" => set!(t.bubbulator_counter, v.parse().ok()),
                 "alien_countdown" => set!(t.alien_countdown, v.parse().ok()),
+                "pet_counters" => {
+                    t.pet_counters = v
+                        .split(',')
+                        .filter_map(|e| {
+                            let (p, c) = e.split_once(':')?;
+                            Some((p.trim().parse().ok()?, c.trim().parse().ok()?))
+                        })
+                        .collect()
+                }
+                "active_alien" => t.active_alien = v.parse().ok(),
+                "alien_effect" => set!(t.alien_effect, v.parse().ok()),
                 "sold_day" => set!(t.sold_day, v.parse().ok()),
                 "sold_slots" => t.sold_slots = split(v),
                 _ => {}
@@ -1087,6 +1162,12 @@ fn parse_fish(id: u32, fields: &[(String, String)]) -> Option<VtFish> {
             .unwrap_or(0)
     };
     let flag = |k: &str| matches!(get(k).map(str::trim), Some("1" | "true"));
+    let fnum = |k: &str, d: f64| {
+        get(k)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(d)
+    };
     let interests: Vec<i32> = get("interests").map(split).unwrap_or_default();
     let mut ints = [0; 3];
     for (k, v) in interests.into_iter().take(3).enumerate() {
@@ -1135,6 +1216,11 @@ fn parse_fish(id: u32, fields: &[(String, String)]) -> Option<VtFish> {
         hometown: num("hometown", 1).clamp(0, vt_bio::HOMETOWNS.len() as i32 - 1),
         interests: ints,
         mood_variant: num("mood_variant", 0),
+        special: flag("special"),
+        vx: fnum("vx", if id % 2 == 1 { -0.35 } else { 0.35 }),
+        vy: fnum("vy", 0.12),
+        frame: num("frame", 0),
+        ticks: num("ticks", 0),
     })
 }
 

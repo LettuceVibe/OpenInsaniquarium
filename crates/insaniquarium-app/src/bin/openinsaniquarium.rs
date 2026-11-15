@@ -1276,9 +1276,9 @@ fn mouse(
             if let Some(d) = &v.dialog {
                 // Dialog buttons act on release (`dialog.md`).
                 if released {
-                    let (_, body, labels) = scene::vt_scene::dialog_text(d, v, tank);
-                    let rects = menus.0.vt_dialog_rects(&src.0, &body, labels.len());
-                    match rects.iter().position(|&r| on(r)) {
+                    // The remaster's panel sizes (`vt_layout::dialog_frame`).
+                    let (_, buttons) = scene::vt_scene::dialog_frame(d);
+                    match buttons.iter().position(|&(_, r)| on(r)) {
                         Some(0) => inputs.push(VtInput::DialogOk),
                         Some(_) => inputs.push(VtInput::DialogCancel),
                         None => {}
@@ -1605,6 +1605,7 @@ fn menu_layers(
                             body,
                             labels,
                             hot,
+                            frame: None,
                         }
                     }
                 });
@@ -1641,7 +1642,8 @@ fn menu_layers(
             if let Some(d) = &v.dialog {
                 let (header, body, labels) =
                     scene::vt_scene::dialog_text(d, v, &sim.game.virtual_tank);
-                let rects = menus.vt_dialog_rects(img, &body, labels.len());
+                let (panel, buttons) = scene::vt_scene::dialog_frame(d);
+                let rects: Vec<menus::Rect> = buttons.iter().map(|&(_, r)| r).collect();
                 let hot = rects.iter().enumerate().find_map(|(k, &r)| {
                     match Btn::of(r, c, cursor.down) {
                         Btn::Up => None,
@@ -1653,6 +1655,7 @@ fn menu_layers(
                     body,
                     labels,
                     hot,
+                    frame: Some((panel, rects)),
                 });
             }
         }
@@ -1729,6 +1732,7 @@ fn dialog_layer(
         body,
         labels,
         hot,
+        frame: None,
     }
 }
 

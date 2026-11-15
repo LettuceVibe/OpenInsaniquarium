@@ -182,13 +182,17 @@ pub fn register(r: &mut Reg) {
     );
 
     // --- bonus pet store ---
-    // Pet names are app text: compare prices.
+    // The remaster's offer keys: pet keys, and the two limit upgrades.
     for n in 0..7 {
-        r.partial(2759 + n as u32, move || {
-            match bonus::Offer::for_purchase(n) {
-                bonus::Offer::None => json!({}),
-                _ => json!({"price": bonus::bonus_price(n)}),
-            }
+        r.run(2759 + n as u32, move || {
+            let o = bonus::Offer::for_purchase(n);
+            let key = match o {
+                bonus::Offer::Pet(id) => pet_key(id).to_string(),
+                bonus::Offer::Upgrade(4) => "pet_limit_4".into(),
+                bonus::Offer::Upgrade(l) => format!("vt_limit_{l}"),
+                bonus::Offer::None => return json!({}),
+            };
+            json!({"key": key, "name": o.name(), "price": bonus::bonus_price(n)})
         });
     }
     r.run(2766, || {

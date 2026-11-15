@@ -25,6 +25,19 @@ impl Offer {
             _ => Offer::None,
         }
     }
+
+    /// The bonus screen's name for the offer ("" for none).
+    pub fn name(self) -> &'static str {
+        match self {
+            Offer::Pet(20) => "Brinkley",
+            Offer::Pet(21) => "Nostradamus",
+            Offer::Pet(22) => "Stanley",
+            Offer::Pet(_) => "Walter",
+            Offer::Upgrade(4) => "4 Pet Limit",
+            Offer::Upgrade(_) => "7 Pet Virtual Tank Limit",
+            Offer::None => "",
+        }
+    }
 }
 
 /// Price in shells for bonus purchase `n` (`bonus-screen.md#the-offer`).

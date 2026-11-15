@@ -860,6 +860,55 @@ noted below.
 - **Fish screen** (T3589): clicking an empty slot keeps the selection.
 - **"+N" popup** (T3516): at the drop's top-left x (not + 16), drawn left-aligned on its baseline.
 
+### 5.12 Port status: record fields, refusals, store draws and the shared layout (t_70/t_82)
+
+`static` (read from `VM`/`VS`/`VV`/`ui/dlg.gd`), checked by the remaster tests named. Like §5.10
+the Virtual Tank follows the remaster without a `Rules` gate (no Deluxe behaviour is specified);
+the only Deluxe-shared code touched is `bonus::Offer::name` (the bonus store's names, moved out of
+the app's `menus.rs` unchanged).
+
+- **Record fields** (T2482, T2507, T2508, T2541, T3449): `VtFish` gains `special` (bought from a
+  named special offer: category ≠ 9), `vx` (±0.35 by id parity: odd ids face left), `vy` 0.12,
+  `frame`, `ticks`; `VirtualTank` gains `pet_counters` (pet id → counter: a pet put in starts at 0,
+  one taken out loses its entry), `active_alien` (none) and `alien_effect` (0). All are saved. Each
+  tank tick the record's `vx` (facing ±1, a turn counting as the side it turns to) and `frame` (the
+  body's sprite column) follow its board body. Nothing reads `ticks` or the counters yet: the
+  records' own motion (`VM step`) is the board's here (§6).
+- **Refusal reasons** (T2530–T2536): `BuyError::reason` gives "Not enough shells." / "Your tank is
+  full." / "Already owned.". `VirtualScreen::finish_buy` (`VV _finish_buy`): a refused purchase
+  buzzes and floats the reason at (220, 300) as a `Popup` with `reason`, no dialog (T3574); the slot
+  click's own checks still open "Not Enough Shells" / "Fishtank is Full". Popups now age on every
+  screen (`VV _process`), and the store draws them too.
+- **Store draws** (T2641–T2660, T2672): `Stock::draws` is how many numbers `vt_store::build` took
+  from its generator (`VS last_draws`), counted by replaying a fresh generator to the final state.
+- **Twin board** (T3488, T3496): `board.wave_countdown = 1 << 30`, `board.laser = 2`, and the
+  board's `food_level` set from the Food Upgrade before each pellet (`VV _nb_ensure`, 848).
+- **Shared layout** (`insaniquarium-app/src/vt_layout.rs`, Bevy-free, included by the functest
+  harness like `vt_text.rs`): the hit boxes moved out of `vt_scene.rs`, plus
+  - `hits(v, tank)`: the clickable spots in the remaster's build order: the 6 bays and the Menu box,
+    the feed bar's foods and Close; unsold store slots and Back (a sold slot is no longer clickable;
+    hovering it still gets the shopkeeper's line); the 20 fish slots and the fish buttons; earned
+    pets and Return; the enabled Tank Setup checks and the 5 buttons (T3448, T3470, T3471, T3549,
+    T3550, T3573, T3588, T3602, T3613–T3615). `button_at` is its topmost hit.
+  - `buttons(v, tank)` (`VV _btn_art`): label and rect in creation order; the fish screen's
+    Hide/Show, Rename and Sell exist only while a fish is selected (T3468, T3588, T3590).
+  - `dialog_frame(d)` (`Dlg.make`, `VV _store_dialog`): Welcome 530×380 (20 px low), Not Enough
+    Shells 360×240, Fishtank is Full 360×230 (one button spanning the panel less 26 px a side),
+    Confirm Purchase 330×170 Buy/Cancel, Name Your Fish 400×225 at (218, 200) OK/Cancel, Sell Fish?
+    340×200 Yes/No; buttons 96×33, 8 apart, centred, tops 67 px above the bottom (T3447,
+    T3551–T3560, T3566–T3569). The app draws and hit-tests the VT dialogs at these rects
+    (`Layer::VtDialog::frame`); other dialogs keep the board layout.
+  - `SCREEN_SIZE` 640×480 (T3461–T3466, T3588, T3600) and `vt_backdrop_images` (T3649–T3654: the
+    harness names the original's IMAGE_AQUARIUM1–6 by the remaster's sheet names for the same
+    pictures, aquarium1, aquarium2, aquarium_castle, aquarium3, aquarium4, aquarium6).
+- **Music** (T3447): read from `Game::open_virtual`'s main track (order 49, the remaster's `vtank`).
+- **Left failing, no counterpart**: unknown species/kinds and the tank-5 backdrop (T2505, T2637,
+  T2675, T2704); remaster-only profile fields and its JSON save file (T2714, T2715, T2717, T2744,
+  T2749, T2752–T2754: tank 6, best times, challenge records, the bonus-round list); board-save
+  digests of Godot dicts (T2799–T2801); tank-5 story pages (T2805, T2812, T2825); the lazily made
+  twin board and pet layer node (T3490, T3496, T3607); Godot `LineEdit` geometry (T3565,
+  T3592–T3594); the real-time hover timer (T3576–T3585).
+
 ## 6. Mapping to the Rust engine
 
 | VT feature | Reuse | New |

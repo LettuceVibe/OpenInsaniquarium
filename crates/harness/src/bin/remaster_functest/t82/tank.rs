@@ -33,10 +33,10 @@ fn special_foods(r: &Rig) -> Vec<Value> {
 }
 
 fn bar_test(r: &mut Reg, n: u32, b: VtButton) {
-    r.partial(n, move || {
+    r.run(n, move || {
         let mut g = one("guppy");
         g.step(&[VtInput::Bar(b)]);
-        json!({"screen": view_name(g.s.view), "feed_bar": g.s.feed_bar, "back_emitted": g.backs, "selected_fish": g.sel_fish()})
+        json!({"screen": view_name(g.s.view), "feed_bar": g.s.feed_bar, "back_emitted": g.backs, "selected_fish": g.sel_fish(), "size": Rig::size()})
     });
 }
 
@@ -55,6 +55,21 @@ fn drop_test(r: &mut Reg, n: u32, key: &'static str, stage: i32) {
         }
         out
     });
+}
+
+/// The remaster music name of the main track after entering the Virtual Tank through
+/// the game (`Game::open_virtual`), by its start order (`audio_manager.gd` MUSIC).
+fn vt_music() -> String {
+    use insaniquarium_sim::game::Game;
+    use insaniquarium_sim::music::MAIN;
+    let mut game = Game::new_with(crate::reg::RULES, Default::default(), MtRand::new(1), MtRand::new(2));
+    game.open_virtual(MtRand::new(82), DAY);
+    let t = &game.music.tracks[MAIN as usize];
+    match (t.playing, t.order) {
+        (true, 49) => "vtank".into(),
+        (true, o) => format!("insaniq2_o{o}"),
+        (false, _) => String::new(),
+    }
 }
 
 pub fn register(r: &mut Reg) {
@@ -86,26 +101,30 @@ pub fn register(r: &mut Reg) {
         json!({"fish": b.carnivores.len() + b.guppies.len() + b.feeders.len(), "reserve": b.carnivores[0].hunger})
     });
     // --- opening ---
-    r.partial(3447, || {
+    r.run(3447, || {
         let mut g = Rig::open_with(tank(), super::SHELLS, true);
         let had_welcome = g.s.dialog.is_some();
+        let (title, _) = g.dlg_info();
+        let frame = g.dlg_frame();
         g.step(&[VtInput::DialogOk]);
         assert!(had_welcome && g.s.dialog.is_none(), "welcome shown and dismissed");
         json!({"screen": view_name(g.s.view), "fish": g.t.fish.len(), "owned_backdrops": g.t.owned_backdrops,
-            "settings": settings_json(&g.t), "upgrades": upgrades_json(&g.t), "capacity": g.t.capacity()})
+            "settings": settings_json(&g.t), "upgrades": upgrades_json(&g.t), "capacity": g.t.capacity(),
+            "title": title, "size": frame["size"], "buttons": frame["buttons"], "music": vt_music()})
     });
-    r.partial(3448, || {
+    r.run(3448, || {
         let mut t = tank();
         add_fish(&mut t, "guppy");
         let g = Rig::open_with(t, super::SHELLS, true);
-        json!({"dialogs": g.dialogs(), "screen": view_name(g.s.view)})
+        json!({"dialogs": g.dialogs(), "screen": view_name(g.s.view), "bar_hits": g.hit_count()})
     });
     // A profile without VT data: the app starts from `VirtualTank::new`.
-    r.partial(3449, || {
+    r.run(3449, || {
         let g = Rig::open(tank());
         let t = &g.t;
         json!({"fish": t.fish.len(), "pets": t.pets, "owned": t.owned_backdrops, "selected": t.selected_backdrop,
-            "runtime": {"alienCountdown": t.alien_countdown, "bubbulatorCounter": t.bubbulator_counter}, "next_id": t.next_id})
+            "runtime": {"alienCountdown": t.alien_countdown, "bubbulatorCounter": t.bubbulator_counter,
+                "activeAlien": t.active_alien, "alienEffect": t.alien_effect}, "next_id": t.next_id})
     });
     // Saved text without `store_seed`: the loader falls back to the seed the app rolls.
     r.run(3450, || {
@@ -163,23 +182,27 @@ pub fn register(r: &mut Reg) {
         Skip::AppLevel,
         "the shell-counter hot spot is app input mapping",
     );
-    r.partial(3468, || {
+    r.run(3468, || {
         let mut g = Rig::open(tank());
         g.step(&[VtInput::Bar(VtButton::Fish)]);
-        json!({"screen": view_name(g.s.view), "selected_fish": g.sel_fish()})
+        json!({"screen": view_name(g.s.view), "selected_fish": g.sel_fish(), "buttons": g.buttons()})
     });
     r.skip(3469, Skip::RemasterOnly, "remaster widescreen layout");
     // --- feeding ---
-    r.partial(3470, || {
+    r.run(3470, || {
         let mut g = mixed();
+        let hits_closed = g.hit_count();
         g.step(&[VtInput::Bar(VtButton::Feed)]);
         let choices = g.t.feed_options();
+        let (hits_open, buttons) = (g.hit_count(), g.buttons());
         g.step(&[VtInput::FeedClose]);
-        json!({"choices": choices, "open_after_close": g.s.feed_bar})
+        json!({"choices": choices, "open_after_close": g.s.feed_bar, "hits_closed": hits_closed,
+            "hits_open": hits_open, "buttons": buttons, "hits_after_close": g.hit_count()})
     });
-    r.partial(3471, || {
-        let g = one("guppy");
-        json!({"choices": g.t.feed_options()})
+    r.run(3471, || {
+        let mut g = one("guppy");
+        g.step(&[VtInput::Bar(VtButton::Feed)]);
+        json!({"choices": g.t.feed_options(), "hits": g.hit_count()})
     });
     for i in 0..4 {
         r.partial(3472 + i as u32, move || {
@@ -265,13 +288,13 @@ pub fn register(r: &mut Reg) {
         let fd = &g.s.board.foods[0];
         json!({"pellets": g.s.board.foods.len(), "x": fd.x, "y": fd.y, "nutrition": fd.level, "special": g.s.foods.len()})
     });
-    r.partial(3488, || {
+    r.run(3488, || {
         let mut t = tank();
         add_fish(&mut t, "guppy");
         t.upgrades.food_upgrade = true;
         let mut g = Rig::open(t);
         g.frozen(&[VtInput::Click { x: 300, y: 200 }]);
-        json!({"nutrition": g.s.board.foods[0].level})
+        json!({"nutrition": g.s.board.foods[0].level, "food_quality": g.s.board.food_level})
     });
     r.run(3489, || {
         let mut g = one("guppy");
@@ -350,7 +373,9 @@ pub fn register(r: &mut Reg) {
         }
         let mut g = Rig::open(t);
         let twins = |g: &Rig| g.t.fish.iter().filter(|f| g.s.body(f.id).is_some()).count();
+        // `pet_layer_children` (the view's pet layer node) is Godot-only.
         let mut out = json!({"board_mode": if g.s.board.virtual_mode { "virtual" } else { "adventure" }, "food_capacity": g.s.board.max_food,
+            "weapon": g.s.board.laser, "wave_timer": g.s.board.wave_countdown,
             "twins": twins(&g), "board_fish": g.board_fish()});
         g.step(&[VtInput::Bar(VtButton::Fish)]);
         g.step(&[VtInput::FishSelect(7), VtInput::FishSell]);

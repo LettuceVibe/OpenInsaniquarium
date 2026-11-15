@@ -61,9 +61,9 @@ fn fish_screen(t: VirtualTank, shells: i32) -> Rig {
 
 pub fn register(r: &mut Reg) {
     // --- fish screen ---
-    r.partial(3588, || {
+    r.run(3588, || {
         let g = fish_screen(three(), super::SHELLS);
-        json!({"selected": g.sel_fish()})
+        json!({"selected": g.sel_fish(), "buttons": g.buttons(), "clickable": g.hit_count(), "size": Rig::size()})
     });
     r.run(3589, || {
         let mut g = fish_screen(three(), super::SHELLS);
@@ -74,14 +74,16 @@ pub fn register(r: &mut Reg) {
         g.step(&[VtInput::FishSelect(1)]);
         json!({"after_slot_2": a, "after_empty_slot_7": b, "after_slot_1": g.sel_fish()})
     });
-    r.partial(3590, || {
+    r.run(3590, || {
         let mut g = fish_screen(three(), super::SHELLS);
         g.step(&[VtInput::FishHide]);
+        let a = json!([g.t.fish[0].hidden, g.buttons()[1]]);
         g.step(&[VtInput::FishReturn]);
         g.step(&[VtInput::Bar(VtButton::Fish)]);
         g.step(&[VtInput::FishHide]);
         assert!(!g.t.fish[0].hidden, "shown again");
-        json!({"others_hidden": [g.t.fish[1].hidden, g.t.fish[2].hidden]})
+        json!({"others_hidden": [g.t.fish[1].hidden, g.t.fish[2].hidden], "after_hide": a,
+            "after_show": [g.t.fish[0].hidden, g.buttons()[1]]})
     });
     r.run(3591, || {
         let mut t = three();
@@ -137,24 +139,23 @@ pub fn register(r: &mut Reg) {
         g.step(&[VtInput::DialogOk]);
         json!({"shells": g.shells, "fish": g.t.fish.len(), "selected_after": g.sel_fish()})
     });
-    r.partial(3600, || {
+    r.run(3600, || {
         let mut g = fish_screen(three(), super::SHELLS);
         g.step(&[VtInput::FishReturn]);
-        json!({"screen": view_name(g.s.view)})
+        json!({"screen": view_name(g.s.view), "size": Rig::size()})
     });
     r.skip(3601, Skip::AppLevel, "fish screen drawing");
     // --- pets screen ---
-    // The button list and hit count are app layout; "clickable" here is what the sim
-    // accepts a click on: Return plus every earned pet's bubble.
-    r.partial(3602, || {
+    // The button list and hit count are the app's layout (`vt_layout.rs`).
+    r.run(3602, || {
         let mut t = tank();
         add_fish(&mut t, "guppy");
         let mut g = Rig::open(t);
         g.step(&[VtInput::Bar(VtButton::Pets)]);
-        let clickable = 1 + (0..PET_COUNT as i32).filter(|&id| g.s.owns_pet(id)).count();
+        let (clickable, buttons) = (g.hit_count(), g.buttons());
         let limit = g.s.pet_limit;
         g.step(&[VtInput::PetsReturn]);
-        json!({"clickable": clickable, "limit": limit, "after_return": view_name(g.s.view)})
+        json!({"clickable": clickable, "buttons": buttons, "limit": limit, "after_return": view_name(g.s.view)})
     });
     r.skip(3603, Skip::RemasterOnly, "counts the tank-6 pets (29 earned) and reads the app's bubble positions");
     r.skip(3604, Skip::RemasterOnly, "the last click puts tank-6 Momo (id 24) in the tank; tank-6 pets aren't ported");
@@ -188,23 +189,23 @@ pub fn register(r: &mut Reg) {
             json!({"initial": s0, "after_click": s1, "after_second_click": c.get(&g.t), "enabled": c.enabled(&g.t)})
         });
     }
-    // The hit count is app layout.
     for (n, i) in [(3613, 1), (3614, 2)] {
-        r.partial(n, move || {
+        r.run(n, move || {
             let mut g = setup_screen(false);
             g.step(&[VtInput::SetupCheck(i)]);
             let c = SETUP_CHECKS[i];
-            json!({"value": c.get(&g.t), "enabled": c.enabled(&g.t)})
+            json!({"value": c.get(&g.t), "enabled": c.enabled(&g.t), "clickable": g.hit_count()})
         });
     }
-    // The button list and hit count are app layout.
-    r.partial(3615, || {
+    r.run(3615, || {
         let mut g = setup_screen(true);
+        let (buttons, clickable) = (g.buttons(), g.hit_count());
         let s0 = g.t.settings.screensaver;
         g.step(&[VtInput::SetupScreensaver]);
         let s1 = g.t.settings.screensaver;
         g.step(&[VtInput::SetupScreensaver]);
-        json!({"initial": s0, "after_click": s1, "after_second_click": g.t.settings.screensaver})
+        json!({"initial": s0, "after_click": s1, "after_second_click": g.t.settings.screensaver,
+            "buttons": buttons, "clickable": clickable})
     });
     r.run(3616, || {
         let mut t = tank();
@@ -304,8 +305,21 @@ pub fn register(r: &mut Reg) {
         Skip::AppLevel,
         "sprite choice, colour layers, text wrapping and draw helpers are in vt_scene.rs",
     );
+    // The art the app draws for each backdrop, by the remaster's sheet name for the
+    // same picture (the remaster renames the original's aquarium3-5).
     for (id, name) in BACKDROP_NAMES.into_iter().enumerate() {
-        r.partial(3649 + id as u32, move || json!({"name": name}));
+        r.run(3649 + id as u32, move || {
+            let art = match super::vt_layout::vt_backdrop_images(id as i32).0 {
+                "IMAGE_AQUARIUM1" => "aquarium1",
+                "IMAGE_AQUARIUM2" => "aquarium2",
+                "IMAGE_AQUARIUM3" => "aquarium_castle",
+                "IMAGE_AQUARIUM4" => "aquarium3",
+                "IMAGE_AQUARIUM5" => "aquarium4",
+                "IMAGE_AQUARIUM6" => "aquarium6",
+                other => other,
+            };
+            json!({"name": name, "art": art})
+        });
     }
     r.skip(
         3655,

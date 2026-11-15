@@ -42,6 +42,7 @@ fn player_dialogs_draw() {
             body,
             labels,
             hot: None,
+            frame: None,
         },
     };
     let list = UserDialog::list(&r);

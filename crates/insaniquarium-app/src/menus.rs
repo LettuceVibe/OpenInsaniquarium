@@ -116,6 +116,10 @@ pub enum Layer {
         body: String,
         labels: Vec<String>,
         hot: Option<(usize, Btn)>,
+        /// The Virtual Tank's own panel and button rects (screen), from
+        /// `vt_layout::dialog_frame`; `None` lays it out like the board
+        /// dialogs.
+        frame: Option<(Rect, Vec<Rect>)>,
     },
     /// The speech bubble's welcome with the player's name and the "If this
     /// is not you, click here." link (remaster main menu; Deluxe draws the
@@ -361,6 +365,21 @@ impl MenuArt {
                 body,
                 labels,
                 hot,
+                frame: Some(((px, py, w, h), rects)),
+            } => {
+                let mut out = self.panel(img, *w, *h, header, body)?;
+                for (k, (&(x, y, bw, bh), l)) in rects.iter().zip(labels).enumerate() {
+                    let s = hot.filter(|h| h.0 == k).map_or(Btn::Up, |h| h.1);
+                    self.button(img, &mut out, (x - px, y - py, bw, bh), l, s)?;
+                }
+                (out, (*px, *py))
+            }
+            Layer::VtDialog {
+                header,
+                body,
+                labels,
+                hot,
+                frame: None,
             } => {
                 let im = if let [a, b] = &labels[..] {
                     self.two_button_dialog(img, header, body, [a.as_str(), b.as_str()], *hot)?
@@ -1099,15 +1118,7 @@ pub fn store_text(
     match d {
         StoreDialog::Offer => {
             let n = p.bonus_purchases;
-            let name = match Offer::for_purchase(n) {
-                Offer::Pet(20) => "Brinkley",
-                Offer::Pet(21) => "Nostradamus",
-                Offer::Pet(22) => "Stanley",
-                Offer::Pet(_) => "Walter",
-                Offer::Upgrade(4) => "4 Pet Limit",
-                Offer::Upgrade(_) => "7 Pet Virtual Tank Limit",
-                Offer::None => "",
-            };
+            let name = Offer::for_purchase(n).name();
             (
                 header,
                 format!(

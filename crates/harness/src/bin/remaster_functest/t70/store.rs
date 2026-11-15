@@ -92,7 +92,7 @@ pub fn layout_json(s: &Stock) -> Value {
 
 fn brief_layout(s: &Stock) -> Value {
     let b: Vec<Value> = s.slots.iter().map(brief).collect();
-    json!({"left": b[0..3], "top": b[3..7], "backdrop": b[7], "digest": digest(&layout_json(s))})
+    json!({"left": b[0..3], "top": b[3..7], "backdrop": b[7], "digest": digest(&layout_json(s)), "draws": s.draws})
 }
 
 const NONE: Upgrades = Upgrades {
@@ -234,8 +234,7 @@ pub fn register(r: &mut Reg) {
 
     // --- daily layout ---
     for day in 0..20 {
-        // `draws` (VS last_draws) is not observable: build owns its generator.
-        r.partial(2641 + day as u32, move || {
+        r.run(2641 + day as u32, move || {
             brief_layout(&vt_store::build(day, 12345, &NONE, &[0], &[]))
         });
     }
@@ -301,8 +300,9 @@ pub fn register(r: &mut Reg) {
             }
         }))
     });
-    r.partial(2672, || {
-        json!({"offers": (1..9).map(|d| brief(&vt_store::build(d, 4242, &NONE, &[0, 1, 2, 3, 4, 5], &[]).slots[7])).collect::<Vec<_>>()})
+    r.run(2672, || {
+        let stocks: Vec<Stock> = (1..9).map(|d| vt_store::build(d, 4242, &NONE, &[0, 1, 2, 3, 4, 5], &[])).collect();
+        json!({"offers": stocks.iter().map(|s| brief(&s.slots[7])).collect::<Vec<_>>(), "draws": stocks.iter().map(|s| s.draws).collect::<Vec<_>>()})
     });
     r.run(2673, || {
         let (mut cats, mut prices) = (Vec::new(), Vec::new());

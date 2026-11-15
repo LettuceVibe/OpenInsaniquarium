@@ -10,6 +10,12 @@ mod screens;
 mod store;
 mod tank;
 
+/// The app's Virtual Tank layout (hit boxes, buttons, dialog panels), shared with
+/// `insaniquarium-app`.
+#[path = "../../../../insaniquarium-app/src/vt_layout.rs"]
+#[allow(dead_code)]
+pub mod vt_layout;
+
 use crate::reg::Reg;
 use insaniquarium_sim::virtual_screen::{
     VirtualScreen, VtButton, VtDialog, VtInput, VtOut, VtView,
@@ -119,6 +125,37 @@ impl Rig {
         usize::from(self.s.dialog.is_some())
     }
 
+    /// The view's clickable spots (`hit_count`: the remaster's `_ui` buttons).
+    pub fn hit_count(&self) -> usize {
+        vt_layout::hits(&self.s, &self.t).len()
+    }
+
+    /// The view's labelled buttons as `"text@x,y wxh"` (the rig's `buttons()`).
+    pub fn buttons(&self) -> Vec<String> {
+        vt_layout::buttons(&self.s, &self.t)
+            .iter()
+            .map(|b| {
+                let (x, y, w, h) = b.rect;
+                format!("{}@{x},{y} {w}x{h}", b.text)
+            })
+            .collect()
+    }
+
+    /// The open dialog's panel size and button labels (`dlg_info`'s `size`, `buttons`).
+    pub fn dlg_frame(&self) -> Value {
+        let Some(d) = &self.s.dialog else {
+            return json!({});
+        };
+        let ((_, _, w, h), b) = vt_layout::dialog_frame(d);
+        json!({"size": [f64::from(w), f64::from(h)], "buttons": b.iter().map(|(l, _)| *l).collect::<Vec<_>>()})
+    }
+
+    /// The view's size (the 640×480 frame the app lays it out in).
+    pub fn size() -> Value {
+        let (w, h) = vt_layout::SCREEN_SIZE;
+        json!([f64::from(w), f64::from(h)])
+    }
+
     /// Every body on the board (owned fish and feeders).
     pub fn board_fish(&self) -> usize {
         let b = &self.s.board;
@@ -137,30 +174,21 @@ impl Rig {
         self.s.stock.as_ref().expect("store open").slots[slot].clone()
     }
 
-    /// (title, body) of the open dialog: titles are the app's names for the dialog
-    /// kinds (`vt_scene.rs`), bodies the sim's store texts.
+    /// (title, body) of the open dialog: titles are the app's (`vt_layout.rs`), bodies
+    /// the sim's store texts.
     pub fn dlg_info(&self) -> (String, String) {
         let Some(d) = &self.s.dialog else {
             return (String::new(), String::new());
         };
         let off = |s: usize| self.s.stock.as_ref().and_then(|st| st.slots.get(s));
-        match d {
-            VtDialog::Welcome => ("WELCOME TO VIRTUAL TANK!".into(), String::new()),
-            VtDialog::NotEnoughShells(s) => (
-                "Not Enough Shells".into(),
-                off(*s).map(vt_store::not_enough).unwrap_or_default(),
-            ),
-            VtDialog::TankFull => (
-                "Fishtank is Full".into(),
-                vt_store::tank_full(self.t.upgrades.bubbulator).into(),
-            ),
-            VtDialog::ConfirmBuy(s) => (
-                "Confirm Purchase".into(),
-                off(*s).map(vt_store::confirm).unwrap_or_default(),
-            ),
-            VtDialog::SellFish(_) => ("Sell Fish?".into(), String::new()),
-            VtDialog::NameFish(_) => ("Name Your Fish".into(), vt_store::NAME_PROMPT.into()),
-        }
+        let body = match d {
+            VtDialog::Welcome | VtDialog::SellFish(_) => String::new(),
+            VtDialog::NotEnoughShells(s) => off(*s).map(vt_store::not_enough).unwrap_or_default(),
+            VtDialog::TankFull => vt_store::tank_full(self.t.upgrades.bubbulator).into(),
+            VtDialog::ConfirmBuy(s) => off(*s).map(vt_store::confirm).unwrap_or_default(),
+            VtDialog::NameFish(_) => vt_store::NAME_PROMPT.into(),
+        };
+        (vt_layout::dialog_title(d).into(), body)
     }
 }
 

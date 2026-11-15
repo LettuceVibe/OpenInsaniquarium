@@ -192,6 +192,9 @@ impl Offer {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Stock {
     pub slots: Vec<Offer>,
+    /// How many numbers the build drew from its generator (`VS
+    /// last_draws`).
+    pub draws: u32,
 }
 
 /// `VS schedule(i)`: the feature category of the day's second top slot.
@@ -523,7 +526,14 @@ pub fn build(
     let mut slots = left;
     slots.extend(top);
     slots.push(secondary);
-    Stock { slots }
+    // Count the draws by replaying a fresh generator up to this one.
+    let mut f = MtRand::new(seed);
+    let mut draws = 0;
+    while f != *r {
+        next(&mut f);
+        draws += 1;
+    }
+    Stock { slots, draws }
 }
 
 /// "Thanks for shopping at the Fish Emporium!" and how long it shows.

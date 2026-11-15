@@ -34,11 +34,13 @@ impl Shot {
             && let Some(d) = &v.dialog
         {
             let (header, body, labels) = vt_scene::dialog_text(d, v, &game.virtual_tank);
+            let (panel, buttons) = vt_scene::dialog_frame(d);
             let l = Layer::VtDialog {
                 header,
                 body,
                 labels,
                 hot: None,
+                frame: Some((panel, buttons.iter().map(|&(_, r)| r).collect())),
             };
             let (image, (x, y)) = self.menus.layer(&self.images, &l).expect("dialog layer");
             frame.texts.push(Text {

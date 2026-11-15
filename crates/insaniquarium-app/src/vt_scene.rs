@@ -14,125 +14,24 @@ use super::*;
 
 use insaniquarium_sim::profile::PET_COUNT;
 use insaniquarium_sim::virtual_screen::{
-    FISH_SLOTS, HINT, POPUP_TICKS, PetCard, SETUP_CHECKS, SetupSpot, VirtualScreen, VtButton,
-    VtDialog, VtInput, VtView,
+    FISH_SLOTS, HINT, POPUP_TICKS, PetCard, SETUP_CHECKS, VirtualScreen, VtButton,
+    VtDialog, VtView,
 };
 use insaniquarium_sim::virtual_tank::{Species, VirtualTank, VtFish, purchase_date};
 use insaniquarium_sim::vt_bio;
 use insaniquarium_sim::vt_store::{self, OfferKind, Upgrade};
 
-// -- Layout ------------------------------------------------------------------
+// -- Layout (shared with the functest harness: `vt_layout.rs`) -----------------
 
-/// Menubar bay `i` (STORE … BACK): the Adventure shop's button spots 1–6
-/// (`shop::BUTTON_X`). remaster: the remaster's bays centre at
-/// `BAY_X = [99.7, 173.6, …]` on its own bar art; these are the original
-/// bar's button holes, within a few pixels of them.
-pub fn bay_rect(i: usize) -> Rect {
-    (BUTTON_X[i + 1], BUTTON_Y, 58, 60)
-}
-
-/// The feed bar (`VV 990–1006`): strip, option `i` of `n`, Close.
-const FEED_STRIP: Rect = (0, 68, 640, 46);
-pub const FEED_CLOSE: Rect = (536, 77, 94, 28);
-pub fn feed_option_rect(n: usize, i: usize) -> Rect {
-    (300 - 28 * n as i32 + 56 * i as i32, 69, 52, 40)
-}
-
-/// Store (`VV _draw_store` 1365–1413, hit rects 1417–1424).
-const PLATE_LEFT: [(i32, i32); 3] = [(7, 7), (7, 144), (7, 284)];
-const PLATE_TOP: [(i32, i32); 4] = [(187, 35), (296, 35), (408, 35), (520, 35)];
-const PLATE_RIGHT: (i32, i32) = (486, 332);
-const LEFT_ITEMS: [(i32, i32); 3] = [(62, 65), (62, 197), (62, 345)];
-const TOP_X: [i32; 4] = [241, 347, 463, 567];
-const TOP_Y: i32 = 93;
-const RIGHT_ITEM: (i32, i32) = (547, 372);
-const LEFT_PRICE_Y: [i32; 3] = [127, 264, 403];
-pub const STORE_BACK: Rect = (10, 443, 100, 28);
-
-/// Store slot `s`'s hit rect.
-pub fn store_slot_rect(s: usize) -> Rect {
-    match s {
-        0..=2 => (LEFT_ITEMS[s].0 - 40, LEFT_ITEMS[s].1 - 40, 80, 100),
-        3..=6 => (TOP_X[s - 3] - 50, 61, 100, 120),
-        _ => (500, 338, 110, 110),
-    }
-}
-
-/// The store slot under (x, y).
-pub fn store_slot_at(x: i32, y: i32) -> Option<usize> {
-    (0..vt_store::SLOTS).find(|&s| inside(store_slot_rect(s), (x, y)))
-}
-
-/// Fish setup (`VV 505–562`, 1706–1740).
-const SLOT_X: [i32; 4] = [68, 163, 469, 564];
-const SLOT_Y: [i32; 5] = [81, 164, 247, 331, 414];
-const FISH_CARD: Rect = (224, 51, 192, 334);
-pub const FISH_HIDE: Rect = (226, 390, 64, 28);
-pub const FISH_RENAME: Rect = (290, 390, 72, 28);
-/// The Rename line edit (`VV _begin_rename`).
-const RENAME_EDIT: Rect = (232, 133, 180, 28);
-pub const FISH_SELL: Rect = (362, 390, 54, 28);
-pub const FISH_HIDE_ALL: Rect = (502, 6, 100, 28);
-pub const FISH_RETURN: Rect = (226, 431, 190, 28);
-
-/// Fish-screen slot `i`'s centre: column `i%2 (+2 from 10)`, row `(i%10)/2`.
-pub fn fish_slot_centre(i: usize) -> (i32, i32) {
-    let col = i % 2 + if i >= 10 { 2 } else { 0 };
-    (SLOT_X[col], SLOT_Y[(i % 10) / 2])
-}
-
-/// Pets screen (`VV _pet_slot`, `_pet_slot_of`, `_build_pets`): pets 0–19
-/// in the fish screen's four columns, five a column; 20–23 in two pairs
-/// under the card. (The remaster's tank-6 pets 24+ aren't ported.)
-pub fn pet_slot_centre(id: usize) -> (i32, i32) {
-    if id < 20 {
-        (SLOT_X[id / 5], SLOT_Y[id % 5])
-    } else {
-        ([266, 361][id % 2], SLOT_Y[3 + (id - 20) / 2])
-    }
-}
-
-const PET_CARD: Rect = (222, 52, 193, 192);
-pub const PETS_RETURN: Rect = (226, 246, 190, 30);
-
-/// The pet bubble under (x, y) (an 86-px square on its centre).
-pub fn pet_at(x: i32, y: i32) -> Option<i32> {
-    (0..PET_COUNT)
-        .find(|&i| {
-            let (cx, cy) = pet_slot_centre(i);
-            inside((cx - 43, cy - 43, 86, 86), (x, y))
-        })
-        .map(|i| i as i32)
-}
-
-/// Tank Setup (`VV _build_setup`, `_draw_setup`).
-const CHECK_Y: [i32; 5] = [159, 204, 249, 294, 344];
-pub const SETUP_SCREENSAVER: Rect = (78, 322, 180, 28);
-pub const SETUP_PREV: Rect = (72, 275, 64, 28);
-pub const SETUP_SELL: Rect = (136, 275, 66, 28);
-pub const SETUP_NEXT: Rect = (202, 275, 64, 28);
-pub const SETUP_RETURN: Rect = (224, 420, 180, 30);
-
-fn check_rect(i: usize) -> Rect {
-    (335, CHECK_Y[i] - 18, 280, 36)
-}
-
-/// What the pointer is over on Tank Setup (`VV _setup_help`'s order).
-pub fn setup_spot_at(x: i32, y: i32) -> Option<SetupSpot> {
-    let p = (x, y);
-    if let Some(i) = (0..5).find(|&i| inside(check_rect(i), p)) {
-        return Some(SetupSpot::Check(i));
-    }
-    [
-        (SETUP_SCREENSAVER, SetupSpot::Screensaver),
-        (SETUP_SELL, SetupSpot::Sell),
-        (SETUP_PREV, SetupSpot::Prev),
-        (SETUP_NEXT, SetupSpot::Next),
-    ]
-    .into_iter()
-    .find(|(r, _)| inside(*r, p))
-    .map(|(_, s)| s)
-}
+pub use crate::vt_layout::{
+    CHECK_Y, FEED_CLOSE, FEED_STRIP, FISH_CARD, FISH_HIDE, FISH_HIDE_ALL, FISH_RENAME,
+    FISH_RETURN, FISH_SELL, LEFT_ITEMS, LEFT_PRICE_Y, PET_CARD, PETS_RETURN, PLATE_LEFT,
+    PLATE_RIGHT, PLATE_TOP, RENAME_EDIT, RIGHT_ITEM, SETUP_NEXT, SETUP_PREV, SETUP_RETURN,
+    SETUP_SCREENSAVER, SETUP_SELL, STORE_BACK, TOP_X, TOP_Y, bay_rect, button_at, buttons,
+    check_rect, dialog_frame, dialog_title, feed_option_rect, fish_slot_centre, fish_slot_rect,
+    hits, inside, pet_at, pet_slot_centre, setup_spot_at, store_slot_at, store_slot_rect,
+    vt_backdrop_images,
+};
 
 /// Pet names by profile id (short UI labels; `GD PET_NAMES`).
 const PET_NAMES: [&str; PET_COUNT] = [
@@ -193,148 +92,38 @@ pub(crate) fn pet_scl(id: i32) -> Option<&'static str> {
     usize::try_from(id).ok().and_then(|i| SCL.get(i)).copied()
 }
 
-fn fish_slot_rect(i: usize) -> Rect {
-    let (cx, cy) = fish_slot_centre(i);
-    (cx - 43, cy - 43, 86, 86)
-}
-
-fn inside((x, y, w, h): Rect, (px, py): (i32, i32)) -> bool {
-    (x..x + w).contains(&px) && (y..y + h).contains(&py)
-}
-
-/// The button a release at (x, y) lands on, as an input (dialogs aside:
-/// the app hit-tests those against the menus layer). `None` off buttons.
-pub fn button_at(v: &VirtualScreen, tank: &VirtualTank, x: i32, y: i32) -> Option<VtInput> {
-    let p = (x, y);
-    match v.view {
-        VtView::Tank => {
-            if let Some(i) = (0..6).find(|&i| inside(bay_rect(i), p)) {
-                let b = VtButton::ALL[i];
-                return b.enabled().then_some(VtInput::Bar(b));
-            }
-            // The original bar's painted "Menu" box leaves the tank too.
-            if inside(crate::menus::TANK_MENU_BUTTON, p) {
-                return Some(VtInput::Bar(VtButton::Back));
-            }
-            if v.feed_bar {
-                if inside(FEED_CLOSE, p) {
-                    return Some(VtInput::FeedClose);
-                }
-                let opts = tank.feed_bar_options();
-                for (i, &o) in opts.iter().enumerate() {
-                    if inside(feed_option_rect(opts.len(), i), p) {
-                        return Some(VtInput::Feed(o));
-                    }
-                }
-            }
-            None
-        }
-        VtView::Store => {
-            if inside(STORE_BACK, p) {
-                Some(VtInput::StoreBack)
-            } else {
-                store_slot_at(x, y).map(VtInput::StoreBuy)
-            }
-        }
-        VtView::Fish => {
-            if let Some(i) = (0..FISH_SLOTS).find(|&i| inside(fish_slot_rect(i), p)) {
-                return Some(VtInput::FishSelect(i));
-            }
-            let has = !tank.fish.is_empty();
-            [
-                (FISH_HIDE, VtInput::FishHide, has),
-                (FISH_RENAME, VtInput::FishRename, has),
-                (FISH_SELL, VtInput::FishSell, has),
-                (FISH_HIDE_ALL, VtInput::FishHideAll, true),
-                (FISH_RETURN, VtInput::FishReturn, true),
-            ]
-            .into_iter()
-            .find(|(r, _, ok)| *ok && inside(*r, p))
-            .map(|(_, i, _)| i)
-        }
-        VtView::Pets => {
-            if inside(PETS_RETURN, p) {
-                return Some(VtInput::PetsReturn);
-            }
-            pet_at(x, y)
-                .filter(|&id| v.owns_pet(id))
-                .map(VtInput::PetToggle)
-        }
-        VtView::Setup => {
-            if let Some(i) = (0..5).find(|&i| inside(check_rect(i), p)) {
-                return SETUP_CHECKS[i]
-                    .enabled(tank)
-                    .then_some(VtInput::SetupCheck(i));
-            }
-            [
-                (SETUP_SCREENSAVER, VtInput::SetupScreensaver),
-                (SETUP_PREV, VtInput::SetupPrev),
-                (SETUP_SELL, VtInput::SetupSell),
-                (SETUP_NEXT, VtInput::SetupNext),
-                (SETUP_RETURN, VtInput::SetupReturn),
-            ]
-            .into_iter()
-            .find(|(r, _)| inside(*r, p))
-            .map(|(_, i)| i)
-        }
-    }
-}
-
 /// The text edit's line with its caret.
 fn edit_line(text: &str) -> String {
     format!("{text}_")
 }
 
 /// A dialog's header, body and button labels (`ST` texts, `VV 450–480`,
-/// `VV 532`).
+/// `VV 532`); the title, labels and panel are [`dialog_frame`]'s.
 pub fn dialog_text(
     d: &VtDialog,
     v: &VirtualScreen,
     tank: &VirtualTank,
 ) -> (String, String, Vec<String>) {
     let offer = |s: usize| v.stock.as_ref().and_then(|st| st.slots.get(s));
-    let ok = vec!["OK".to_string()];
-    match d {
-        VtDialog::Welcome => (
-            "WELCOME TO VIRTUAL TANK!".into(),
-            "Customize your very own virtual aquarium!\n\nBuy all sorts of fish in the Store.  Virtual fish never die, but try to take good care of them.\n\nUse shells to buy fish -- you can earn shells in every game mode!\n\nMake Virtual Tank your screensaver!  Click on the Tank button to set it up."
-                .into(),
-            ok,
-        ),
-        VtDialog::NotEnoughShells(s) => (
-            "Not Enough Shells".into(),
-            offer(*s).map(vt_store::not_enough).unwrap_or_default(),
-            ok,
-        ),
-        VtDialog::TankFull => (
-            "Fishtank is Full".into(),
-            vt_store::tank_full(tank.upgrades.bubbulator).into(),
-            ok,
-        ),
-        VtDialog::NameFish(_) => (
-            "Name Your Fish".into(),
-            // The line edit is drawn as a text line with a caret.
-            format!("{}\n\n{}", vt_store::NAME_PROMPT, edit_line(&v.text)),
-            vec!["OK".into(), "CANCEL".into()],
-        ),
-        VtDialog::ConfirmBuy(s) => (
-            "Confirm Purchase".into(),
-            offer(*s).map(vt_store::confirm).unwrap_or_default(),
-            vec!["BUY".into(), "CANCEL".into()],
-        ),
+    let body = match d {
+        VtDialog::Welcome => "Customize your very own virtual aquarium!\n\nBuy all sorts of fish in the Store.  Virtual fish never die, but try to take good care of them.\n\nUse shells to buy fish -- you can earn shells in every game mode!\n\nMake Virtual Tank your screensaver!  Click on the Tank button to set it up."
+            .into(),
+        VtDialog::NotEnoughShells(s) => offer(*s).map(vt_store::not_enough).unwrap_or_default(),
+        VtDialog::TankFull => vt_store::tank_full(tank.upgrades.bubbulator).into(),
+        // The line edit is drawn as a text line with a caret.
+        VtDialog::NameFish(_) => format!("{}\n\n{}", vt_store::NAME_PROMPT, edit_line(&v.text)),
+        VtDialog::ConfirmBuy(s) => offer(*s).map(vt_store::confirm).unwrap_or_default(),
         VtDialog::SellFish(id) => {
             let note = if tank.fish(*id).is_some_and(|f| f.species == Species::Breeder) {
                 "\n\nNote that selling the mama fish will not sell her baby fish."
             } else {
                 ""
             };
-            (
-                "Sell Fish?".into(),
-                format!("Are you sure you want to sell your fish?{note}"),
-                vec!["YES".into(), "NO".into()],
-            )
+            format!("Are you sure you want to sell your fish?{note}")
         }
-    }
+    };
+    let labels = dialog_frame(d).1.iter().map(|(l, _)| l.to_string()).collect();
+    (dialog_title(d).into(), body, labels)
 }
 
 // -- Text and composite images -----------------------------------------------
@@ -557,7 +346,7 @@ fn overlay(
                 if p.age < POPUP_TICKS {
                     labels.push(label(
                         RoundFont::J12,
-                        format!("+{}", p.shells),
+                        p.reason.map_or_else(|| format!("+{}", p.shells), str::to_string),
                         (p.x, p.y - 12 - rise),
                         H::Left,
                         V::Top,
@@ -615,6 +404,21 @@ fn overlay(
                 [255, 242, 204],
                 2.1,
             ));
+            // A refused purchase's reason, rising (`VV _draw_store` 1410).
+            for p in v.popups.iter().filter(|p| p.age < POPUP_TICKS) {
+                if let Some(r) = p.reason {
+                    let rise = p.age * 30 * 28 / 1000;
+                    labels.push(label(
+                        RoundFont::J12,
+                        r.to_string(),
+                        (p.x, p.y - 12 - rise),
+                        H::Left,
+                        V::Top,
+                        [255, 240, 120],
+                        2.2,
+                    ));
+                }
+            }
             button(
                 STORE_BACK,
                 "Back",
@@ -793,45 +597,9 @@ fn overlay(
                     ));
                 }
             }
-            let has = !tank.fish.is_empty();
-            let hidden = tank.fish.get(v.selected).is_some_and(|f| f.hidden);
-            button(
-                FISH_HIDE,
-                if hidden { "Show" } else { "Hide" },
-                cursor,
-                has,
-                1.0,
-                &mut pics,
-                &mut labels,
-            );
-            button(
-                FISH_RENAME,
-                "Rename",
-                cursor,
-                has,
-                1.0,
-                &mut pics,
-                &mut labels,
-            );
-            button(FISH_SELL, "Sell", cursor, has, 1.0, &mut pics, &mut labels);
-            button(
-                FISH_HIDE_ALL,
-                "Hide All",
-                cursor,
-                true,
-                1.0,
-                &mut pics,
-                &mut labels,
-            );
-            button(
-                FISH_RETURN,
-                "Return to Tank",
-                cursor,
-                true,
-                1.0,
-                &mut pics,
-                &mut labels,
-            );
+            for b in buttons(v, tank) {
+                button(b.rect, b.text, cursor, true, 1.0, &mut pics, &mut labels);
+            }
         }
         VtView::Pets => pets_overlay(v, tank, cursor, &mut pics, &mut labels),
         VtView::Setup => setup_overlay(v, tank, cursor, help, &mut pics, &mut labels),
@@ -974,7 +742,6 @@ fn setup_overlay(
     pics: &mut Vec<Placed>,
     labels: &mut Vec<Label>,
 ) {
-    let _ = v;
     copper("Tank Setup", pics, labels);
     // The help line, each paragraph wrapped to ~520 px, centred on y 68.
     let lines: Vec<String> = help.split('\n').flat_map(|p| wrap_tiny(p, 84)).collect();
@@ -1067,14 +834,8 @@ fn setup_overlay(
             ));
         }
     }
-    for (r, t) in [
-        (SETUP_PREV, "Prev"),
-        (SETUP_SELL, "Sell"),
-        (SETUP_NEXT, "Next"),
-        (SETUP_SCREENSAVER, "Screensaver..."),
-        (SETUP_RETURN, "Return to Tank"),
-    ] {
-        button(r, t, cursor, true, 1.0, pics, labels);
+    for b in buttons(v, tank) {
+        button(b.rect, b.text, cursor, true, 1.0, pics, labels);
     }
 }
 
@@ -1205,18 +966,6 @@ pub(super) fn frame(
 }
 
 // -- Fish art ----------------------------------------------------------------
-
-/// The VT backdrop id's aquarium and mask (spec §4.8).
-pub fn vt_backdrop_images(id: i32) -> (&'static str, &'static str) {
-    match id {
-        1 => ("IMAGE_AQUARIUM2", "IMAGE_TANKMASK2"),
-        2 => ("IMAGE_AQUARIUM3", "IMAGE_TANKMASK3"),
-        3 => ("IMAGE_AQUARIUM4", "IMAGE_TANKMASK4"),
-        4 => ("IMAGE_AQUARIUM5", "IMAGE_TANKMASK5"),
-        5 => ("IMAGE_AQUARIUM6", "IMAGE_TANKMASK6"),
-        _ => ("IMAGE_AQUARIUM1", "IMAGE_TANKMASK1"),
-    }
-}
 
 fn rgb(c: u32) -> [u8; 3] {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8]
@@ -1756,5 +1505,13 @@ fn setup_cels(tank: &VirtualTank, cels: &mut Vec<Cel>) {
             cel = cel.alpha(140);
         }
         cels.push(cel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn layout_menu_box_is_the_bars() {
+        assert_eq!(crate::vt_layout::MENU_BOX, crate::menus::TANK_MENU_BUTTON);
     }
 }

@@ -22,7 +22,7 @@ use crate::profile::PET_COUNT;
 use crate::sound::{Played, Sound};
 use crate::starcatcher::Starcatcher;
 use crate::virtual_tank::{
-    BuyError, FEEDS_PER_DAY, GodotRng, MAX_FEEDERS, MAX_PELLETS, NAME_MAX, PET_LIMIT, Species,
+    FEEDS_PER_DAY, GodotRng, MAX_FEEDERS, MAX_PELLETS, NAME_MAX, PET_LIMIT, Species,
     VirtualTank, VtFish, clean_name,
 };
 use crate::vt_store::{self, OfferKind, Stock};
@@ -327,6 +327,9 @@ pub struct Popup {
     pub y: i32,
     pub shells: i32,
     pub age: i32,
+    /// A refused purchase's reason, shown instead of "+N" (`VV
+    /// _finish_buy`).
+    pub reason: Option<&'static str>,
 }
 
 /// How long a "+N" shows (1.2 s at 28 ms, `VV` messages).
@@ -386,6 +389,9 @@ impl VirtualScreen {
         board.virtual_mode = true;
         board.max_food = MAX_PELLETS as i32;
         board.wave_kind = 0;
+        // No alien waves, and the weapon at level 2 (`VV _nb_ensure`).
+        board.wave_countdown = 1 << 30;
+        board.laser = 2;
         // The lights are the view's, not the twin board's: the board's own
         // stream starts with the fish spawns (`VV _nb_ensure`).
         for x in &mut board.light_x {
@@ -651,6 +657,11 @@ impl VirtualScreen {
         if self.view == VtView::Store {
             self.hover_ticks += 1;
         }
+        // Floating messages age on every screen (`VV _process`).
+        self.popups.retain_mut(|p| {
+            p.age += 1;
+            p.age < POPUP_TICKS
+        });
         // Sub-screens and dialogs pause the tank (`VV 779`).
         if self.view != VtView::Tank || self.dialog.is_some() {
             return out;
@@ -687,10 +698,14 @@ impl VirtualScreen {
                 }
             }
         }
-        // The records follow their bodies.
+        // The records follow their bodies, and take their facing and
+        // animation column (`VV _nb_step`'s `vx`, `frame`).
         for f in &mut tank.fish {
             if let Some((x, y)) = body_of(&self.board, f.id) {
                 (f.x, f.y) = (x, y);
+            }
+            if let Some((vx, frame)) = motion_of(&self.board, f.id) {
+                (f.vx, f.frame) = (vx, frame);
             }
         }
         for e in tank.tick_drops(&mut self.vt_rng) {
@@ -722,10 +737,6 @@ impl VirtualScreen {
                 d.y = (d.y + 0.8).min(SHELL_FLOOR);
                 true
             }
-        });
-        self.popups.retain_mut(|p| {
-            p.age += 1;
-            p.age < POPUP_TICKS
         });
         out
     }
@@ -1087,6 +1098,7 @@ impl VirtualScreen {
                 y: d.y as i32,
                 shells: d.shells,
                 age: 0,
+                reason: None,
             });
             // remaster: picking up a shell is silent in the remaster; the
             // Adventure's collect sound for a shell-sized coin.
@@ -1095,8 +1107,9 @@ impl VirtualScreen {
             return;
         }
         if !tank.fish.is_empty() {
-            let level = i32::from(tank.upgrades.food_upgrade);
-            self.board.vt_drop_pellet(x, y, level, MAX_PELLETS);
+            // The board's food quality follows the upgrade (`VV 848`).
+            self.board.food_level = i32::from(tank.upgrades.food_upgrade);
+            self.board.vt_drop_pellet(x, y, self.board.food_level, MAX_PELLETS);
         }
     }
 
@@ -1150,9 +1163,24 @@ impl VirtualScreen {
         let Some(offer) = self.stock.as_ref().and_then(|s| s.slots.get(slot)).cloned() else {
             return;
         };
-        match tank.buy(&offer, shells, self.day, &mut self.rng) {
+        self.finish_buy(tank, shells, &offer, Some(slot));
+    }
+
+    /// Buy `offer` (`VV _finish_buy`): bought → the slot (if any) sold,
+    /// BUY and the thanks line; refused → buzzer and the model's reason
+    /// floating at (220, 300), no dialog.
+    pub fn finish_buy(
+        &mut self,
+        tank: &mut VirtualTank,
+        shells: &mut i32,
+        offer: &vt_store::Offer,
+        slot: Option<usize>,
+    ) {
+        match tank.buy(offer, shells, self.day, &mut self.rng) {
             Ok(id) => {
-                tank.mark_sold(self.day, slot);
+                if let Some(slot) = slot {
+                    tank.mark_sold(self.day, slot);
+                }
                 if let Some(f) = id.and_then(|id| tank.fish(id)).cloned() {
                     self.spawn(&f);
                 }
@@ -1160,15 +1188,16 @@ impl VirtualScreen {
                 self.thanks = vt_store::THANKS_TICKS;
                 self.dirty = true;
             }
-            Err(BuyError::NotEnoughShells) => {
+            Err(e) => {
                 self.sound(Sound::Buzzer);
-                self.dialog = Some(VtDialog::NotEnoughShells(slot));
+                self.popups.push(Popup {
+                    x: 220,
+                    y: 300,
+                    shells: 0,
+                    age: 0,
+                    reason: Some(e.reason()),
+                });
             }
-            Err(BuyError::TankFull) => {
-                self.sound(Sound::Buzzer);
-                self.dialog = Some(VtDialog::TankFull);
-            }
-            Err(BuyError::AlreadyOwned) => self.sound(Sound::Buzzer),
         }
     }
 
@@ -1206,6 +1235,40 @@ fn body_of(b: &Board, id: u32) -> Option<(i32, i32)> {
                 .iter()
                 .find(|g| g.vt_id == id)
                 .map(|g| (g.widget_x, g.widget_y))
+        })
+}
+
+/// Record `id`'s body's facing (+1 right, −1 left; a turn counts as the
+/// side it turns to) and sprite column.
+fn motion_of(b: &Board, id: u32) -> Option<(f64, i32)> {
+    let side = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
+    b.guppies
+        .iter()
+        .chain(&b.carnivores)
+        .chain(&b.ultravores)
+        .chain(&b.breeders)
+        .chain(&b.beetlemunchers)
+        .find(|f| f.vt_id == id)
+        .map(|f| {
+            // `turn_timer` +20 turns to face left, −20 to face right.
+            let face = match f.turn_timer {
+                t if t > 0 => -1.0,
+                t if t < 0 => 1.0,
+                _ => side(f.facing),
+            };
+            (face, f.cel)
+        })
+        .or_else(|| {
+            b.starcatchers
+                .iter()
+                .find(|s| s.vt_id == id)
+                .map(|s| (side(s.vx), s.cel))
+        })
+        .or_else(|| {
+            b.guppycrunchers
+                .iter()
+                .find(|g| g.vt_id == id)
+                .map(|g| (side(g.vx), g.cel))
         })
 }
 
