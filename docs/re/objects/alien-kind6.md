@@ -31,7 +31,7 @@ The same steps and the same **3 app draws** as kind 1 (ctor 2, shadow 1). The ar
 - Shooting fields (shared defaults): fire timer `+0x1a4 = 0`, fire interval `+0x1a8 = 75`, fire animation `+0x1ac = 0`.
 - Everything else as kind 1: 160×160, eat delay 100, warp 15, `+0x1d4 = 40`, `+0x1d8 = 20`.
 - RNG: the same 2 app draws (`rand()` direction, `rand(10)` wander mode).
-- Virtual Tank only (`app+0x880`): health = `grand() % 100 + 150`, `+0x1a8 = 144`. Not reached in Adventure.
+- `app+0x880` set (once taken for Virtual Tank): health = `grand() % 100 + 150`, `+0x1a8 = 144`. Not reached in Adventure. **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`).
 
 ## 3. `Alien::Update` (`0x004fd560`), kind 6
 

@@ -65,6 +65,8 @@ pub enum Sound {
     EvilLaff,
     /// A mini (alien kind 20) dies (remaster tank 5).
     Explosion4,
+    /// A Virtual Tank guppy is crowned (`0x115`).
+    Crowned,
 }
 
 impl Sound {
@@ -127,6 +129,7 @@ impl Sound {
             Sound::SplashBig => 0x140,
             Sound::EvilLaff => 0x11c,
             Sound::Explosion4 => 0x11f,
+            Sound::Crowned => 0x115,
         }
     }
 
@@ -214,6 +217,7 @@ impl Sound {
             Sound::SplashBig => "SOUND_SPLASHBIG",
             Sound::EvilLaff => "SOUND_EVILLAFF",
             Sound::Explosion4 => "SOUND_EXPLOSION4",
+            Sound::Crowned => "SOUND_CROWNED",
         }
     }
 

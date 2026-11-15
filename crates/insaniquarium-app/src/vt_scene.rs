@@ -225,6 +225,7 @@ fn overlay(
     shells: i32,
     cursor: Option<(i32, i32)>,
     help: &str,
+    mood: &str,
 ) -> (Vec<Placed>, Vec<Label>) {
     let mut pics = Vec::new();
     let mut labels = Vec::new();
@@ -511,7 +512,7 @@ fn overlay(
                     let rows = [
                         ("Purchase Date", purchase_date(f.born)),
                         ("Hometown", f.hometown().to_string()),
-                        ("Mental State", f.mood_label().to_string()),
+                        ("Mental State", mood.to_string()),
                     ];
                     let mut y = 174;
                     for (head, value) in rows {
@@ -929,7 +930,12 @@ pub(super) fn frame(
     images: &GameImages,
 ) -> Frame {
     let help = fonts.vt_texts.help(v.setup_help()).to_string();
-    let (pics, labels) = overlay(v, tank, shells, cursor, &help);
+    // The selected fish's mood label, loaded from the exe.
+    let mood = tank
+        .fish
+        .get(v.selected)
+        .map_or(String::new(), |f| fonts.vt_texts.mood(f.mood_label()).to_string());
+    let (pics, labels) = overlay(v, tank, shells, cursor, &help, &mood);
     fonts.update_vt(&pics, &labels, images);
     let mut cels = Vec::new();
     match v.view {

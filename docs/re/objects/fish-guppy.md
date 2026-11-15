@@ -175,7 +175,7 @@ So a bought or mercy guppy splashes in from the surface at 18–22 px/tick. Damp
 
 1. Animate the eat counter (`0x004d6c50`).
 2. If there are **no aliens** (board lists `+0xb8` and `+0xf4` empty): **hunger −= 1** (`0x004d6ef0`, only when `+0x11c == −1`). When hunger reaches the warning value, play the warning. Clamp hunger at −1000.
-3. If the fish is hungry (`0x004d69d0`: state < 0 and hunger < 1, or < −2159 / −4319 in Virtual Tank depending on species) or it's a special fish:
+3. If the fish is hungry (`0x004d69d0`: state < 0 and hunger < 1, ; the < −2159 / −4319 thresholds once listed for the Virtual Tank are on `app+0x880`, dead in Deluxe, `../sim/virtual-tank-sim.md#mode-flags`; a Virtual Tank fish never starves) or it's a special fish:
    - hunger == −1 → message "Fish are hungry! Click to drop food!"
    - hunger == −200 → "Fish are REALLY hungry!" and a sound
    - hunger == −400 → "about to die of hunger"

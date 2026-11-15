@@ -574,6 +574,29 @@ Port behaviour (from `docs/remaster-port/virtual-tank.md`) → Deluxe:
   5000–50000 cap (§Screensaver shells).
 - Port treats `app+0x880` VT thresholds as live → dead code (§Mode flags).
 
+## Port status
+
+Confidence: `static` for the Deluxe side (this file); the port side describes this repository.
+
+Since 2026-11-15 the port's Virtual Tank (`insaniquarium-sim` `virtual_tank.rs`,
+`virtual_board.rs`, `virtual_screen.rs`) follows this file, whatever the Options "Remastered"
+toggle says. Everything in §Differences above is done except the save format. What still differs:
+
+- Save: the port keeps its text `virtual-tank.txt` (version 2 adds the birth time, date variant,
+  money-back and gold flags, hunger, baby links, the save time and the short-absence objects).
+  No `sim<n>.dat`, no `scr<n>.dat`, no screensaver.
+- Food kinds 1–7 come from the port's feed strip (positions and speeds are the port's; the
+  census rule and the FEED button logic are Deluxe's). Food on the board isn't kept across a short
+  absence; dropped shells, larvae and feeder guppies/Oscars are.
+- Aliens skip owned fish (`+0xac ≥ 0`) as here, but they don't hunt feeders either; the kind 5/6
+  VT fall and the fight start at countdown 1 aren't modelled. Feeders leave no corpse.
+- Breeders grow by credited meals like guppies (a guess: §Growth covers the guppy only).
+- Gekko's special food takes `board+0x150` as 0; the guppy resale `+0x229` multiplier and the
+  census helper's value 20 (`0x004d7090`) aren't modelled.
+- In VT the ambient bubbles (no Bubbulator) draw from the app stream.
+- The mood label for a mood outside 0..6 (`0x5965e8`) isn't a whole string in the exe and shows
+  empty; it is unreachable.
+
 ## Open questions
 
 Confidence: `static`.

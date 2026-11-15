@@ -15,6 +15,12 @@
 //! Exits 0 with a note when the catalogue is missing.
 
 mod reg;
+/// The app's Virtual Tank texts from the install's exe (help lines, mood
+/// labels), shared with `insaniquarium-app`.
+#[cfg(any(feature = "ft70", feature = "ft82"))]
+#[path = "../../../../insaniquarium-app/src/vt_text.rs"]
+#[allow(dead_code)]
+mod vt_text;
 #[cfg(feature = "ft00")]
 mod t00;
 #[cfg(feature = "ft10")]

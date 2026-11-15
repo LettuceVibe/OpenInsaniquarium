@@ -127,7 +127,7 @@ Callers: shop slot 7 (`0x00549380`).
 6. **Splash timer**: same pattern as Starcatcher (bubbles while timer ≥ 1; ceiling clamp when < 1).
 7. **Edge steering**: vx -= 0.1 at x > 535, vx += 0.1 at x < 15 (`static`, same as Starcatcher).
 8. **Gravity**: if y < 359: vy += 0.4 (`static`, same as Starcatcher).
-9. **Larva drop timer** `0x004d7ae0`: `+0x1a8 += 1`; when `+0x1a8 >= +0x1ac` (interval): reset counter; in challenge mode, check hunger > 0; drop a Larva at `(widget_x + 4, widget_y − 10)` via `0x005445a0`.
+9. **Larva drop timer** `0x004d7ae0`: `+0x1a8 += 1`; when `+0x1a8 >= +0x1ac` (interval): reset counter; with `app+0x880` set (dead in Deluxe), check hunger > 0; drop a Larva at `(widget_x + 4, widget_y − 10)` via `0x005445a0`.
 10. **Animation** (`0x004d8f10`, shared with Starcatcher): cel from vx.
 11. **Integrate**: x += vx / divisor, y += vy / divisor.
 12. Widget position update.
@@ -143,7 +143,7 @@ If `+0x11c == −1`: hunger −= 1. If hunger equals `threshold + 4` (= 304 with
 ### Starving check (`0x004d69d0`)
 
 - VT mode (`+0xac ≥ 0`): never starves (return false).
-- Challenge mode (`board+0x880 ≠ 0`): types 7/8/9 starve at hunger ≤ −4320; other types at ≤ −2160.
+- `app+0x880 ≠ 0` ("challenge mode" here, "Virtual Tank" elsewhere): types 7/8/9 starve at hunger ≤ −4320; other types at ≤ −2160. **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`).
 - **Normal Adventure: starves at hunger ≤ 0** (at `0x004d6a20`: `cmp [ecx+0x9c], 0 / setle`).
 
 `static` (all three paths — VT, challenge, and normal Adventure — decoded from the bytecode at `0x004d69d0`; normal Adventure threshold hunger ≤ 0 verified at `0x004d6a20`).
@@ -164,7 +164,7 @@ If `+0x11c == −1`: hunger −= 1. If hunger equals `threshold + 4` (= 304 with
 
 Counter `+0x1a8` increments each tick. When it reaches interval `+0x1ac`:
 1. Reset counter to 0.
-2. Gate (`0x004d6bd0`): in challenge mode, only drop if hunger > 0. In normal Adventure, always pass.
+2. Gate (`0x004d6bd0`): with `app+0x880` set ("challenge mode"), only drop if hunger > 0; otherwise always pass. `app+0x880` is dead in Deluxe (`../sim/virtual-tank-sim.md#mode-flags`), so it always passes.
 3. Drop a Larva (`0x005445a0`) at `(widget_x + 4, widget_y − 10)`.
 
 The `AddBeetle` function (`0x005445a0`) allocates `0x178` bytes, calls the Beetle ctor (`0x004ead40`) with (x, y), then `AddGameObject(beetle, 0)`, widget add, `RebuildZOrder`. The Beetle ctor's RNG draws are not yet examined.

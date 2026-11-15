@@ -43,7 +43,7 @@ While `board+0x16c ≠ 0`, in the normal game (`coin.md#coin-update-0x004f5050-n
 |---|---|---|---|
 | Cel `+0x174` | `(anim / 2) % 10` | **`(anim / 4) % 10`** | every kind except 0x11 (bomb: `(anim / 2) % 5` either way) |
 | Fall per tick | `y += 1.5` (or the coin's own speed `+0x188` on `board+0x2a5` boards) | **`y += 0.8`**, on every board | every coin that takes the falling branch (below) |
-| Floor rest before fading | 20; 150 on the 1-1 tutorial; 108 with `app+0x880` | **200** (checked first, overrides the others) | same |
+| Floor rest before fading | 20; 150 on the 1-1 tutorial; 108 with `app+0x880` (dead in Deluxe, `../sim/virtual-tank-sim.md#mode-flags`) | **200** (checked first, overrides the others) | same |
 
 Which coins fall: every kind except the rising kinds (5 pearl, 8–14, 0x12), which first rise by their own speed table (unchanged by Seymour) and take the falling branch only once their "risen" byte `+0x168` is set. Kind 15 (Niko's pearl) and kind 16 (Meryl's note) have their own branches and are unaffected. A collected coin's glide to the counter is unaffected. In the Virtual Tank (`0x004d5360` true) the basic-kind cel divisor is 2, or **4** with Seymour, modulo 20.
 

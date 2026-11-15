@@ -95,6 +95,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A version-1 file (before the Deluxe fields) loads with their Deluxe
+    /// defaults and is rewritten as version 2.
+    #[test]
+    fn old_save_file_migrates() {
+        let dir = std::env::temp_dir().join(format!("oi-vt-migrate-{}", std::process::id()));
+        let path = dir.join(VT_FILE);
+        let old = "version=1\nfish.3.species=guppy\nfish.3.born=20000\nfish.3.mood=5\n";
+        save_atomic(&path, old).unwrap();
+        let t = load(Some(&path), 1);
+        let f = &t.fish[0];
+        assert_eq!((f.mood, f.born_time, f.money_back), (5, 20_000 * 86_400, true));
+        assert_eq!((t.saved_at, t.transients.feeders.len()), (0, 0));
+        save_atomic(&path, &t.to_text()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().any(|l| l == "version=2"), "{text}");
+        assert_eq!(load(Some(&path), 1), t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn today_is_near_the_utc_day() {
         let utc = unix_now().div_euclid(86_400);

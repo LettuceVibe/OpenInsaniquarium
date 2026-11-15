@@ -162,7 +162,9 @@ impl Guppycruncher {
                 self.hunger = -1000;
             }
         }
-        let busy = if self.hunger <= 0 {
+        // The starving check (`0x004d69d0`): a Virtual Tank body (`vt_id`
+        // set, `+0xac >= 0`) never starves and keeps chasing.
+        let busy = if self.hunger <= 0 && self.vt_id == 0 {
             out.died = true;
             out.died_at = (self.x, self.y, self.vx);
             false

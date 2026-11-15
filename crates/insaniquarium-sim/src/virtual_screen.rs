@@ -22,8 +22,8 @@ use crate::profile::PET_COUNT;
 use crate::sound::{Played, Sound};
 use crate::starcatcher::Starcatcher;
 use crate::virtual_tank::{
-    FEEDS_PER_DAY, GodotRng, MAX_FEEDERS, MAX_PELLETS, NAME_MAX, PET_LIMIT, Species,
-    VirtualTank, VtFish, clean_name,
+    AWAY_CLEAR_SECONDS, DropEvent, FEEDS_PER_DAY, GodotRng, HUNGER_UNSET, NAME_MAX, PET_LIMIT,
+    RECONCILE_TICKS, Species, VirtualTank, VtFish, clean_name, max_pellets, shells_of_kind,
 };
 use crate::vt_store::{self, OfferKind, Stock};
 
@@ -305,6 +305,8 @@ pub struct VtDrop {
     pub shells: i32,
     pub larva: bool,
     pub age: i32,
+    /// The coin kind (`0x004d53a0`, the shell's look); 0 for a larva.
+    pub kind: i32,
 }
 
 /// A feed-bar food for options 1–7 (`VV _foods`, spec §3.3 path 3): not a
@@ -334,6 +336,21 @@ pub struct Popup {
 
 /// How long a "+N" shows (1.2 s at 28 ms, `VV` messages).
 pub const POPUP_TICKS: i32 = 43;
+/// The VT weapon level (`board+0x3e4 = 8`, `0x0053a4f0`).
+pub const VT_WEAPON: i32 = 8;
+
+/// A body's hunger after it eats a feed-strip food: the species' Adventure
+/// gain (Starcatcher +900 cap 1300, Guppycruncher +1000 cap 1400, else
+/// +700 cap 1000), then lifted to ≥ 300 (`0x004d6a30`). The port's
+/// mechanism (Deluxe's chase-and-eat isn't modelled for these foods).
+fn vt_food_hunger(sp: Species, h: i32) -> i32 {
+    let (gain, cap) = match sp {
+        Species::Starcatcher => (900, 1300),
+        Species::Guppycruncher => (1000, 1400),
+        _ => (700, 1000),
+    };
+    (h.max(-1000) + gain).min(cap).max(300)
+}
 
 #[derive(Debug, Clone)]
 pub struct VirtualScreen {
@@ -381,22 +398,40 @@ pub struct VirtualScreen {
     /// first tank tick, a pellet or feeder drop with fish in the tank, or a
     /// combat. Until then no pet is drawn (e.g. behind the welcome dialog).
     pub twin_built: bool,
+    /// The Unix time the app passed in (purchases, refunds, saves).
+    pub now: i64,
+    /// The tank was paused (a sub-screen or dialog) last tick.
+    pub was_paused: bool,
+    /// The breeder baby's name suffix (the exe's string `0x59910c`, which
+    /// the app reads from the install; empty without it).
+    pub baby_suffix: String,
 }
 
 impl VirtualScreen {
     /// Enter the Virtual Tank on `day` (`VV _ready`): reconcile every
     /// fish, build the board with each owned fish, and the welcome dialog
     /// when the tank is empty.
-    pub fn new(tank: &mut VirtualTank, mut rng: MtRand, day: i64) -> Self {
-        tank.reconcile_all(day);
+    pub fn new(tank: &mut VirtualTank, rng: MtRand, day: i64) -> Self {
+        let now = tank.saved_at.max(day * 86_400);
+        Self::new_at(tank, rng, day, now)
+    }
+
+    /// Enter the Virtual Tank on `day` at Unix time `now` (`0x0054cbf0` /
+    /// Board::Load): reconcile every fish (hidden ones too), build the
+    /// board with each shown fish, keep the transient objects only if the
+    /// last save was at most 120 s ago (`0x005437b0`), and the welcome
+    /// dialog when the tank is empty.
+    pub fn new_at(tank: &mut VirtualTank, mut rng: MtRand, day: i64, now: i64) -> Self {
+        tank.reconcile_all_at(day, now);
         let seed = rng.next_u31();
         let mut board = Board::new(MtRand::new(seed), MtRand::new(rng.next_u31()));
         board.virtual_mode = true;
-        board.max_food = MAX_PELLETS as i32;
+        board.max_food = crate::virtual_tank::PELLETS_MIN as i32;
+        // The Adventure waves never run; the Attractor has its own block.
         board.wave_kind = 0;
-        // No alien waves, and the weapon at level 2 (`VV _nb_ensure`).
         board.wave_countdown = 1 << 30;
-        board.laser = 2;
+        // Weapon level 8 (`0x0053a4f0`).
+        board.laser = VT_WEAPON;
         // The lights are the view's, not the twin board's: the board's own
         // stream starts with the fish spawns (`VV _nb_ensure`).
         for x in &mut board.light_x {
@@ -428,11 +463,166 @@ impl VirtualScreen {
             hint: 0,
             dirty: true,
             twin_built: false,
+            now,
+            was_paused: false,
+            baby_suffix: String::new(),
         };
-        for f in &tank.fish {
+        for f in tank.fish.iter().filter(|f| !f.hidden) {
             s.spawn(f);
         }
+        s.load_vt_board(tank);
+        // The 120-s away rule: transients survive only a short absence.
+        let away = now - tank.saved_at;
+        if tank.saved_at != 0 && (0..=AWAY_CLEAR_SECONDS).contains(&away) {
+            let t = tank.transients.clone();
+            s.drops = t
+                .drops
+                .iter()
+                .map(|&(x, y, shells, kind, larva)| VtDrop {
+                    x,
+                    y,
+                    shells,
+                    larva,
+                    age: 0,
+                    kind,
+                })
+                .collect();
+            s.board
+                .vt_restore_feeders(&t.feeders, &t.feeder_carnivores);
+        }
+        tank.transients = Default::default();
         s
+    }
+
+    /// The board's VT fields from the record (`0x0053a4f0` and the saved
+    /// counters); a first alien is picked when none is saved
+    /// (`0x005394e0`).
+    fn load_vt_board(&mut self, tank: &VirtualTank) {
+        let vt = &mut self.board.vt;
+        vt.bubbulator_counter = tank.bubbulator_counter;
+        vt.alien_countdown = tank.alien_countdown;
+        vt.alien_glow = tank.alien_effect;
+        self.setup_board(tank);
+        match tank.active_alien {
+            Some(k) if crate::board::VT_ALIEN_KINDS.contains(&k) => {
+                self.board.vt.alien_kind = k;
+                self.board.vt_points();
+            }
+            _ => self.board.vt_pick_alien(),
+        }
+    }
+
+    /// VT setup (`0x0053a4f0`), each tank tick: weapon 8, the pellet limit
+    /// `clamp(guppies + breeders, 5, 9)` (feeder guppies count), the
+    /// Bubbulator shown and the Attractor on only when owned, the backdrop.
+    fn setup_board(&mut self, tank: &VirtualTank) {
+        let b = &mut self.board;
+        b.laser = VT_WEAPON;
+        let n = b.guppies.len() + b.feeders.len() + b.breeders.len();
+        b.max_food = max_pellets(n) as i32;
+        b.vt.bubbulator = tank.upgrades.bubbulator && tank.settings.show_bubbulator;
+        b.vt.attractor = tank.upgrades.alien_attractor && tank.settings.alien_attractor;
+        b.vt.backdrop = tank.selected_backdrop + 1;
+    }
+
+    /// The board's VT counters back into the record (saved).
+    fn store_vt_board(&self, tank: &mut VirtualTank) {
+        let vt = &self.board.vt;
+        tank.bubbulator_counter = vt.bubbulator_counter;
+        tank.alien_countdown = vt.alien_countdown;
+        tank.active_alien = Some(vt.alien_kind);
+        tank.alien_effect = vt.alien_glow;
+    }
+
+    /// The transients as they stand, kept with the record for the next
+    /// save, stamped now.
+    fn store_transients(&self, tank: &mut VirtualTank) {
+        let b = &self.board;
+        tank.transients.drops = self
+            .drops
+            .iter()
+            .map(|d| (d.x, d.y, d.shells, d.kind, d.larva))
+            .collect();
+        tank.transients.feeders = b.feeders.iter().map(|f| (f.widget_x, f.widget_y)).collect();
+        tank.transients.feeder_carnivores = b
+            .feeder_carnivores
+            .iter()
+            .map(|f| (f.widget_x, f.widget_y))
+            .collect();
+        tank.saved_at = self.now;
+    }
+
+    /// Bodies follow the records' shown flags: hidden fish leave the board
+    /// (they stay in the record and keep reconciling), shown ones without
+    /// a body get one.
+    pub fn sync_bodies(&mut self, tank: &VirtualTank) {
+        for f in &tank.fish {
+            let has = self.body(f.id).is_some();
+            if f.hidden && has {
+                self.despawn(f.id);
+            } else if !f.hidden && !has {
+                self.spawn(f);
+            }
+        }
+    }
+
+    /// Unpause (`0x0053db80`): reconcile every fish, a new point B, and
+    /// the bodies follow the hide flags.
+    fn unpause(&mut self, tank: &mut VirtualTank) {
+        tank.reconcile_all_at(self.day, self.now);
+        self.board.vt_unpause();
+        self.sync_bodies(tank);
+    }
+
+    /// How many foods of category `k` are in the water (`0x005397a0`):
+    /// feeder guppies for 0, feed-strip foods of that kind otherwise.
+    /// `static`: which objects the original counts per kind isn't pinned.
+    pub fn food_present(&self, k: usize) -> i32 {
+        if k == 0 {
+            self.board.feeders.len() as i32
+        } else {
+            self.foods.iter().filter(|f| f.kind == k as i32).count() as i32
+        }
+    }
+
+    /// The food categories short now (census A[k] > present B[k]).
+    pub fn food_short(&self, tank: &VirtualTank) -> Vec<i32> {
+        let a = tank.food_census();
+        (0..8)
+            .filter(|&k| a[k] > self.food_present(k))
+            .map(|k| k as i32)
+            .collect()
+    }
+
+    /// FEED (`0x005492b0`): nothing when no category is short; the strip
+    /// when more than one category is needed; else each short one drops
+    /// directly. A second press closes the strip.
+    fn feed_press(&mut self, tank: &VirtualTank) {
+        if self.feed_bar {
+            self.feed_bar = false;
+            return;
+        }
+        let short = self.food_short(tank);
+        let needed = tank.food_census().iter().filter(|&&a| a > 0).count();
+        if short.is_empty() {
+            return;
+        }
+        if needed > 1 {
+            self.feed_bar = true;
+        } else {
+            for k in short {
+                self.drop_special(tank, k);
+            }
+        }
+    }
+
+    /// The hungry look of fish `id` (`0x004d6f30`): its body's hunger ≤
+    /// 300, no colour fade running, and fewer than 3 meals today unless
+    /// "always show hungry" is on. Draws the name in the hungry colour.
+    pub fn hungry_look(&self, tank: &VirtualTank, id: u32) -> bool {
+        tank.fish(id).is_some_and(|f| {
+            f.hungry_look(self.board.vt_fading(id), tank.settings.always_show_hungry)
+        })
     }
 
     /// Put a board body in the tank for record `f`, at its saved spot.
@@ -446,11 +636,17 @@ impl VirtualScreen {
                     let mut s = Starcatcher::bought(&mut b.rng);
                     (s.x, s.y, s.splash, s.vt_id) = (fx, fy, 0, f.id);
                     (s.widget_x, s.widget_y) = (x, y);
+                    if f.hunger != HUNGER_UNSET {
+                        s.hunger = f.hunger;
+                    }
                     b.starcatchers.push(s);
                 } else {
                     let mut g = Guppycruncher::bought(&mut b.rng);
                     (g.x, g.y, g.splash, g.vt_id) = (fx, fy, 0, f.id);
                     (g.widget_x, g.widget_y) = (x, y);
+                    if f.hunger != HUNGER_UNSET {
+                        g.hunger = f.hunger;
+                    }
                     b.guppycrunchers.push(g);
                 }
             }
@@ -476,8 +672,17 @@ impl VirtualScreen {
                 (fish.widget_x, fish.widget_y) = (x, y);
                 fish.vt_id = f.id;
                 fish.announces = false;
+                // An owned fish (`+0xac >= 0`): never starves, never prey.
+                fish.state_ac = 0;
+                if f.hunger != HUNGER_UNSET {
+                    fish.hunger = f.hunger;
+                }
                 if sp.grows() {
-                    fish.stage = f.stage.clamp(0, 2);
+                    fish.stage = if sp == Species::Guppy {
+                        f.stage.clamp(0, 4)
+                    } else {
+                        f.stage.clamp(0, 2)
+                    };
                 }
                 match sp {
                     Species::Carnivore => b.carnivores.push(fish),
@@ -510,7 +715,7 @@ impl VirtualScreen {
         }
         b.starcatchers.clear();
         b.guppycrunchers.clear();
-        for f in &tank.fish {
+        for f in tank.fish.iter().filter(|f| !f.hidden) {
             self.spawn(f);
         }
         self.respawn_pets(tank);
@@ -632,7 +837,7 @@ impl VirtualScreen {
     }
 
     /// One tick. `shells` is the profile's shell count (shared with
-    /// Adventure).
+    /// Adventure). The Unix time stays as last set ([`Self::step_at`]).
     pub fn step(
         &mut self,
         tank: &mut VirtualTank,
@@ -640,12 +845,27 @@ impl VirtualScreen {
         inputs: &[VtInput],
         day: i64,
     ) -> VtOut {
+        let now = self.now;
+        self.step_at(tank, shells, inputs, day, now)
+    }
+
+    /// One tick at local day `day` and Unix time `now`.
+    pub fn step_at(
+        &mut self,
+        tank: &mut VirtualTank,
+        shells: &mut i32,
+        inputs: &[VtInput],
+        day: i64,
+        now: i64,
+    ) -> VtOut {
         // Clears last tick's sounds.
         self.board.apply_inputs(&[]);
         self.ticks += 1;
+        self.now = now;
         if day != self.day {
+            // The fish reconcile on their own cadence (every 2048 board
+            // ticks, on unpause, at each meal), not at midnight.
             self.day = day;
-            tank.reconcile_all(day);
             if let Some(s) = &mut self.stock {
                 // The stock changes at midnight even with the store open.
                 *s = Self::stock_for(tank, day);
@@ -665,6 +885,8 @@ impl VirtualScreen {
             }
         }
         if out == VtOut::Leave {
+            self.store_vt_board(tank);
+            self.store_transients(tank);
             self.dirty = true;
             return out;
         }
@@ -677,7 +899,12 @@ impl VirtualScreen {
             p.age < POPUP_TICKS
         });
         // Sub-screens and dialogs pause the tank (`VV 779`).
-        if self.view != VtView::Tank || self.dialog.is_some() {
+        let paused = self.view != VtView::Tank || self.dialog.is_some();
+        if self.was_paused && !paused {
+            self.unpause(tank);
+        }
+        self.was_paused = paused;
+        if paused {
             return out;
         }
         // The hint counts down on later ticks only (`VV 782–785`; remaster:
@@ -689,33 +916,25 @@ impl VirtualScreen {
         }
         // `VV _nb_step` → `_nb_ensure` every tank tick.
         self.twin_built = true;
+        // Every 2048 board ticks every fish reconciles, hidden ones too.
+        if self.board.tick.is_multiple_of(RECONCILE_TICKS) {
+            tank.reconcile_all_at(self.day, self.now);
+        }
+        self.setup_board(tank);
         self.board.update();
-        // Meals → the records (`VV _nb_meals`): credited up to 3 a day.
-        let nutrition = i32::from(tank.upgrades.food_upgrade);
+        // Meals → the records: credited up to 3 a day; growth by the food
+        // level (2 with the Food Upgrade).
+        let level = tank.food_level();
         for id in std::mem::take(&mut self.board.vt_meals) {
             let Some(f) = tank.fish_mut(id) else { continue };
-            let stage = f.stage;
-            if let Some(reward) = f.feed(self.day, nutrition) {
+            if let Some(meal) = f.feed(self.day, level) {
                 self.dirty = true;
-                let ((x, y), grew) = (f.centre(), f.stage != stage);
-                if reward > 0 {
-                    // The Starcatcher's 5 shells drop at (x + 5, y − 12) from
-                    // its centre (`VV 1180`; remaster: C46).
-                    self.drops.push(VtDrop {
-                        x: f64::from(x + 5),
-                        y: f64::from(y - 12),
-                        shells: reward,
-                        larva: false,
-                        age: 0,
-                    });
-                }
-                if grew {
-                    self.grow_body(id, stage + 1);
-                }
+                let stage = f.stage;
+                self.meal_effects(id, stage, meal);
             }
         }
-        // The records follow their bodies, and take their facing and
-        // animation column (`VV _nb_step`'s `vx`, `frame`).
+        // The records follow their bodies: position, facing and animation
+        // column, and hunger (saved).
         for f in &mut tank.fish {
             if let Some((x, y)) = body_of(&self.board, f.id) {
                 (f.x, f.y) = (x, y);
@@ -723,15 +942,30 @@ impl VirtualScreen {
             if let Some((vx, frame)) = motion_of(&self.board, f.id) {
                 (f.vx, f.frame) = (vx, frame);
             }
+            if let Some(h) = self.board.vt_hunger(f.id) {
+                f.hunger = h;
+            }
         }
-        for e in tank.tick_drops(&mut self.vt_rng) {
-            self.drops.push(VtDrop {
-                x: f64::from(e.x),
-                y: f64::from(e.y),
-                shells: e.shells,
-                larva: e.larva,
-                age: 0,
-            });
+        // Timed drops stop while an alien is in (slot 81).
+        if !self.board.aliens_in() && self.board.bilaterus.is_empty() {
+            let events = tank.tick_drops(&mut self.board.global_rng);
+            for e in events {
+                self.drop_event(tank, e);
+            }
+        }
+        // Coins the board made (an alien's diamond) become shells.
+        for c in std::mem::take(&mut self.board.coins) {
+            let v = shells_of_kind(c.kind) * c.multiplier.max(1);
+            if v > 0 {
+                self.drops.push(VtDrop {
+                    x: f64::from(c.widget_x),
+                    y: f64::from(c.widget_y),
+                    shells: v,
+                    larva: false,
+                    age: 0,
+                    kind: c.kind,
+                });
+            }
         }
         // Feed-bar foods sink (`VM step` 433–434), fish steer to them and
         // eat (`VM step_feeding`), and those on the floor are gone (`VV
@@ -754,23 +988,83 @@ impl VirtualScreen {
                 true
             }
         });
+        self.store_vt_board(tank);
+        self.store_transients(tank);
         out
     }
 
-    /// `VM step_feeding`: every record with meals left today and a food of
-    /// its option in the water moves toward the nearest one (0.55 / 0.45
-    /// px along the unit vector; the remaster moves the record and
-    /// teleports its twin, here the body moves and the record follows),
-    /// and eats it when it was within 24 px: the meal is credited with the
-    /// food's nutrition and the Starcatcher's 5-shell reward drops at its
-    /// centre + (5, −12). A food nobody accepts sinks on.
+    /// What a credited meal does to the body: a new stage (GROW, pulse) or
+    /// the crown (CROWNED, `0x115`).
+    fn meal_effects(&mut self, id: u32, stage: i32, meal: crate::virtual_tank::Meal) {
+        if meal.grew {
+            self.grow_body(id, stage);
+            self.sound(Sound::Grow);
+        }
+        if meal.crowned {
+            self.grow_body(id, stage);
+            self.sound(Sound::Crowned);
+        }
+    }
+
+    /// A drop timer's event: a shell or larva; a breeder's birth (its VT
+    /// baby while it has none and the tank has room, else a feeder baby
+    /// when feeder guppies are short); the Gekko special's food.
+    fn drop_event(&mut self, tank: &mut VirtualTank, e: DropEvent) {
+        if e.breed {
+            let stage = tank.fish(e.id).map_or(0, |f| f.stage);
+            if let Some(b) = tank.breeder_baby(
+                e.id,
+                self.day,
+                self.now,
+                &self.baby_suffix,
+                &mut self.board.global_rng,
+            ) {
+                if let Some(f) = tank.fish(b).cloned() {
+                    self.spawn(&f);
+                }
+                self.sound(Sound::Baby);
+                self.dirty = true;
+            } else if stage >= 2 && tank.food_census()[0] > self.food_present(0) {
+                self.board.vt_add_feeder_baby(e.x, e.y);
+            }
+            return;
+        }
+        if e.food {
+            // The kinds the census needs (index 0 included: `board+0x150`
+            // is taken as 0), one picked with a global draw.
+            let short = self.food_short(tank);
+            if !short.is_empty() {
+                let k = self.board.global_rng.next_u31() as usize % short.len();
+                self.spawn_food(tank, short[k]);
+            }
+            return;
+        }
+        self.drops.push(VtDrop {
+            x: f64::from(e.x),
+            y: f64::from(e.y),
+            shells: e.shells,
+            larva: e.larva,
+            age: 0,
+            kind: e.kind,
+        });
+    }
+
+    /// The feed-strip foods (categories 1–7; the port's mechanism, kept:
+    /// the Deluxe spawners `0x00544630`/`0x00544720`/`0x00543570` and how
+    /// each species chases its food are not specified): every shown record
+    /// with meals left today and a food of its category in the water moves
+    /// toward the nearest one (0.55 / 0.45 px along the unit vector), and
+    /// eats it when it was within 24 px. The eat lifts the body's hunger
+    /// (≥ 300, `0x004d6a30`), credits the meal (growth by the food level),
+    /// and a Starcatcher counts the star (every third: 5 shells at its
+    /// body + (5, −12), `0x004d8e70`). A food nobody accepts sinks on.
     fn step_feeding(&mut self, tank: &mut VirtualTank) {
         for k in 0..tank.fish.len() {
             if self.foods.is_empty() {
                 break;
             }
             let f = &tank.fish[k];
-            if f.feeds_today >= FEEDS_PER_DAY {
+            if f.hidden || f.feeds_today >= FEEDS_PER_DAY {
                 continue;
             }
             let (id, kind, half) = (f.id, f.food_option(), f64::from(f.species.half_size()));
@@ -802,24 +1096,21 @@ impl VirtualScreen {
             if best > FOOD_REACH * FOOD_REACH {
                 continue;
             }
+            let meal = f.feed(self.day, fd.nutrition);
             let stage = f.stage;
-            let Some(reward) = f.feed(self.day, fd.nutrition) else {
-                continue;
-            };
-            let grew = f.stage != stage;
             self.foods.remove(t);
             self.dirty = true;
-            if reward > 0 {
-                self.drops.push(VtDrop {
-                    x: nx + half + 5.0,
-                    y: ny + half - 12.0,
-                    shells: reward,
-                    larva: false,
-                    age: 0,
-                });
+            if let Some(h) = self.board.vt_hunger(id) {
+                self.board.vt_set_hunger(id, vt_food_hunger(f.species, h));
             }
-            if grew {
-                self.grow_body(id, stage + 1);
+            if f.species == Species::Starcatcher
+                && fd.kind == 1
+                && let Some(e) = tank.star_eaten(id)
+            {
+                self.drop_event(tank, e);
+            }
+            if let Some(meal) = meal {
+                self.meal_effects(id, stage, meal);
             }
         }
     }
@@ -871,6 +1162,8 @@ impl VirtualScreen {
         }
     }
 
+    /// Set record `id`'s body to `stage` (0..2, or 4 crowned), with the
+    /// grow pulse.
     fn grow_body(&mut self, id: u32, stage: i32) {
         let b = &mut self.board;
         if let Some(f) = b
@@ -879,10 +1172,9 @@ impl VirtualScreen {
             .chain(&mut b.breeders)
             .find(|f| f.vt_id == id)
         {
-            f.stage = stage.clamp(0, 2);
+            f.stage = if stage == 4 { 4 } else { stage.clamp(0, 2) };
             f.pulse_timer = 10;
         }
-        self.sound(Sound::Grow);
     }
 
     fn stock_for(tank: &VirtualTank, day: i64) -> Stock {
@@ -917,7 +1209,7 @@ impl VirtualScreen {
                             }
                             self.text.clear();
                         }
-                        VtDialog::SellFish(id) if tank.sell(id, shells) => {
+                        VtDialog::SellFish(id) if tank.sell(id, shells, self.now) => {
                             self.despawn(id);
                             self.sound(Sound::Buy);
                             self.dirty = true;
@@ -978,7 +1270,7 @@ impl VirtualScreen {
                     self.view = VtView::Fish;
                     self.selected = 0;
                 }
-                VtButton::Feed => self.feed_bar ^= true,
+                VtButton::Feed => self.feed_press(tank),
                 VtButton::Back => return VtOut::Leave,
                 VtButton::Pets => {
                     self.view = VtView::Pets;
@@ -1122,34 +1414,49 @@ impl VirtualScreen {
             self.dirty = true;
             return;
         }
-        if !tank.fish.is_empty() {
-            // `VV 847`: `_nb_ensure`, then the pellet.
-            self.twin_built = true;
-            // The board's food quality follows the upgrade (`VV 848`).
-            self.board.food_level = i32::from(tank.upgrades.food_upgrade);
-            self.board.vt_drop_pellet(x, y, self.board.food_level, MAX_PELLETS);
+        // With an alien or a Bilaterus in, the click shoots (weapon 8).
+        if self.board.aliens_in() || !self.board.bilaterus.is_empty() {
+            self.board.shoot(x, y);
+            return;
         }
+        // Otherwise a free pellet (`0x00543920`, TrySpend free in mode 5),
+        // up to the census limit, at the board's food level.
+        self.twin_built = true;
+        self.board.food_level = tank.food_level();
+        let max = self.board.max_food.max(0) as usize;
+        self.board.vt_drop_pellet(x, y, self.board.food_level, max);
     }
 
-    /// A feed-bar food (`VV _drop_special` 293–310): option 0 is a feeder
-    /// guppy at `x = 60 + r·440` (at most 4); options 1–7 a [`VtFood`] at
-    /// `x = 71 + r·475` (inside the tank with 40 px margins), y 120, with
-    /// no limit. DROPFOOD either way.
+    /// A food-strip pick (`0x005326c0`): category `option` drops only
+    /// while the census needs more of it than is in the water
+    /// ([`Self::food_short`]); otherwise nothing (the original plays the
+    /// button click).
     pub fn drop_special(&mut self, tank: &VirtualTank, option: i32) {
+        let Ok(k) = usize::try_from(option) else {
+            return;
+        };
+        if k >= 8 || tank.food_census()[k] <= self.food_present(k) {
+            return;
+        }
+        self.spawn_food(tank, option);
+    }
+
+    /// Spawn one food of category `option` (`0x00547530`, no cost). The
+    /// spawners' positions are the port's (Deluxe's aren't specified):
+    /// category 0 a feeder guppy at `x = 60 + r·440`; 1–7 a [`VtFood`] at
+    /// `x = 71 + r·475`, y 120 (`r` from the screen's `vt_rng`). DROPFOOD.
+    fn spawn_food(&mut self, tank: &VirtualTank, option: i32) {
+        self.twin_built = true;
         if option == 0 {
-            // `VV 296`: `_nb_ensure` before counting the feeders.
-            self.twin_built = true;
-            if self.board.feeders.len() < MAX_FEEDERS {
-                let x = 60.0 + f64::from(self.vt_rng.randf()) * 440.0;
-                self.board.vt_add_feeder(x);
-            }
+            let x = 60.0 + f64::from(self.vt_rng.randf()) * 440.0;
+            self.board.vt_add_feeder(x);
             return;
         }
         let x = 31.0 + 40.0 + f64::from(self.vt_rng.randf()) * (555.0 - 80.0);
         self.foods.push(VtFood {
             x,
             y: FOOD_TOP,
-            nutrition: i32::from(tank.upgrades.food_upgrade),
+            nutrition: tank.food_level(),
             kind: option,
         });
         self.board.vt_play_drop();
@@ -1196,7 +1503,7 @@ impl VirtualScreen {
         offer: &vt_store::Offer,
         slot: Option<usize>,
     ) {
-        match tank.buy(offer, shells, self.day, &mut self.rng) {
+        match tank.buy_at(offer, shells, self.day, self.now, &mut self.board.global_rng) {
             Ok(id) => {
                 if let Some(slot) = slot {
                     tank.mark_sold(self.day, slot);
@@ -1315,7 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_tank_welcomes_and_pellets_need_fish() {
+    fn empty_tank_welcomes_and_pellets_are_free() {
         let mut t = VirtualTank::new(1);
         let mut s = VirtualScreen::new(&mut t, MtRand::new(2), DAY);
         let mut shells = 0;
@@ -1335,7 +1642,8 @@ mod tests {
             &[VtInput::Click { x: 300, y: 200 }],
             DAY,
         );
-        assert!(s.board.foods.is_empty(), "no fish, no food");
+        assert_eq!(s.board.foods.len(), 1, "a free pellet, fish or not");
+        assert_eq!(shells, 0);
         assert_eq!(s.board.tick, 2);
     }
 
@@ -1387,7 +1695,7 @@ mod tests {
             }
         }
         assert!(fed, "the guppy never ate");
-        assert!(s.board.guppies[0].hunger >= 5);
+        assert!(s.board.guppies[0].hunger >= 300, "an eat lifts hunger to ≥ 300");
     }
 
     #[test]
@@ -1398,9 +1706,12 @@ mod tests {
         let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
         let mut shells = 0;
         s.board.carnivores[0].hunger = 50;
+        // One category needed (feeder guppies): FEED drops it directly.
         s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Feed)], DAY);
-        assert!(s.feed_bar);
-        s.step(&mut t, &mut shells, &[VtInput::Feed(0)], DAY);
+        assert!(!s.feed_bar);
+        assert_eq!(s.board.feeders.len(), 1);
+        // The census is met: no second feeder.
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Feed)], DAY);
         assert_eq!(s.board.feeders.len(), 1);
         let mut ate = false;
         for _ in 0..6000 {
@@ -1412,12 +1723,15 @@ mod tests {
         }
         assert!(ate, "the carnivore never caught the feeder");
         assert!(s.board.feeders.is_empty());
-        // Thousands of ticks without food: nobody starves.
+        // Thousands of ticks without food: nobody starves; hunger bottoms
+        // out at −1000.
         for _ in 0..5000 {
             s.step(&mut t, &mut shells, &[], DAY);
         }
         assert!(s.body(gid).is_some() && s.body(cid).is_some());
         assert_eq!(t.fish.len(), 2);
+        assert_eq!(s.board.guppies[0].hunger, -1000);
+        assert_eq!(t.fish(gid).unwrap().hunger, -1000, "the record keeps it");
     }
 
     #[test]
@@ -1428,6 +1742,8 @@ mod tests {
         let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
         let mut shells = 0;
         for _ in 0..1300 {
+            // Kept fed: a hungry fish (hunger < 0) holds its drop.
+            s.board.beetlemunchers[0].hunger = 900;
             s.step(&mut t, &mut shells, &[], DAY);
         }
         let d = *s
@@ -1788,6 +2104,142 @@ mod tests {
         assert_eq!(back.settings, t.settings);
     }
 
+    /// The VT board setup: weapon 8, pellets clamp(guppies + breeders,
+    /// 5, 9), free; the Bubbulator's bursts; hidden fish off the board.
+    #[test]
+    fn board_setup_pellets_bubbulator_and_hidden_fish() {
+        let mut t = VirtualTank::new(1);
+        let ids: Vec<u32> = (0..7).map(|_| buy(&mut t, Species::Guppy)).collect();
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(3), DAY);
+        let mut shells = 0;
+        s.step(&mut t, &mut shells, &[], DAY);
+        assert_eq!((s.board.laser, s.board.max_food), (8, 7));
+        let clicks: Vec<VtInput> = (0..12)
+            .map(|k| VtInput::Click { x: 100 + k * 30, y: 150 })
+            .collect();
+        s.step(&mut t, &mut shells, &clicks, DAY);
+        assert_eq!(s.board.foods.len(), 7, "at most 7 with 7 guppies");
+        // The Bubbulator: bursts at 13, 33 and 53 of each 500, BUBBLES once.
+        t.upgrades.bubbulator = true;
+        t.settings.show_bubbulator = true;
+        s.board.vt.bubbulator_counter = 0;
+        let mut bursts = Vec::new();
+        let mut sounds = 0;
+        for k in 0..500 {
+            s.step(&mut t, &mut shells, &[], DAY);
+            if !s.board.vt.bubbles.is_empty() {
+                assert!((5..=9).contains(&s.board.vt.bubbles.len()));
+                bursts.push(k);
+            }
+            sounds += s.board.sounds.iter().filter(|p| p.sound == Sound::Bubbles).count();
+        }
+        assert_eq!(bursts, [13, 33, 53]);
+        assert_eq!(sounds, 1);
+        assert_eq!(t.bubbulator_counter, 500, "saved with the record");
+        // Hide a fish: it leaves the board on return, and keeps reconciling.
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Fish)], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::FishHide], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::FishReturn], DAY);
+        assert!(s.body(ids[0]).is_none() && s.body(ids[1]).is_some());
+        assert_eq!(t.food_census(), [0; 8]);
+        let mood = t.fish(ids[0]).unwrap().mood;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Fish)], DAY + 3);
+        s.step(&mut t, &mut shells, &[VtInput::FishReturn], DAY + 3);
+        assert!(t.fish(ids[0]).unwrap().mood < mood, "hidden fish lose mood too");
+    }
+
+    /// The Alien Attractor: AWOOGA and the alien music at 275, UNLEASH at
+    /// 33, the alien at A at 0; it never eats owned fish; a click shoots.
+    #[test]
+    fn attractor_calls_aliens_that_skip_owned_fish() {
+        let mut t = VirtualTank::new(1);
+        let gid = buy(&mut t, Species::Guppy);
+        t.upgrades.alien_attractor = true;
+        t.settings.alien_attractor = true;
+        t.alien_countdown = 300;
+        t.active_alien = Some(2);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(3), DAY);
+        let mut shells = 0;
+        let mut heard = Vec::new();
+        for k in 1..=300 {
+            s.step(&mut t, &mut shells, &[], DAY);
+            for p in &s.board.sounds {
+                if matches!(p.sound, Sound::Awooga | Sound::Unleash) {
+                    heard.push((k, p.sound));
+                }
+            }
+            if k == 25 {
+                assert_eq!(s.board.music, Some(crate::sound::Music::Alien));
+            }
+        }
+        assert_eq!(heard, [(25, Sound::Awooga), (267, Sound::Unleash)]);
+        assert_eq!(s.board.aliens.len(), 1);
+        assert_eq!(s.board.aliens[0].kind, 2);
+        let (ax, ay) = crate::board::attractor_anchor(1);
+        assert_eq!((s.board.aliens[0].widget_x, s.board.aliens[0].widget_y), (ax - 39, ay - 180));
+        assert_eq!((t.alien_countdown, t.alien_effect), (3000, 35));
+        assert!(crate::board::VT_ALIEN_KINDS.contains(&t.active_alien.unwrap()));
+        for _ in 0..3000 {
+            s.board.guppies[0].hunger = 900;
+            s.step(&mut t, &mut shells, &[], DAY);
+        }
+        assert!(s.body(gid).is_some(), "aliens skip owned fish");
+        // Shoot it down: weapon 8.
+        let mut n = 0;
+        while !s.board.aliens.is_empty() && n < 2000 {
+            let a = &s.board.aliens[0];
+            let (x, y) = (a.widget_x + 80, a.widget_y + 80);
+            s.step(&mut t, &mut shells, &[VtInput::Click { x, y }], DAY);
+            n += 1;
+        }
+        assert!(s.board.aliens.is_empty(), "shot down");
+    }
+
+    /// The 120-s away rule: shells and feeders on the floor survive a short
+    /// absence, not a long one.
+    #[test]
+    fn transients_survive_only_a_short_absence() {
+        let mut t = VirtualTank::new(1);
+        buy(&mut t, Species::Carnivore);
+        let now = DAY * 86_400 + 5000;
+        let mut s = VirtualScreen::new_at(&mut t, MtRand::new(3), DAY, now);
+        let mut shells = 0;
+        s.step_at(&mut t, &mut shells, &[VtInput::Bar(VtButton::Feed)], DAY, now);
+        s.drops.push(VtDrop { x: 100.0, y: 372.0, shells: 5, larva: false, age: 0, kind: 4 });
+        s.step_at(&mut t, &mut shells, &[VtInput::Bar(VtButton::Back)], DAY, now);
+        assert_eq!((t.saved_at, t.transients.drops.len(), t.transients.feeders.len()), (now, 1, 1));
+        let text = t.to_text();
+        let mut back = VirtualTank::from_text(&text, 1);
+        let s2 = VirtualScreen::new_at(&mut back, MtRand::new(4), DAY, now + 120);
+        assert_eq!((s2.drops.len(), s2.board.feeders.len()), (1, 1));
+        let mut back = VirtualTank::from_text(&text, 1);
+        let s3 = VirtualScreen::new_at(&mut back, MtRand::new(4), DAY, now + 121);
+        assert_eq!((s3.drops.len(), s3.board.feeders.len()), (0, 0));
+        let mut back = VirtualTank::from_text(&text, 1);
+        let s4 = VirtualScreen::new_at(&mut back, MtRand::new(4), DAY, now - 1);
+        assert_eq!(s4.drops.len(), 0, "the clock went back");
+    }
+
+    /// FEED with more than one category needed opens the strip; a pick
+    /// drops only what the census still needs.
+    #[test]
+    fn feed_strip_follows_the_census() {
+        let mut t = VirtualTank::new(1);
+        buy(&mut t, Species::Carnivore);
+        buy(&mut t, Species::Starcatcher);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(3), DAY);
+        let mut shells = 0;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Feed)], DAY);
+        assert!(s.feed_bar);
+        s.step(&mut t, &mut shells, &[VtInput::Feed(1), VtInput::Feed(1)], DAY);
+        assert_eq!(s.foods.len(), 1, "one star for one Starcatcher");
+        s.step(&mut t, &mut shells, &[VtInput::Feed(2)], DAY);
+        assert_eq!(s.foods.len(), 1, "nobody eats larvae");
+        assert_eq!(s.food_short(&t), vec![0]);
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Feed)], DAY);
+        assert!(!s.feed_bar, "FEED again closes it");
+    }
+
     /// Random play for several thousand ticks: clicks everywhere, every
     /// button, store purchases and sales, day changes. Nothing panics, the
     /// records and bodies stay in step, and the save text round-trips.
@@ -1851,9 +2303,13 @@ mod tests {
             assert!(s.text.chars().count() <= NAME_MAX);
             assert!(t.fish.iter().all(|f| !f.name.trim().is_empty()));
             for f in &t.fish {
-                assert!(s.body(f.id).is_some(), "fish {} has no body", f.id);
+                // Bodies follow the hide flags once the tank runs again.
+                if !s.was_paused {
+                    assert_eq!(s.body(f.id).is_some(), !f.hidden, "fish {}", f.id);
+                }
                 assert!((0..=6).contains(&f.mood) && (0..=3).contains(&f.feeds_today));
             }
+            assert!(s.board.foods.len() <= 9);
         }
         assert!(!t.fish.is_empty(), "random play bought something");
         assert_eq!(VirtualTank::from_text(&t.to_text(), 0), t);

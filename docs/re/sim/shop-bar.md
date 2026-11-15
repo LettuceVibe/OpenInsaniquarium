@@ -152,7 +152,7 @@ Tank 4 (`0x00541200`, the tank-4 branch). `static`.
 RNG in `SetupShop`:
 - **Tank 1 makes no RNG draws.**
 - Levels 2-5, 3-2 and 3-5 each make **one app-`MTRand` draw** to set `+0x2bc`.
-- With `app+0x880 != 0`, a different price table is used, every mapped slot is revealed immediately, and `0x00537c20` makes one `Sexy::Rand` draw. This path is never taken in normal Adventure.
+- With `app+0x880 != 0`, a different price table is used, every mapped slot is revealed immediately, and `0x00537c20` makes one `Sexy::Rand` draw. This path is never taken: `app+0x880` is only ever 0 in Deluxe (`virtual-tank-sim.md#mode-flags`).
 
 At the end, mode 1 forces the egg price to 100. Mode 4 overrides it on tanks 2/3/4 (5000/15000/25000). `0x00538a10(n)` stores a backdrop index (`+0x3e8`) and is not shop-related.
 
@@ -203,7 +203,7 @@ So on 1-1, the guppy button appears when the first guppy reaches medium, and the
 
 Every shop call passes `buzz = 1`. No RNG.
 - Mode 5: return true and change nothing.
-- If `app+0x880` is set: floor money at 5 first.
+- If `app+0x880` is set: floor money at 5 first (dead in Deluxe, `virtual-tank-sim.md#mode-flags`).
 - **Fail** when `money < price` *and* `money + PendingCollectValue() < price`.
   - `PendingCollectValue` @ `0x0053a0b0` sums the values of already-clicked items still flying to the counter (`+0x198` flag on coins in `+0xa8` and `+0xec`; `+0x174` on larvae in `+0xc8`).
   - On fail:

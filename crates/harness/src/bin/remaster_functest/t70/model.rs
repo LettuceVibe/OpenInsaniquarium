@@ -4,8 +4,24 @@ use super::store::{fish_offer, offer_json};
 use super::{digest, obj};
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::virtual_tank::{
-    self as vt, BuyError, DropEvent, Species, VirtualTank, VtFish, mood_label,
+    self as vt, BuyError, DropEvent, MoodLabel, Species, VirtualTank, VtFish, mood_label,
 };
+
+use crate::vt_text;
+
+/// A mood label's text from the install's exe ("" without it).
+fn mood_text(l: MoodLabel) -> String {
+    use std::sync::OnceLock;
+    static TEXTS: OnceLock<vt_text::VtTexts> = OnceLock::new();
+    TEXTS
+        .get_or_init(|| {
+            sexy_core::data_dir::DataDir::resolve(None)
+                .map(|d| vt_text::VtTexts::load(d.root()))
+                .unwrap_or_default()
+        })
+        .mood(l)
+        .to_string()
+}
 use insaniquarium_sim::vt_bio;
 use insaniquarium_sim::vt_store::{self, FishOffer, Offer, OfferKind, Upgrade};
 use serde_json::{Value, json};
@@ -123,12 +139,15 @@ fn upgrades_json(t: &VirtualTank) -> Value {
     json!({"bubbulator": u.bubbulator, "alien_attractor": u.alien_attractor, "food_upgrade": u.food_upgrade})
 }
 
-/// One feed row `[ok, shells, feedsToday, mood, totalFeeds]`.
+/// One feed row `[ok, shells, feedsToday, mood, totalFeeds]`. A meal pays
+/// no shells in Deluxe; a Starcatcher's star counts toward its every-3rd
+/// 5-shell drop whether or not the meal is credited.
 fn feed_row(f: &mut VtFish, day: i64, nutrition: i32) -> Value {
     let r = f.feed(day, nutrition);
+    let star = f.species == Species::Starcatcher && f.star_eaten();
     json!([
         r.is_some(),
-        r.unwrap_or(0),
+        if star { 5 } else { 0 },
         f.feeds_today,
         f.mood,
         f.total_feeds
@@ -225,10 +244,10 @@ pub fn register(r: &mut Reg) {
 
     // --- mood ---
     r.run(2488, || {
-        json!((-1..9).map(|m| mood_label(m, 0)).collect::<Vec<_>>())
+        json!((-1..9).map(|m| mood_text(mood_label(m, 0))).collect::<Vec<_>>())
     });
     r.run(2489, || {
-        json!((0..7).map(|v| mood_label(6, v)).collect::<Vec<_>>())
+        json!((0..7).map(|v| mood_text(mood_label(6, v))).collect::<Vec<_>>())
     });
     r.run(2490, || {
         obj([0, 4320, 4400, 4519, 9999].map(|b| {
@@ -373,7 +392,7 @@ pub fn register(r: &mut Reg) {
             let id = vfish(&mut t, Species::Carnivore, |_| {});
             let f = fish(&mut t, id);
             f.reconcile(100 + gap);
-            json!({"mood": f.mood, "label": mood_label(f.mood, 0), "feedsToday": f.feeds_today})
+            json!({"mood": f.mood, "label": mood_text(mood_label(f.mood, 0)), "feedsToday": f.feeds_today})
         });
     }
     r.run(2518, || {
@@ -488,7 +507,12 @@ pub fn register(r: &mut Reg) {
         let f = fish(&mut t, id);
         json!(
             [100, 101]
-                .map(|d| [0; 3].map(|_| f.feed(d, 0).unwrap_or(0)))
+                .map(|d| {
+                    [0; 3].map(|_| {
+                        f.feed(d, 0);
+                        if f.star_eaten() { 5 } else { 0 }
+                    })
+                })
                 .concat()
         )
     });
@@ -573,14 +597,14 @@ pub fn register(r: &mut Reg) {
         let mut shells = 10;
         let a = vfish(&mut t, Species::Ultravore, |f| f.purchase_price = 10_000);
         vfish(&mut t, Species::Guppy, |_| {});
-        t.sell(a, &mut shells);
+        t.sell(a, &mut shells, 100 * 86_400);
         json!({"shells": shells, "left": t.fish.len()})
     });
     r.run(2538, || {
         let mut t = vstate();
         let mut shells = 0;
         let a = vfish(&mut t, Species::Guppy, |f| f.purchase_price = 0);
-        t.sell(a, &mut shells);
+        t.sell(a, &mut shells, 100 * 86_400);
         json!(shells)
     });
     r.run(2539, || {
@@ -690,4 +714,45 @@ pub fn register(r: &mut Reg) {
     );
     r.skip_range(2565, 2570, Skip::NotInPort, "Bubbulator puffs and the Alien Attractor countdown/spawn are not built (virtual-tank.md phase 4)");
     r.skip_range(2571, 2579, Skip::Deviation, "feeding runs through Board fish eating Board food in virtual mode, not record steering (virtual-tank.md §6)");
+
+    // The remaster expectations above that Deluxe's Virtual Tank doesn't share.
+    vt_deluxe(r, 2488, "moods outside 0..6 get the exe's \"other\" label (not clamped), which the port leaves empty");
+    vt_deluxe(r, 2490, "a baseline of 360 or less isn't shortened by mood (0x004d71d0)");
+    vt_deluxe(r, 2507, "birth init: the care anchor is the purchase day − 1, the drop interval is drawn at birth (Rand() % 200 + 4320), growth threshold draws differ");
+    vt_deluxe(r, 2508, "birth init: the care anchor is the purchase day − 1, the drop interval is drawn at birth (Rand() % 200 + 4320), growth threshold draws differ");
+    vt_deluxe(r, 2511, "any day other than the last one reconciles (a clock set back resets meals and moves the anchor)");
+    vt_deluxe(r, 2512, "a new fish's care anchor is the purchase day − 1, so the first missed day already costs mood");
+    vt_deluxe(r, 2513, "a new fish's care anchor is the purchase day − 1, so the first missed day already costs mood");
+    vt_deluxe(r, 2514, "a new fish's care anchor is the purchase day − 1, so the first missed day already costs mood");
+    vt_deluxe(r, 2518, "a new fish's care anchor is the purchase day − 1, so the first missed day already costs mood");
+    vt_deluxe(r, 2519, "a new fish's care anchor is the purchase day − 1, so the first missed day already costs mood");
+    vt_deluxe(r, 2520, "shell values by coin kind: guppy kind = stage (1, 2, 3, 5 shells; crowned 5), BallFish's own table");
+    vt_deluxe(r, 2523, "growth threshold Rand() % 9 + 12 drawn at birth; one step per credited meal, two with the Food Upgrade");
+    vt_deluxe(r, 2524, "growth threshold Rand() % 9 + 12 drawn at birth; one step per credited meal, two with the Food Upgrade");
+    vt_deluxe(r, 2525, "growth threshold Rand() % 9 + 12 drawn at birth; one step per credited meal, two with the Food Upgrade");
+    vt_deluxe(r, 2526, "growth threshold Rand() % 9 + 12 drawn at birth; one step per credited meal, two with the Food Upgrade");
+    vt_deluxe(r, 2527, "breeders grow by credited meals like guppies (they breed at stage 2)");
+    vt_deluxe(r, 2538, "selling pays the price (or the resale value), with no 1-shell minimum");
+    vt_deluxe(r, 2547, "with drops off the timer still runs and is reset when it passes the interval");
+    vt_deluxe(r, 2548, "the drop interval is drawn once at birth from the global stream, not on the first tick");
+    vt_deluxe(r, 2549, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2550, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2552, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2553, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2555, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2556, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2557, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2558, "drops appear at the body + (5, 10) (Ultra + (40, 90), Grubber larva + (4, −10)) with Deluxe's per-kind shell values");
+    vt_deluxe(r, 2559, "guppy drops are coin kind = stage: 1 shell at stage 1, 2 at stage 2, at body + (5, 10)");
+    vt_deluxe(r, 2560, "drops appear at the body + (5, 10), not the remaster's centre-based spot");
+    vt_deluxe(r, 2561, "drops appear at the body + (5, 10), not the remaster's centre-based spot");
+    vt_deluxe(r, 2562, "drops appear at the body + (5, 10), not the remaster's centre-based spot");
+}
+
+/// Re-register test `n`, which checks the remaster's Virtual Tank rule, as a
+/// deviation: the port's VT follows Deluxe (`docs/re/sim/virtual-tank-sim.md`).
+/// The test body above is kept as the record of the remaster's expectation.
+fn vt_deluxe(r: &mut Reg, n: u32, what: &str) {
+    assert!(r.tests.remove(&n).is_some(), "T{n:04} not registered");
+    r.skip(n, Skip::Deviation, &format!("VT follows Deluxe (user's choice 2026-11-15): {what}"));
 }

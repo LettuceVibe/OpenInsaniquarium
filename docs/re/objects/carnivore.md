@@ -59,7 +59,7 @@ Everything else comes from `Fish::Init` (`fish-guppy.md#construction`): x bounds
    1. type `+0x8c` = 5; stage `+0x1a0` = 5; `+0x229` = 0; ceiling `+0x198` = 105; floor `+0x190` = 360.
    2. **R7:** hunger `+0x9c = r % 200 + 600` (600..799).
    3. `+0x55` = byte `0x005e8f14` (0).
-   4. Virtual Tank only (`app+0x880`): `grand() % 12 + 30` → slot 90 (colour), `+0x1d0 = 1`. Not in Adventure.
+   4. `app+0x880` set (once taken for Virtual Tank): `grand() % 12 + 30` → slot 90 (colour), `+0x1d0 = 1`. Not in Adventure. **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`).
 
 So the constructor costs **7 app draws**.
 
@@ -106,7 +106,7 @@ Carnivores are in `+0xa4`, which `RebuildZOrder` places right after guppies (`+0
 
 1. Colour-fade step `0x004d6c50` (as for guppies, `food.md`).
 2. If there are **no aliens** (`+0xb8` and `+0xf4` empty): `0x004d6ef0`. While `+0x11c == −1`, hunger −= 1. If hunger == 304 (`+0xa4 + 4`), start the turning-hungry fade (`+0xa8 = 1`, `fade = 1`). Otherwise, if hunger < −1000, clamp it at −1000.
-3. **Starving** (`0x004d69d0`): `+0xac < 0` and hunger ≤ 0. In Virtual Tank the threshold is hunger ≤ −2160 instead. If starving: **die** (slot 88, `true`) and return false.
+3. **Starving** (`0x004d69d0`): `+0xac < 0` and hunger ≤ 0. The hunger ≤ −2160 threshold once listed for the Virtual Tank is on `app+0x880`, dead in Deluxe (`../sim/virtual-tank-sim.md#mode-flags`); a Virtual Tank fish (`+0xac ≥ 0`) never starves. If starving: **die** (slot 88, `true`) and return false.
 4. If hunger < 500: return the **prey chase** (slot 84).
 5. Otherwise return false.
 
@@ -210,7 +210,7 @@ Runs from `Fish::Update` step 5, only with no aliens on the board.
 
 1. `coin_timer (+0x220) += 1`. Unlike the guppy version: no stage gate and no `0x005e89cc` (35-tick) override.
 2. `0x004d7100(&coin_timer, interval +0x224)`. In the normal game this is `coin_timer ≥ interval`. Virtual Tank has its own rules there.
-3. On a drop: `coin_timer = 0`. If `0x004d6bd0` allows it (always outside Virtual Tank; in Virtual Tank it needs hunger ≥ 1): `Board::AddCoin(wx + 5, wy + 10, kind 4, 0, vy −1.0, owner 0)`, the same arguments as a guppy coin except the kind.
+3. On a drop: `coin_timer = 0`. If `0x004d6bd0` allows it (always: its hunger ≥ 1 test is on the dead `app+0x880`, `../sim/virtual-tank-sim.md#mode-flags`; the Virtual Tank's own drop rules are in that spec): `Board::AddCoin(wx + 5, wy + 10, kind 4, 0, vy −1.0, owner 0)`, the same arguments as a guppy coin except the kind.
 
 Kind 4 = **diamond**, $200 (`coin.md#values-0x004d53a0-normal-game`), list `+0xa8`, with the normal fall/rest/expiry. Its collect sound is fixed (no RNG). **No RNG** in the drop. No coin hint messages: those live in the guppy version's tail, `0x004f1502`.
 

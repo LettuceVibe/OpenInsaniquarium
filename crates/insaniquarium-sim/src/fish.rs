@@ -1424,7 +1424,9 @@ impl Fish {
                 self.hunger = -1000;
             }
         }
-        if self.hunger < 1 {
+        // A Virtual Tank fish (`+0xac >= 0`, never in Adventure) never
+        // starves (`0x004d69d0`).
+        if self.hunger < 1 && self.state_ac < 0 {
             self.die(w);
             return false;
         }
@@ -1475,6 +1477,9 @@ impl Fish {
         let (gain, cap, growth) = match food.level {
             0 => (500, 800, 1),
             1 => (700, 1000, 2),
+            // A Virtual Tank fish (`+0xac >= 0`, never in Adventure) takes
+            // a level-2 pellet as +500 cap 800 (virtual-tank-sim.md#growth).
+            _ if self.state_ac >= 0 => (500, 800, 2),
             _ => (1100, 1400, 3),
         };
         self.hunger = (self.hunger + gain).min(cap);
@@ -1920,10 +1925,13 @@ impl Fish {
             return;
         }
         // Pellet levels (`0x004f1ba0`): 0 +500 cap 800 growth 1; 1 +700 cap
-        // 1000 growth 2; 2 +1100 cap 1400 growth 3.
+        // 1000 growth 2; 2 +1100 cap 1400 growth 3. A Virtual Tank fish
+        // (`+0xac >= 0`, never in Adventure): level 1 +700 cap 1000, level
+        // 2 +500 cap 800; its growth is the record's (virtual_tank.rs).
         let (gain, cap, growth) = match food.level {
             0 => (500, 800, 1),
             1 => (700, 1000, 2),
+            _ if self.state_ac >= 0 => (500, 800, 2),
             _ => (1100, 1400, 3),
         };
         self.hunger += gain;

@@ -52,7 +52,7 @@ Confirmed: a coin appears at `(fish.wx + 5, fish.wy + 10)` on the tick the timer
 3. **Expiry:** if `expire ≠ 0`: when collected, cancel it (`expire = 0`). Otherwise `expire −= 1`, remove at 0, and **return**.
 4. **Collected:** glide to the counter, 1/7 of the remaining distance per tick, toward (550, 30) on each axis. When `widget_y < 40` (checked on the previous position): remove the coin and **bank** its value.
 5. **Falling:** `y += 1.5`. When `y ≥ 370`: `y = 370`, `floor_time += 1`. Once `floor_time ≥ limit`, start expiring (`expire = 5`; Shrapnel's bombs (kind 0x11, `pet-shrapnel.md`) are removed at once, which explodes them).
-   - limit: 20 normally; **150 on the tutorial level** (tank 1 level 1, and not a "skip tutorial" profile); 108 in Virtual Tank-like modes; 200 when `board+0x16c` is set.
+   - limit: 20 normally; **150 on the tutorial level** (tank 1 level 1, and not a "skip tutorial" profile); 108 with `app+0x880` set (dead in Deluxe, `../sim/virtual-tank-sim.md#mode-flags`; not a Virtual Tank value); 200 when `board+0x16c` is set.
 6. Set the widget position to `trunc(x), trunc(y)`.
 
 Coins update **after** fish (z-order: `+0xa8` coins are near the front).

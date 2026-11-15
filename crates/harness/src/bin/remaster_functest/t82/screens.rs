@@ -6,12 +6,10 @@ use crate::reg::{Reg, Skip};
 use insaniquarium_sim::profile::PET_COUNT;
 use insaniquarium_sim::virtual_screen::{SETUP_CHECKS, SetupHelp, SetupSpot, VtButton, VtInput};
 use insaniquarium_sim::virtual_tank::{
-    BACKDROP_NAMES, MOOD_TOP, NAME_MAX, VirtualTank, mood_label, pet_limit,
+    BACKDROP_NAMES, MoodLabel, NAME_MAX, VirtualTank, mood_label, pet_limit,
 };
 
-#[path = "../../../../../insaniquarium-app/src/vt_text.rs"]
-#[allow(dead_code)]
-mod vt_text;
+use crate::vt_text;
 use serde_json::json;
 
 fn three() -> VirtualTank {
@@ -349,7 +347,12 @@ pub fn register(r: &mut Reg) {
         fish_mut(&mut t, a).mood = 6;
         fish_mut(&mut t, b).mood = 0;
         let (f0, f1) = (&t.fish[0], &t.fish[1]);
-        json!({"mood_0": f1.mood_label(), "mood_6_is_top_label": MOOD_TOP.contains(&mood_label(6, f0.mood_variant)),
+        // The label text is the exe's (vt_text.rs); "" without the install.
+        let mood_0 = sexy_core::data_dir::DataDir::resolve(None)
+            .ok()
+            .map(|d| vt_text::VtTexts::load(d.root()).mood(f1.mood_label()).to_string())
+            .unwrap_or_default();
+        json!({"mood_0": mood_0, "mood_6_is_top_label": matches!(mood_label(6, f0.mood_variant), MoodLabel::Top(_)),
             "has_hometown": !f0.hometown().is_empty(), "interests": f0.interests.len()})
     });
 }

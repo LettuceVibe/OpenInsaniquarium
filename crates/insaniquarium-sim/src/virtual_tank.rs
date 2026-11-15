@@ -3,35 +3,109 @@
 //! its name, mood, meals today, growth and shell-drop counters; the days
 //! and mood rules, shell drops, buying and selling, and the save text.
 //!
-//! Spec: `docs/remaster-port/virtual-tank.md` §2 (persistence, days and
-//! mood), §3.4 (shell drops), §4.6 (buying/selling). Every rule here is
-//! `remaster` (read from `shell/virtual_model.gd`) unless noted. The sim
-//! never reads a clock: the app passes the current local day number in
-//! ([`day_number`]).
+//! Spec: `docs/re/sim/virtual-tank-sim.md` (Deluxe 1.1, `static`): the
+//! per-fish record, birth init, the day reconcile, meal credit, growth,
+//! shell drops, sell value and mood labels. The VT follows Deluxe whatever
+//! the Options "Remastered" toggle says. Where the Deluxe spec leaves
+//! something open the port's earlier (remaster-derived,
+//! `docs/remaster-port/virtual-tank.md`) behaviour is kept and marked. The
+//! sim never reads a clock: the app passes the local day number
+//! ([`day_number`]) and the Unix time in.
 
 use sexy_core::rand::MtRand;
 
 use crate::vt_bio;
 use crate::vt_store::{FishOffer, Offer, OfferKind, Upgrade};
 
-/// Fish allowed without / with the Bubbulator (`VM 7–8`).
+/// Fish allowed without / with the Bubbulator (`0x0053a890`: 10, or 20
+/// with `profile+0x90`).
 pub const CAPACITY: usize = 10;
 pub const CAPACITY_BUBBULATOR: usize = 20;
-/// Credited meals per day (`VM FEEDS_PER_DAY`).
+/// Credited meals per day (`0x004d6f90`).
 pub const FEEDS_PER_DAY: i32 = 3;
 pub const MOOD_MAX: i32 = 6;
-/// Shell-drop interval: base `4320 + r % 200`, minus 540 per mood point,
-/// never below 360 (`VM 14–16`, `drop_interval`).
+/// Shell-drop interval: `Rand() % 200 + 4320` per fish (`0x004d71d0`),
+/// minus 540 per mood point while above 360, never below 360
+/// (`0x004d7100`).
 pub const DROP_BASE_MIN: i32 = 4320;
 pub const DROP_MOOD_STEP: i32 = 540;
 pub const DROP_INTERVAL_FLOOR: i32 = 360;
-/// Backdrop price and resale (`VM 10–11`).
+/// A hungry fish (hunger < 0) holds its drop timer this far short.
+pub const DROP_HUNGRY_HOLD: i32 = 90;
+/// Backdrop price and resale (store spec; `0x00519470`).
 pub const BACKDROP_PRICE: i32 = 15_000;
 pub const BACKDROP_RESALE: i32 = 10_000;
-/// Feeder guppies at once (`VV _drop_special`: fewer than 4).
+/// Click pellets at once: `clamp(guppies + breeders, 5, 9)` (`0x0053a4f0`,
+/// global `0x005df58c`); see [`max_pellets`].
+pub const PELLETS_MIN: usize = 5;
+pub const PELLETS_MAX: usize = 9;
+/// The port's old fixed limits (remaster), kept for callers that predate
+/// the census rules: the most pellets ([`PELLETS_MAX`]) and a feeder cap
+/// only used for pets' babies (Prego), which Deluxe doesn't limit.
+pub const MAX_PELLETS: usize = PELLETS_MAX;
 pub const MAX_FEEDERS: usize = 4;
-/// Free pellets at once (`food_capacity 6`, `VV 1074`).
-pub const MAX_PELLETS: usize = 6;
+/// Seconds a full refund lasts after purchase (`0x004d68d0`).
+pub const REFUND_SECONDS: i64 = 86_400;
+/// Away longer than this (or the clock went back) and the transient
+/// objects are cleared on load (`0x005437b0`).
+pub const AWAY_CLEAR_SECONDS: i64 = 120;
+/// Board ticks between the all-fish day reconciles (`board+0x444 & 0x7ff`).
+pub const RECONCILE_TICKS: u32 = 2048;
+/// Hunger the record holds before its body first sets it.
+pub const HUNGER_UNSET: i32 = i32::MIN;
+/// A breeder's birth interval in the VT (`0x004f4030`).
+pub const BREED_INTERVAL: i32 = 2160;
+/// The Gekko special's food spawn interval (`+0x124 == 2`).
+pub const GEKKO_FOOD_INTERVAL: i32 = 540;
+/// Hometowns and interests rolled at birth (`0x004d66a0`): hometown
+/// `% 374 + 1`, interests `% 331`.
+pub const HOMETOWN_ROLL: u32 = 374;
+pub const INTEREST_ROLL: u32 = 331;
+
+/// Birth init (`0x004d6720`) on a record whose `born_time` is set: the
+/// day fields (last reconciled = `day`, care anchor = `day − 1`), mood 3,
+/// then the global-stream draws: mood-label variant `% 1000`, date
+/// variant `% 12`, hometown `% 374 + 1`, three distinct interests `% 331`
+/// (each redrawn while it repeats an earlier one).
+pub fn birth_init(f: &mut VtFish, day: i64, rng: &mut MtRand) {
+    f.last_reconciled_day = day;
+    f.care_day_anchor = day - 1;
+    f.mood = 3;
+    f.mood_variant = (rng.next_u31() % 1000) as i32;
+    f.date_variant = (rng.next_u31() % 12) as i32;
+    f.hometown = (rng.next_u31() % HOMETOWN_ROLL + 1) as i32;
+    let mut k = 0;
+    while k < 3 {
+        let v = (rng.next_u31() % INTEREST_ROLL) as i32;
+        if !f.interests[..k].contains(&v) {
+            f.interests[k] = v;
+            k += 1;
+        }
+    }
+}
+
+/// Click pellets allowed with `n` guppies and breeders shown
+/// (`0x0053a4f0`): 5..9.
+pub fn max_pellets(n: usize) -> usize {
+    n.clamp(PELLETS_MIN, PELLETS_MAX)
+}
+
+/// Shells for a coin kind in the VT (`0x004d53a0`); 0 for a kind that has
+/// none (kind 0, which a stage-0 plain guppy would make: `static`, treated
+/// as no drop).
+pub fn shells_of_kind(kind: i32) -> i32 {
+    match kind {
+        1 | 8 | 0x12 => 1,
+        2 | 9 => 2,
+        3 | 10 => 3,
+        4 | 5 | 11 | 12 => 5,
+        6 | 13 => 10,
+        7 | 14 => 20,
+        0x11 => 5,
+        0xf => 10,
+        _ => 0,
+    }
+}
 /// Shells start here on a new remaster profile; the Rust profile starts
 /// at 0 (spec §8.17). Not applied: shells belong to the Adventure profile.
 pub const REMASTER_START_SHELLS: i32 = 200;
@@ -62,22 +136,21 @@ pub fn clean_name(typed: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.chars().take(NAME_MAX).collect())
 }
 
-/// Mood labels 0..5 (`VM 22`); mood 6 picks from [`MOOD_TOP`].
-pub const MOOD_LABELS: [&str; 6] = [
-    "Horribly Depressed",
-    "Feeling Neglected",
-    "Quite Hungry",
-    "Contented",
-    "Happy",
-    "Chipper",
-];
-pub const MOOD_TOP: [&str; 5] = [
-    "Super Pumped",
-    "Lovin' It!",
-    "High on Life",
-    "Totally Stoked",
-    "Fish-tastic!",
-];
+/// Which mood label a fish shows (`0x004d65f0`). The texts are the
+/// original's and are not in this repository: the app reads them from the
+/// install (`vt_text.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoodLabel {
+    /// Mood 0..5: one label each.
+    State(i32),
+    /// Mood 6: one of five, by the record's `mood_variant % 5`.
+    Top(i32),
+    /// Any other mood value (unreachable: the port keeps mood in 0..6).
+    Other,
+}
+
+/// The number of mood-6 labels.
+pub const MOOD_TOP_COUNT: i32 = 5;
 
 /// Backdrop names by VT id (`VM BACKDROP_NAMES`; id 6 is remaster-only and
 /// not ported).
@@ -182,27 +255,45 @@ impl Species {
         }
     }
 
-    /// The feed-bar option this species eats (`VM CLASS_OPTION`, spec
-    /// §3.2): −1 = click pellets. Options 4–7 (the virtual-only species'
-    /// foods) are reported as the remaster does, but the feed bar only
-    /// offers the ported ones ([`VirtualTank::feed_bar_options`]); those
-    /// species eat pellets here.
+    /// The food category this species eats at stage 0 (`0x004d7210`
+    /// with diet 0): −1 = click pellets. See [`Self::food_option_at`].
     pub fn food_option(self) -> i32 {
+        self.food_option_at(0)
+    }
+
+    /// The food category by class and stage (vtable slot 70, diet 0):
+    /// guppies and breeders need nothing (pellets, −1); Oscar, Grubber and
+    /// BiFish 0 (feeder guppy); Penta 1 (star); Gekko 2 (larva); Ultra 3
+    /// (feeder Oscar); SylvesterFish 3 at stage 1, else 4 (feeder Ultra);
+    /// BallFish 7 at stage 0, 5 at stage 1, else 6.
+    pub fn food_option_at(self, stage: i32) -> i32 {
         match self {
             Species::Carnivore | Species::Guppycruncher | Species::BiFish => 0,
             Species::Starcatcher => 1,
             Species::Beetlemuncher => 2,
             Species::Ultravore => 3,
-            Species::SylvesterFish => 4,
-            Species::BallFish => 7,
+            Species::SylvesterFish => {
+                if stage == 1 {
+                    3
+                } else {
+                    4
+                }
+            }
+            Species::BallFish => match stage {
+                0 => 7,
+                1 => 5,
+                _ => 6,
+            },
             _ => -1,
         }
     }
 
-    /// Grows through stages 0..2 by meals: only guppies (`VM feed`).
-    /// remaster: C44 — Breeders used to grow here too.
+    /// Grows through stages 0..2 by credited meals: guppies
+    /// (`0x004f1ba0`), and breeders. `guess`: the Deluxe spec only covers
+    /// the guppy's Eat, but a VT breeder must reach stage 2 to have babies
+    /// (`0x004f4030`), so breeders grow by the same rule (no crown).
     pub fn grows(self) -> bool {
-        matches!(self, Species::Guppy)
+        matches!(self, Species::Guppy | Species::Breeder)
     }
 
     /// Half the board body's size: the record's centre is its body's
@@ -212,7 +303,9 @@ impl Species {
     }
 }
 
-/// A special diet (`f0`) → its feed-bar option (`VM SPECIAL_DIET_OPTION`).
+/// A special diet (`f0`, `+0xf0`) → its food category (`0x004d7210`):
+/// 1000 → 0, 1005 → 3, 1006 → 4, 3 → 6, 4 → 7, 5 → 5; others (0, 6, …) use
+/// the class rule.
 pub fn diet_option(f0: i32) -> Option<i32> {
     match f0 {
         1000 => Some(0),
@@ -281,6 +374,30 @@ pub struct VtFish {
     pub vy: f64,
     pub frame: i32,
     pub ticks: i32,
+    /// Purchase (or birth) time, Unix seconds (`+0xd0`).
+    pub born_time: i64,
+    /// Purchase-date variant, `Rand() % 12` (`+0xd8`).
+    pub date_variant: i32,
+    /// Money-back flag (`+0x111`): a full refund while set and within 24 h.
+    pub money_back: bool,
+    /// Gold-capable (`+0x22a`): richer guppy drops, half refund.
+    pub gold: bool,
+    /// The body's hunger (`+0x9c`), kept with the record and saved;
+    /// [`HUNGER_UNSET`] until the body first sets it.
+    pub hunger: i32,
+    /// VT babies made (`+0x1dc`, breeders).
+    pub babies: i32,
+    /// The breeder this VT baby came from, if any.
+    pub parent: Option<u32>,
+}
+
+/// What a credited meal did ([`VtFish::feed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Meal {
+    /// The fish grew a stage (sound GROW).
+    pub grew: bool,
+    /// The fish was crowned (stage 4, sound CROWNED).
+    pub crowned: bool,
 }
 
 /// Bought upgrades (`upgrades`).
@@ -355,6 +472,24 @@ pub struct VirtualTank {
     /// not built (spec phase 4), so they hold their new-tank values.
     pub active_alien: Option<i32>,
     pub alien_effect: i32,
+    /// Unix time of the last save (the Board::Save timestamp); 0 = never.
+    pub saved_at: i64,
+    /// Transient objects as they were at the save: kept only if the tank
+    /// is entered again within [`AWAY_CLEAR_SECONDS`] (`0x005437b0`).
+    pub transients: Transients,
+}
+
+/// The transient objects carried across a short absence (`0x005437b0`
+/// keeps them unless away > 120 s): loose shells and larvæ, and the feeder
+/// guppies and Oscars. Pellets and feed-strip foods are not carried (they
+/// sink away in seconds; port deviation, noted in the spec).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Transients {
+    /// `(x, y, shells, coin kind, larva)`.
+    pub drops: Vec<(f64, f64, i32, i32, bool)>,
+    /// Feeder guppies' and feeder Oscars' body top-left.
+    pub feeders: Vec<(i32, i32)>,
+    pub feeder_carnivores: Vec<(i32, i32)>,
 }
 
 /// What a purchase can fail on (`VM buy`).
@@ -385,6 +520,16 @@ pub struct DropEvent {
     pub shells: i32,
     /// A Guppycruncher's rising larva instead of a falling shell.
     pub larva: bool,
+    /// The coin kind (`0x004d53a0`; 0 for a larva).
+    pub kind: i32,
+    /// The Gekko special (id 2) asks for a food spawn instead of a shell
+    /// (every 540 ticks); `x`, `y`, `shells` are unused.
+    pub food: bool,
+    /// The record that dropped it.
+    pub id: u32,
+    /// A breeder's birth timer fired: a VT baby or a feeder baby
+    /// ([`VirtualTank::breeder_baby`]); `x`, `y` are the birth spot.
+    pub breed: bool,
 }
 
 /// A draw `0..n` for the shell-drop baselines: the port's [`MtRand`], or
@@ -486,96 +631,214 @@ pub fn purchase_date(day: i64) -> String {
     format!("{} {:02} {}", MONTHS[(m - 1) as usize], d, y)
 }
 
-/// `VM mood_label`.
-pub fn mood_label(mood: i32, variant: i32) -> &'static str {
-    let m = mood.clamp(0, MOOD_MAX);
-    if m == MOOD_MAX {
-        MOOD_TOP[variant.rem_euclid(MOOD_TOP.len() as i32) as usize]
-    } else {
-        MOOD_LABELS[m as usize]
+/// The mood label for a mood and the record's label variant
+/// (`0x004d65f0`): moods 0..5 one each, 6 one of five by `variant % 5`,
+/// anything else [`MoodLabel::Other`].
+pub fn mood_label(mood: i32, variant: i32) -> MoodLabel {
+    match mood {
+        0..=5 => MoodLabel::State(mood),
+        MOOD_MAX => MoodLabel::Top(variant.rem_euclid(MOOD_TOP_COUNT)),
+        _ => MoodLabel::Other,
     }
 }
 
-/// `VM drop_interval`: ticks between shell drops for a baseline and mood.
-/// The mood is capped at 6 but not raised to 0: a negative mood makes the
-/// interval longer (remaster: C44, T2491).
+/// The effective drop interval for a fish's interval and mood
+/// (`0x004d7100`): above 360 it shrinks by 540 per mood point, not below
+/// 360. The mood isn't clamped (the record keeps it in 0..6).
 pub fn drop_interval(baseline: i32, mood: i32) -> i32 {
-    let b = baseline.clamp(DROP_BASE_MIN, DROP_BASE_MIN + 199);
-    (b - mood.min(MOOD_MAX) * DROP_MOOD_STEP).max(DROP_INTERVAL_FLOOR)
+    if baseline > DROP_INTERVAL_FLOOR {
+        (baseline - mood * DROP_MOOD_STEP).max(DROP_INTERVAL_FLOOR)
+    } else {
+        baseline
+    }
 }
 
 impl VtFish {
-    /// `VM reconcile`: on a new day, lose a mood point per whole day missed
-    /// since the last day of three meals (the day after it is free), and
-    /// reset today's meals.
+    /// The day reconcile without the money-back check
+    /// ([`Self::reconcile_at`]): on a day other than the last reconciled
+    /// one, `miss = day − anchor − 1` (a negative miss moves the anchor to
+    /// today and costs nothing), mood −= miss (not below 0), meals reset.
+    /// The anchor only moves on a third meal, so successive reconciles
+    /// compound (`0x004d6780`).
     pub fn reconcile(&mut self, day: i64) {
-        if day > self.last_reconciled_day {
-            let missed = (day - self.care_day_anchor - 1).max(0);
-            self.mood = (i64::from(self.mood) - missed).max(0) as i32;
+        if day != self.last_reconciled_day {
+            let mut miss = day - self.care_day_anchor - 1;
+            if miss < 0 {
+                self.care_day_anchor = day;
+                miss = 0;
+            }
+            self.mood = (i64::from(self.mood) - miss).max(0) as i32;
             self.feeds_today = 0;
             self.last_reconciled_day = day;
         }
     }
 
-    /// `VM feed`: credit one meal. `None` when it has had its three today
-    /// (the food is still eaten); else `Some(shells)` paid for it (the
-    /// Starcatcher's 5 every third meal).
-    pub fn feed(&mut self, day: i64, nutrition: i32) -> Option<i32> {
+    /// `0x004d6780(day, now)`: the money-back flag clears 24 h after the
+    /// purchase (or when the clock went back before it), then
+    /// [`Self::reconcile`].
+    pub fn reconcile_at(&mut self, day: i64, now: i64) {
+        if self.money_back && (now - self.born_time >= REFUND_SECONDS || now < self.born_time) {
+            self.money_back = false;
+        }
+        self.reconcile(day);
+    }
+
+    /// Meal credit (`0x004d6f90`): reconcile, then count the meal if fewer
+    /// than three today; the third raises mood (max 6) and moves the care
+    /// anchor to today.
+    pub fn meal_credit(&mut self, day: i64) -> bool {
         self.reconcile(day);
         if self.feeds_today >= FEEDS_PER_DAY {
-            return None;
+            return false;
         }
         self.feeds_today += 1;
         if self.feeds_today == FEEDS_PER_DAY {
             self.mood = (self.mood + 1).min(MOOD_MAX);
             self.care_day_anchor = day;
         }
-        if self.species.grows() && self.stage < 2 {
-            // remaster: nutrition is only ever 0 or 1, so the Food Upgrade
-            // never speeds growth (spec §8.5); kept.
-            self.growth_progress += if nutrition >= 2 { 2 } else { 1 };
-            if self.growth_progress >= self.growth_threshold {
-                self.stage += 1;
-                self.growth_progress = 0;
-            }
-        }
         self.total_feeds += 1;
-        let mut reward = 0;
-        if self.species == Species::Starcatcher {
-            self.penta_feeds += 1;
-            if self.penta_feeds >= 3 {
-                self.penta_feeds = 0;
-                reward = 5;
-            }
-        }
-        Some(reward)
+        true
     }
 
-    /// `VM shell_value`: shells per timed drop (0 = no drop).
-    pub fn shell_value(&self) -> i32 {
+    /// Does an eat earn a meal credit? Guppies with special id 0 don't
+    /// (`0x004f1ba0`: `+0x124 != 0`); every other VT fish does.
+    pub fn credits_meals(&self) -> bool {
+        !(self.species == Species::Guppy && self.sid == 0)
+    }
+
+    /// A meal eaten on `day` with the board's food level (0, or 2 with the
+    /// Food Upgrade). `None` when no credit was given (three already today,
+    /// or [`Self::credits_meals`] is false); growth only moves on a credit
+    /// (guppies: +1, +2 at food level 2; grow at the threshold while below
+    /// stage 2; crowned at 8× the threshold from stage 2,
+    /// `docs/re/sim/virtual-tank-sim.md#growth`).
+    pub fn feed(&mut self, day: i64, food_level: i32) -> Option<Meal> {
+        if !self.credits_meals() || !self.meal_credit(day) {
+            return None;
+        }
+        let mut meal = Meal::default();
+        if self.species.grows() {
+            self.growth_progress += if food_level == 2 { 2 } else { 1 };
+            if self.growth_progress >= self.growth_threshold {
+                if self.stage < 2 {
+                    self.stage += 1;
+                    self.growth_progress = 0;
+                    meal.grew = true;
+                }
+                if self.species == Species::Guppy
+                    && self.growth_progress >= 8 * self.growth_threshold
+                    && self.stage >= 2
+                    && self.stage != 4
+                {
+                    self.stage = 4;
+                    meal.crowned = true;
+                }
+            }
+        }
+        Some(meal)
+    }
+
+    /// A Starcatcher ate a star (`0x004d8e70`): every third one, counted
+    /// whether or not the meal was credited, asks for a 5-shell drop
+    /// (subject to the drops setting, [`VirtualTank::star_eaten`]).
+    pub fn star_eaten(&mut self) -> bool {
+        self.penta_feeds += 1;
+        if self.penta_feeds >= 3 {
+            self.penta_feeds = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The coin kind of a timed drop (`0x004d53a0` / slot 81), `None` for
+    /// no drop. Guppies: plain kind = stage (stage 0: none), gold-capable
+    /// 1→4, 2→6, 4→7, other→2; special 0 always 7, special 5 7 from stage
+    /// 2. Oscar 4, Ultra 7, SylvesterFish 6 at stage 1 else 7, BallFish 2
+    /// at stage 1, 4 at stage 2, else 1, BiFish 2, Gekko 6. Starcatchers
+    /// (their drop is per star), Grubbers (a larva), Breeders: none.
+    pub fn drop_kind(&self) -> Option<i32> {
         let s = self.stage;
-        match self.species {
-            Species::Carnivore => 5,
-            Species::Ultravore => 20,
-            Species::BiFish => 2,
-            Species::Beetlemuncher => 10,
+        let k = match self.species {
+            Species::Guppy => {
+                if self.sid == 0 || (self.sid == 5 && s >= 2) {
+                    7
+                } else if self.gold {
+                    match s {
+                        1 => 4,
+                        2 => 6,
+                        4 => 7,
+                        _ => 2,
+                    }
+                } else {
+                    s
+                }
+            }
+            Species::Carnivore => 4,
+            Species::Ultravore => 7,
             Species::SylvesterFish => {
                 if s == 1 {
-                    10
+                    6
                 } else {
-                    20
+                    7
                 }
             }
             Species::BallFish => match s {
                 1 => 2,
-                s if s >= 2 => 5,
+                2 => 4,
                 _ => 1,
             },
-            Species::Guppy => [0, 2, 5, 10, 20][s.clamp(0, 4) as usize],
-            // The Guppycruncher's drop is a larva worth 7 (tick_drops), not
-            // a shell (remaster: C44, T2520).
-            Species::Guppycruncher | Species::Starcatcher | Species::Breeder => 0,
+            Species::BiFish => 2,
+            Species::Beetlemuncher => 6,
+            Species::Guppycruncher | Species::Starcatcher | Species::Breeder => return None,
+        };
+        (shells_of_kind(k) > 0).then_some(k)
+    }
+
+    /// Shells per timed drop (0 = no drop): [`shells_of_kind`] of
+    /// [`Self::drop_kind`].
+    pub fn shell_value(&self) -> i32 {
+        self.drop_kind().map_or(0, shells_of_kind)
+    }
+
+    /// Resale value (`0x004d68d0` and the class overrides, store spec
+    /// §Selling): −1 = full refund while the money-back flag is set and
+    /// within 24 h of purchase (a gold-capable guppy gets half instead),
+    /// else half the price; Breeder and BallFish ×2 at stage 1, ×3 at
+    /// stage 2; SylvesterFish ×3 at stage 2. The `+0x229` multiplier of
+    /// the guppy override is not modelled (no record field for it).
+    pub fn resale(&self, now: i64) -> i32 {
+        let full = self.money_back && now - self.born_time <= REFUND_SECONDS;
+        let mut v = if full { -1 } else { self.purchase_price / 2 };
+        if self.species == Species::Guppy && self.gold && v == -1 {
+            v = self.purchase_price / 2;
         }
+        if v > 0 {
+            v *= match (self.species, self.stage) {
+                (Species::Breeder | Species::BallFish, 1) => 2,
+                (Species::Breeder | Species::BallFish, 2) => 3,
+                (Species::SylvesterFish, 2) => 3,
+                _ => 1,
+            };
+        }
+        v
+    }
+
+    /// The shells selling it pays (`0x0052a090`): the resale value, or the
+    /// full price when that is −1 (or 0).
+    pub fn sell_value(&self, now: i64) -> i32 {
+        let r = self.resale(now);
+        if r > 0 { r } else { self.purchase_price.max(0) }
+    }
+
+    /// The fish's hungry look on the board (`0x004d6f30`): hunger ≤ 300, no
+    /// colour fade running, and fewer than three meals today unless
+    /// "always show hungry" is on.
+    pub fn hungry_look(&self, fading: bool, always_show_hungry: bool) -> bool {
+        self.hunger != HUNGER_UNSET
+            && self.hunger <= 300
+            && !fading
+            && (self.feeds_today < FEEDS_PER_DAY || always_show_hungry)
     }
 
     /// "Likes A, B, and C." (`VM` interests line; the exe's format).
@@ -596,13 +859,14 @@ impl VtFish {
             .unwrap_or("Virtual Tank")
     }
 
-    pub fn mood_label(&self) -> &'static str {
+    pub fn mood_label(&self) -> MoodLabel {
         mood_label(self.mood, self.mood_variant)
     }
 
-    /// `VM food_option`: a special diet overrides the species' option.
+    /// The food category this fish needs (`0x004d7210`): a special diet
+    /// overrides the class-and-stage rule; −1 = click pellets.
     pub fn food_option(&self) -> i32 {
-        diet_option(self.f0).unwrap_or_else(|| self.species.food_option())
+        diet_option(self.f0).unwrap_or_else(|| self.species.food_option_at(self.stage))
     }
 
     /// The remaster's record position: the body's centre (`VV 1155`).
@@ -631,10 +895,18 @@ impl VirtualTank {
             pet_counters: Vec::new(),
             active_alien: None,
             alien_effect: 0,
+            saved_at: 0,
+            transients: Transients::default(),
         }
     }
 
-    /// `VM capacity`.
+    /// The board's food level (global `0x005e89dc`): 2 once the Food
+    /// Upgrade is bought, else 0.
+    pub fn food_level(&self) -> i32 {
+        if self.upgrades.food_upgrade { 2 } else { 0 }
+    }
+
+    /// Fish allowed (`0x0053a890`).
     pub fn capacity(&self) -> usize {
         if self.upgrades.bubbulator {
             CAPACITY_BUBBULATOR
@@ -651,11 +923,39 @@ impl VirtualTank {
         self.fish.iter_mut().find(|f| f.id == id)
     }
 
-    /// `VM reconcile_all`.
+    /// The day reconcile of every fish, hidden ones included
+    /// (`0x0053a450`), without the money-back check.
     pub fn reconcile_all(&mut self, day: i64) {
         for f in &mut self.fish {
             f.reconcile(day);
         }
+    }
+
+    /// [`Self::reconcile_all`] with the money-back check
+    /// ([`VtFish::reconcile_at`]).
+    pub fn reconcile_all_at(&mut self, day: i64, now: i64) {
+        for f in &mut self.fish {
+            f.reconcile_at(day, now);
+        }
+    }
+
+    /// The food census (`0x0053a3c0` / `0x004d7210`): how many shown fish
+    /// need each of the 8 food categories.
+    pub fn food_census(&self) -> [i32; 8] {
+        let mut c = [0; 8];
+        for f in self.fish.iter().filter(|f| !f.hidden) {
+            if let Ok(k) = usize::try_from(f.food_option())
+                && k < 8
+            {
+                c[k] += 1;
+            }
+        }
+        c
+    }
+
+    /// The VT baby of breeder `id`, if it has one in the tank.
+    pub fn baby_of(&self, id: u32) -> Option<&VtFish> {
+        self.fish.iter().find(|f| f.parent == Some(id))
     }
 
     /// Named specials owned (by `sid`), for the store generator.
@@ -682,9 +982,29 @@ impl VirtualTank {
         }
     }
 
-    /// `VM new_fish`: a record for a bought fish. `rng` rolls the bio
-    /// (cosmetic; the remaster uses a separate random stream for it).
+    /// [`Self::new_fish_at`] for a purchase at the start of `day` (callers
+    /// without a clock: tests, previews).
     pub fn new_fish(&mut self, o: &FishOffer, price: i32, day: i64, rng: &mut MtRand) -> VtFish {
+        self.new_fish_at(o, price, day, day * 86_400, rng)
+    }
+
+    /// A record for a bought fish (`0x00531990`, then birth init
+    /// `0x004d6720`), bought at Unix time `now` on `day`. `rng` is the
+    /// global stream (`Sexy::Rand`); the draws, in order: the VT ctor's
+    /// growth threshold `% 9 + 12` (guppies and breeders) and drop
+    /// interval `% 200 + 4320`; then birth init's mood-label variant
+    /// `% 1000`, date variant `% 12`, hometown `% 374 + 1` and three
+    /// distinct interests `% 331`. The ctor's draws are `static` (the
+    /// order within the ctor follows `fish-guppy.md` R4/R6; other classes
+    /// are assumed to draw the interval only).
+    pub fn new_fish_at(
+        &mut self,
+        o: &FishOffer,
+        price: i32,
+        day: i64,
+        now: i64,
+        rng: &mut MtRand,
+    ) -> VtFish {
         let n = self.next_id;
         self.next_id += 1;
         let name = if o.name.is_empty() {
@@ -692,19 +1012,14 @@ impl VirtualTank {
         } else {
             o.name.clone()
         };
-        let hometown = (rng.next_u31() % (vt_bio::HOMETOWNS.len() as u32 - 1) + 1) as i32;
-        let mut interests = [0; 3];
-        let mut k = 0;
-        while k < 3 {
-            let v = (rng.next_u31() % vt_bio::INTERESTS.len() as u32) as i32;
-            if !interests[..k].contains(&v) {
-                interests[k] = v;
-                k += 1;
-            }
-        }
-        let mood_variant = (rng.next_u31() % 1000) as i32;
+        let growth_threshold = if o.species.grows() {
+            (rng.next_u31() % 9 + 12) as i32
+        } else {
+            12 + (n as i32 * 5) % 9
+        };
+        let drop_baseline = DROP_BASE_MIN + (rng.next_u31() % 200) as i32;
         let (cx, cy) = (80 + (n as i32 * 83) % 480, 105 + (n as i32 * 67) % 250);
-        VtFish {
+        let mut f = VtFish {
             id: n,
             born: day,
             species: o.species,
@@ -725,35 +1040,58 @@ impl VirtualTank {
             total_feeds: 0,
             mood: 3,
             last_reconciled_day: day,
-            care_day_anchor: day,
+            care_day_anchor: day - 1,
             stage: 0,
             growth_progress: 0,
-            growth_threshold: 12 + (n as i32 * 5) % 9,
+            growth_threshold,
             drop_counter: 0,
-            drop_baseline: 0,
+            drop_baseline,
             penta_feeds: 0,
             x: cx - 40,
             y: cy - 40,
             hidden: false,
-            hometown,
-            interests,
-            mood_variant,
+            hometown: 0,
+            interests: [0; 3],
+            mood_variant: 0,
             special: o.category() != 9,
             vx: if n % 2 == 1 { -0.35 } else { 0.35 },
             vy: 0.12,
             frame: 0,
             ticks: 0,
-        }
+            born_time: now,
+            date_variant: 0,
+            money_back: true,
+            gold: false,
+            hunger: HUNGER_UNSET,
+            babies: 0,
+            parent: None,
+        };
+        birth_init(&mut f, day, rng);
+        f
     }
 
-    /// `VM buy`: pay for `offer` and apply it. Fish are appended (the new
-    /// record's id is returned); an upgrade turns its setting on; a
-    /// backdrop is added and selected.
+    /// [`Self::buy_at`] at the start of `day`.
     pub fn buy(
         &mut self,
         offer: &Offer,
         shells: &mut i32,
         day: i64,
+        rng: &mut MtRand,
+    ) -> Result<Option<u32>, BuyError> {
+        self.buy_at(offer, shells, day, day * 86_400, rng)
+    }
+
+    /// Pay for `offer` and apply it (`0x0052bd70`): shells −= price
+    /// (floored at 0); a fish is created and appended (its id returned); the
+    /// Bubbulator turns its display on and restarts its cycle; the
+    /// Attractor turns on; the Food Upgrade sets food level 2; a backdrop
+    /// is owned and selected. `rng` is the global stream.
+    pub fn buy_at(
+        &mut self,
+        offer: &Offer,
+        shells: &mut i32,
+        day: i64,
+        now: i64,
         rng: &mut MtRand,
     ) -> Result<Option<u32>, BuyError> {
         if *shells < offer.price {
@@ -769,6 +1107,7 @@ impl VirtualTank {
                     Upgrade::Bubbulator => {
                         self.upgrades.bubbulator = true;
                         self.settings.show_bubbulator = true;
+                        self.bubbulator_counter = 0;
                     }
                     Upgrade::AlienAttractor => {
                         self.upgrades.alien_attractor = true;
@@ -789,24 +1128,120 @@ impl VirtualTank {
                 if self.fish.len() >= self.capacity() {
                     return Err(BuyError::TankFull);
                 }
-                let f = self.new_fish(o, offer.price, day, rng);
+                let f = self.new_fish_at(o, offer.price, day, now, rng);
                 id = Some(f.id);
                 self.fish.push(f);
             }
         }
-        *shells -= offer.price;
+        *shells = (*shells - offer.price).max(0);
         Ok(id)
     }
 
-    /// `VM sell`: remove the fish and refund its full price (at least 1;
-    /// the "one day money back guarantee" isn't enforced).
-    pub fn sell(&mut self, id: u32, shells: &mut i32) -> bool {
+    /// Sell fish `id` at Unix time `now` (`0x0052a090`): pay
+    /// [`VtFish::sell_value`] (the shell total capped at 9,999,999) and
+    /// remove it; its VT baby, if any, stays as an ordinary fish.
+    pub fn sell(&mut self, id: u32, shells: &mut i32, now: i64) -> bool {
         let Some(i) = self.fish.iter().position(|f| f.id == id) else {
             return false;
         };
         let f = self.fish.remove(i);
-        *shells = (*shells + f.purchase_price.max(1)).min(9_999_999);
+        *shells = (*shells + f.sell_value(now)).clamp(0, 9_999_999);
+        for b in &mut self.fish {
+            if b.parent == Some(id) {
+                b.parent = None;
+            }
+        }
         true
+    }
+
+    /// A breeder's VT baby (`0x004f3f00`): when breeder `parent` is at
+    /// stage 2, has no VT baby yet (`+0x1dc <= 0`) and the tank has room,
+    /// a guppy record copied from the parent (`0x004f21e0`: colours,
+    /// features, price), with birth init, the parent's name plus `suffix`
+    /// (the exe's 4-char string, given by the app), born now, hometown 0
+    /// and gold-capable, at the parent's body + (5, 10). The parent's baby
+    /// count goes up. `None` when the rules say no (then the breeder makes
+    /// a feeder baby if feeders are short). `rng` is the global stream.
+    pub fn breeder_baby(
+        &mut self,
+        parent: u32,
+        day: i64,
+        now: i64,
+        suffix: &str,
+        rng: &mut MtRand,
+    ) -> Option<u32> {
+        let p = self.fish(parent)?.clone();
+        if p.species != Species::Breeder
+            || p.stage < 2
+            || p.babies > 0
+            || self.fish.len() >= self.capacity()
+        {
+            return None;
+        }
+        let n = self.next_id;
+        self.next_id += 1;
+        let threshold = (rng.next_u31() % 9 + 12) as i32;
+        let interval = DROP_BASE_MIN + (rng.next_u31() % 200) as i32;
+        let mut name: String = p.name.clone();
+        name.push_str(suffix);
+        let mut b = VtFish {
+            id: n,
+            born: day,
+            species: Species::Guppy,
+            name: name.chars().take(NAME_MAX).collect(),
+            feeds_today: 0,
+            total_feeds: 0,
+            mood: 3,
+            stage: 0,
+            growth_progress: 0,
+            growth_threshold: threshold,
+            drop_counter: 0,
+            drop_baseline: interval,
+            penta_feeds: 0,
+            x: p.x + 5,
+            y: p.y + 10,
+            hidden: false,
+            hometown: 0,
+            sid: -1,
+            special: false,
+            frame: 0,
+            ticks: 0,
+            born_time: now,
+            money_back: true,
+            gold: true,
+            hunger: HUNGER_UNSET,
+            babies: 0,
+            parent: Some(parent),
+            ..p
+        };
+        birth_init(&mut b, day, rng);
+        b.hometown = 0;
+        self.fish.push(b);
+        if let Some(p) = self.fish_mut(parent) {
+            p.babies += 1;
+        }
+        Some(n)
+    }
+
+    /// A Starcatcher ate a star: every third one drops 5 shells (coin kind
+    /// 5) at its body + (5, −12), if shell drops are allowed (`0x004d8e70`
+    /// behind `0x004d70b0`).
+    pub fn star_eaten(&mut self, id: u32) -> Option<DropEvent> {
+        let allow = self.settings.allow_shell_drops;
+        let f = self.fish_mut(id)?;
+        if !f.star_eaten() || !allow {
+            return None;
+        }
+        Some(DropEvent {
+            x: f.x + 5,
+            y: f.y - 12,
+            shells: shells_of_kind(5),
+            larva: false,
+            kind: 5,
+            food: false,
+            id,
+            breed: false,
+        })
     }
 
     /// `VM toggle_pet`: take pet `id` out of the tank if it is displayed,
@@ -859,59 +1294,104 @@ impl VirtualTank {
         true
     }
 
-    /// The shell-drop half of `VM step` (`move = false`), once per tick
-    /// while the tank is shown: each fish's counter, and a drop when it
-    /// reaches the interval for its mood. One draw for each new baseline.
+    /// The shell drops, once per board tick for every shown fish (hidden
+    /// fish are off the board and don't drop): its timer and the drop
+    /// check (`0x004d7100`). A fish without an interval (an old save) draws
+    /// one from `rng` (`% 200 + 4320`, the ctor's draw). Breeders run their
+    /// 2160-tick birth timer instead (an event with `breed`, only while
+    /// drops are allowed, `0x004d70b0`); the Gekko special (id 2) its
+    /// 540-tick food timer (`food`); Starcatchers drop per star
+    /// ([`Self::star_eaten`]).
     pub fn tick_drops(&mut self, rng: &mut impl DropRng) -> Vec<DropEvent> {
+        let allow = self.settings.allow_shell_drops;
         let mut out = Vec::new();
-        if !self.settings.allow_shell_drops {
-            return out;
-        }
-        for f in &mut self.fish {
-            if f.drop_baseline == 0 {
+        for f in self.fish.iter_mut().filter(|f| !f.hidden) {
+            let ev = |x: i32, y: i32, shells: i32, kind: i32| DropEvent {
+                x,
+                y,
+                shells,
+                larva: false,
+                kind,
+                food: false,
+                id: f.id,
+                breed: false,
+            };
+            match f.species {
+                Species::Starcatcher => continue,
+                Species::Breeder => {
+                    f.drop_counter += 1;
+                    if f.drop_counter >= BREED_INTERVAL {
+                        f.drop_counter = 0;
+                        if allow {
+                            out.push(DropEvent {
+                                breed: true,
+                                ..ev(f.x + 5, f.y + 10, 0, 0)
+                            });
+                        }
+                    }
+                    continue;
+                }
+                Species::Beetlemuncher if f.sid == 2 => {
+                    f.drop_counter += 1;
+                    if f.drop_counter >= GEKKO_FOOD_INTERVAL {
+                        f.drop_counter = 0;
+                        out.push(DropEvent {
+                            food: true,
+                            ..ev(f.x, f.y, 0, 0)
+                        });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if f.drop_baseline <= 0 {
                 f.drop_baseline = DROP_BASE_MIN + rng.below(200) as i32;
             }
             f.drop_counter += 1;
-            if f.drop_counter >= drop_interval(f.drop_baseline, f.mood) {
-                f.drop_counter = 0;
-                f.drop_baseline = DROP_BASE_MIN + rng.below(200) as i32;
-                // Offsets are from the body's centre, as the remaster's
-                // records hold it (remaster: C46).
-                let (cx, cy) = f.centre();
-                if f.species == Species::Guppycruncher {
-                    out.push(DropEvent {
-                        x: cx + 4,
-                        y: cy - 10,
-                        shells: 7,
-                        larva: true,
-                    });
-                } else {
-                    let v = f.shell_value();
-                    if v > 0 {
-                        let (dx, dy) = if f.species == Species::Ultravore {
-                            (40, 90)
-                        } else {
-                            (5, 10)
-                        };
-                        out.push(DropEvent {
-                            x: cx + dx,
-                            y: cy + dy,
-                            shells: v,
-                            larva: false,
-                        });
-                    }
+            let eff = drop_interval(f.drop_baseline, f.mood);
+            if !allow {
+                // Drops off: the timer keeps resetting.
+                if f.drop_counter > eff {
+                    f.drop_counter = 0;
                 }
+                continue;
+            }
+            if f.hunger != HUNGER_UNSET && f.hunger < 0 {
+                // Hungry: held 90 ticks short until fed.
+                if f.drop_counter > eff {
+                    f.drop_counter = eff - DROP_HUNGRY_HOLD;
+                }
+                continue;
+            }
+            if f.drop_counter < eff {
+                continue;
+            }
+            f.drop_counter = 0;
+            if f.species == Species::Guppycruncher {
+                // A larva at (wx + 4, wy − 10), worth 7 (`objects/larva.md`).
+                out.push(DropEvent {
+                    larva: true,
+                    ..ev(f.x + 4, f.y - 10, 7, 0)
+                });
+            } else if let Some(k) = f.drop_kind() {
+                let (dx, dy) = if f.species == Species::Ultravore {
+                    (40, 90)
+                } else {
+                    (5, 10)
+                };
+                out.push(ev(f.x + dx, f.y + dy, shells_of_kind(k), k));
             }
         }
         out
     }
 
-    /// The feed-bar options for the fish in the tank, distinct and sorted
-    /// (`VM feed_options`), 0..=7.
+    /// The food categories the shown fish need, distinct and sorted
+    /// (the categories with census > 0, [`Self::food_census`]), 0..=7.
     pub fn feed_options(&self) -> Vec<i32> {
         let mut v: Vec<i32> = self
             .fish
             .iter()
+            .filter(|f| !f.hidden)
             .map(VtFish::food_option)
             .filter(|&o| o >= 0)
             .collect();
@@ -933,7 +1413,7 @@ impl VirtualTank {
     pub fn to_text(&self) -> String {
         let b = |v: bool| v as u8;
         let mut s =
-            String::from("# OpenInsaniquarium Virtual Tank (written by the game).\nversion=1\n");
+            String::from("# OpenInsaniquarium Virtual Tank (written by the game).\nversion=2\n");
         let mut kv = |k: &str, v: String| {
             s.push_str(k);
             s.push('=');
@@ -990,6 +1470,30 @@ impl VirtualTank {
             kv("active_alien", a.to_string());
         }
         kv("alien_effect", self.alien_effect.to_string());
+        kv("saved_at", self.saved_at.to_string());
+        let tr = &self.transients;
+        if !tr.drops.is_empty() {
+            kv(
+                "transients.drops",
+                tr.drops
+                    .iter()
+                    .map(|(x, y, v, k, l)| format!("{x}:{y}:{v}:{k}:{}", b(*l)))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        let pts = |v: &[(i32, i32)]| {
+            v.iter()
+                .map(|(x, y)| format!("{x}:{y}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if !tr.feeders.is_empty() {
+            kv("transients.feeders", pts(&tr.feeders));
+        }
+        if !tr.feeder_carnivores.is_empty() {
+            kv("transients.feeder_carnivores", pts(&tr.feeder_carnivores));
+        }
         if self.sold_day != i64::MIN {
             kv("sold_day", self.sold_day.to_string());
             kv("sold_slots", join(&self.sold_slots));
@@ -1042,6 +1546,17 @@ impl VirtualTank {
             fk("vy", f.vy.to_string());
             fk("frame", f.frame.to_string());
             fk("ticks", f.ticks.to_string());
+            fk("born_time", f.born_time.to_string());
+            fk("date_variant", f.date_variant.to_string());
+            fk("money_back", b(f.money_back).to_string());
+            fk("gold", b(f.gold).to_string());
+            if f.hunger != HUNGER_UNSET {
+                fk("hunger", f.hunger.to_string());
+            }
+            fk("babies", f.babies.to_string());
+            if let Some(p) = f.parent {
+                fk("parent", p.to_string());
+            }
         }
         s
     }
@@ -1122,6 +1637,21 @@ impl VirtualTank {
                 "alien_effect" => set!(t.alien_effect, v.parse().ok()),
                 "sold_day" => set!(t.sold_day, v.parse().ok()),
                 "sold_slots" => t.sold_slots = split(v),
+                "saved_at" => set!(t.saved_at, v.parse().ok()),
+                "transients.drops" => {
+                    t.transients.drops = v
+                        .split(',')
+                        .filter_map(|e| {
+                            let p: Vec<&str> = e.split(':').map(str::trim).collect();
+                            let [x, y, sh, k, l] = p[..] else { return None };
+                            let (x, y): (f64, f64) = (x.parse().ok()?, y.parse().ok()?);
+                            (x.is_finite() && y.is_finite()).then_some(())?;
+                            Some((x, y, sh.parse().ok()?, k.parse().ok()?, l == "1"))
+                        })
+                        .collect()
+                }
+                "transients.feeders" => t.transients.feeders = points(v),
+                "transients.feeder_carnivores" => t.transients.feeder_carnivores = points(v),
                 _ => {}
             }
         }
@@ -1144,6 +1674,15 @@ fn join<T: ToString>(v: &[T]) -> String {
 
 fn split<T: std::str::FromStr>(v: &str) -> Vec<T> {
     v.split(',').filter_map(|x| x.trim().parse().ok()).collect()
+}
+
+fn points(v: &str) -> Vec<(i32, i32)> {
+    v.split(',')
+        .filter_map(|e| {
+            let (x, y) = e.split_once(':')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        })
+        .collect()
 }
 
 fn parse_fish(id: u32, fields: &[(String, String)]) -> Option<VtFish> {
@@ -1221,6 +1760,20 @@ fn parse_fish(id: u32, fields: &[(String, String)]) -> Option<VtFish> {
         vy: fnum("vy", 0.12),
         frame: num("frame", 0),
         ticks: num("ticks", 0),
+        // Saves before version 2 (the remaster-derived port) lack these:
+        // the purchase time is the start of the purchase day, the
+        // money-back flag set (the next reconcile clears it after 24 h).
+        born_time: get("born_time")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or_else(|| day("born") * 86_400),
+        date_variant: num("date_variant", 0).rem_euclid(12),
+        money_back: get("money_back").is_none_or(|v| matches!(v.trim(), "1" | "true")),
+        gold: flag("gold"),
+        hunger: get("hunger")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(HUNGER_UNSET, |h| h.clamp(-1000, 10_000)),
+        babies: num("babies", 0).max(0),
+        parent: get("parent").and_then(|v| v.trim().parse().ok()),
     })
 }
 
@@ -1263,16 +1816,16 @@ mod tests {
     fn three_meals_a_day_raise_mood_and_the_rest_are_refused() {
         let (mut t, id) = tank_with(Species::Guppy);
         let f = t.fish_mut(id).unwrap();
-        assert_eq!((f.mood, f.feeds_today), (3, 0));
-        assert_eq!(f.feed(100, 0), Some(0));
-        assert_eq!(f.feed(100, 0), Some(0));
+        assert_eq!((f.mood, f.feeds_today, f.care_day_anchor), (3, 0, 99));
+        assert!(f.feed(100, 0).is_some());
+        assert!(f.feed(100, 0).is_some());
         assert_eq!(f.mood, 3);
-        assert_eq!(f.feed(100, 0), Some(0));
+        assert!(f.feed(100, 0).is_some());
         assert_eq!((f.mood, f.care_day_anchor), (4, 100));
         assert_eq!(f.feed(100, 0), None, "fourth meal refused");
         assert_eq!(f.total_feeds, 3);
         // The next day resets the count; mood doesn't drop the day after care.
-        assert_eq!(f.feed(101, 0), Some(0));
+        assert!(f.feed(101, 0).is_some());
         assert_eq!((f.feeds_today, f.mood), (1, 4));
     }
 
@@ -1294,14 +1847,20 @@ mod tests {
         assert_eq!(f.mood, 1);
         f.reconcile(110);
         assert_eq!(f.mood, 0, "never below 0");
-        // Away for a stretch then back once: one reconcile, k days.
+        // Away for a stretch then back once: one reconcile, k days. A new
+        // fish's anchor is the day before it was bought.
         let (mut t2, id2) = tank_with(Species::Guppy);
         let g = t2.fish_mut(id2).unwrap();
-        g.reconcile(103);
-        assert_eq!(g.mood, 1, "3 − (103 − 100 − 1)");
-        assert_eq!(mood_label(6, 7), "High on Life");
-        assert_eq!(mood_label(3, 0), "Contented");
-        assert_eq!(mood_label(-2, 0), "Horribly Depressed");
+        g.reconcile(101);
+        assert_eq!(g.mood, 2, "3 − (101 − 99 − 1): the anchor is the day before");
+        let (mut t2, id2) = tank_with(Species::Guppy);
+        let g = t2.fish_mut(id2).unwrap();
+        g.reconcile(102);
+        assert_eq!(g.mood, 1, "3 − (102 − 99 − 1)");
+        assert_eq!(mood_label(6, 7), MoodLabel::Top(2));
+        assert_eq!(mood_label(3, 0), MoodLabel::State(3));
+        assert_eq!(mood_label(-2, 0), MoodLabel::Other);
+        assert_eq!(mood_label(7, 0), MoodLabel::Other);
     }
 
     #[test]
@@ -1321,13 +1880,20 @@ mod tests {
             }
         }
         assert_eq!(meals, need);
-        assert_eq!(f.shell_value(), 2);
+        assert_eq!(f.shell_value(), 1, "stage 1: coin kind 1");
         let (mut t, id) = tank_with(Species::Starcatcher);
+        assert!(t.star_eaten(id).is_none());
         let s = t.fish_mut(id).unwrap();
-        assert_eq!(s.feed(100, 0), Some(0));
-        assert_eq!(s.feed(100, 0), Some(0));
-        assert_eq!(s.feed(100, 0), Some(5));
-        assert_eq!(s.stage, 0, "only guppies grow");
+        assert!(s.feed(100, 0).is_some());
+        assert_eq!(s.stage, 0, "Starcatchers don't grow");
+        assert!(t.star_eaten(id).is_none());
+        let e = t.star_eaten(id).expect("every third star");
+        assert_eq!((e.shells, e.kind), (5, 5));
+        let f = t.fish(id).unwrap();
+        assert_eq!((e.x, e.y), (f.x + 5, f.y - 12));
+        // With drops off the count goes on but nothing drops.
+        t.settings.allow_shell_drops = false;
+        assert!((0..3).all(|_| t.star_eaten(id).is_none()));
     }
 
     #[test]
@@ -1336,9 +1902,9 @@ mod tests {
         assert_eq!(drop_interval(4519, 0), 4519);
         assert_eq!(drop_interval(4400, 3), 4400 - 1620);
         assert_eq!(drop_interval(4320, 6), 1080);
-        assert_eq!(drop_interval(9999, 6), 4519 - 3240, "baseline clamped");
-        assert_eq!(drop_interval(0, 9), 1080, "mood capped at 6");
-        assert_eq!(drop_interval(4320, -1), 4860, "negative mood not raised");
+        assert_eq!(drop_interval(4519, 6), 4519 - 3240);
+        assert_eq!(drop_interval(360, 6), 360, "at 360 or below: unchanged");
+        assert_eq!(drop_interval(4320, 9), 360, "never below 360");
         // A mood-6 carnivore drops 5 shells every 1080..1279 ticks.
         let (mut t, id) = tank_with(Species::Carnivore);
         t.fish_mut(id).unwrap().mood = 6;
@@ -1395,9 +1961,12 @@ mod tests {
             Err(BuyError::TankFull)
         );
         let before = shells;
-        assert!(t.sell(1, &mut shells));
-        assert_eq!(shells, before + 100, "full refund");
-        assert!(!t.sell(1, &mut shells));
+        assert!(t.sell(1, &mut shells, 7 * 86_400 + 3600));
+        assert_eq!(shells, before + 100, "full refund within 24 h");
+        assert!(!t.sell(1, &mut shells, 0));
+        let before = shells;
+        assert!(t.sell(2, &mut shells, 8 * 86_400 + 1));
+        assert_eq!(shells, before + 12, "half after 24 h");
         // The Bubbulator doubles the room and turns its setting on.
         shells = 30_000;
         let bub = Offer {
@@ -1481,6 +2050,237 @@ mod tests {
         assert_eq!(junk.fish[0].name, "Guppy");
         assert_eq!((junk.next_id, junk.store_seed), (5, 77));
         assert_eq!(junk.owned_backdrops, vec![0]);
+    }
+
+    #[test]
+    fn birth_init_draws_in_order() {
+        let mut t = VirtualTank::new(1);
+        let mut rng = MtRand::new(77);
+        let f = t.new_fish_at(&FishOffer::plain(Species::Guppy), 25, 500, 43_210_000, &mut rng);
+        let mut r = MtRand::new(77);
+        let thr = (r.next_u31() % 9 + 12) as i32;
+        let interval = 4320 + (r.next_u31() % 200) as i32;
+        let mv = (r.next_u31() % 1000) as i32;
+        let dv = (r.next_u31() % 12) as i32;
+        let home = (r.next_u31() % 374 + 1) as i32;
+        assert_eq!(
+            (f.growth_threshold, f.drop_baseline, f.mood_variant, f.date_variant, f.hometown),
+            (thr, interval, mv, dv, home)
+        );
+        assert_eq!((f.mood, f.last_reconciled_day, f.care_day_anchor), (3, 500, 499));
+        assert!(f.money_back && !f.gold && f.born_time == 43_210_000);
+        assert!(f.interests[0] != f.interests[1] && f.interests[1] != f.interests[2]);
+        assert!(f.interests.iter().all(|&i| (0..331).contains(&i)));
+        assert_eq!(vt_bio::HOMETOWNS.len() as u32, HOMETOWN_ROLL + 1);
+        assert_eq!(vt_bio::INTERESTS.len() as u32, INTEREST_ROLL);
+    }
+
+    #[test]
+    fn reconcile_clock_back_and_money_back() {
+        let (mut t, id) = tank_with(Species::Guppy);
+        let f = t.fish_mut(id).unwrap();
+        // The clock went back a day: miss < 0 → the anchor moves, no cost.
+        f.reconcile(98);
+        assert_eq!((f.mood, f.care_day_anchor, f.last_reconciled_day), (3, 98, 98));
+        // The money-back flag clears 24 h after the purchase.
+        f.reconcile_at(98, f.born_time + 86_399);
+        assert!(f.money_back);
+        f.reconcile_at(98, f.born_time + 86_400);
+        assert!(!f.money_back);
+        let (mut t, id) = tank_with(Species::Guppy);
+        let f = t.fish_mut(id).unwrap();
+        f.reconcile_at(100, f.born_time - 1);
+        assert!(!f.money_back, "clock before the purchase");
+    }
+
+    #[test]
+    fn sell_values() {
+        let (mut t, id) = tank_with(Species::Breeder);
+        let born = t.fish(id).unwrap().born_time;
+        let f = t.fish_mut(id).unwrap();
+        f.purchase_price = 1000;
+        assert_eq!(f.resale(born + 86_400), -1);
+        assert_eq!(f.sell_value(born), 1000);
+        assert_eq!(f.resale(born + 86_401), 500);
+        f.stage = 1;
+        assert_eq!(f.resale(born + 86_401), 1000);
+        f.stage = 2;
+        assert_eq!(f.resale(born + 86_401), 1500);
+        f.money_back = false;
+        assert_eq!(f.resale(born), 1500);
+        let (mut t, id) = tank_with(Species::Guppy);
+        let f = t.fish_mut(id).unwrap();
+        f.purchase_price = 101;
+        f.gold = true;
+        assert_eq!(f.resale(f.born_time), 50, "gold-capable: half");
+        let (mut t, id) = tank_with(Species::SylvesterFish);
+        let f = t.fish_mut(id).unwrap();
+        (f.purchase_price, f.stage, f.money_back) = (100, 2, false);
+        assert_eq!(f.sell_value(0), 150);
+        (f.purchase_price, f.stage) = (1, 0);
+        assert_eq!(f.sell_value(0), 1, "resale 0: the price");
+    }
+
+    #[test]
+    fn drop_kinds_by_species() {
+        let (mut t, id) = tank_with(Species::Guppy);
+        let f = t.fish_mut(id).unwrap();
+        let kinds: Vec<_> = [0, 1, 2, 4].iter().map(|&s| { f.stage = s; f.drop_kind() }).collect();
+        assert_eq!(kinds, [None, Some(1), Some(2), Some(4)]);
+        f.gold = true;
+        let kinds: Vec<_> = [0, 1, 2, 4].iter().map(|&s| { f.stage = s; f.drop_kind() }).collect();
+        assert_eq!(kinds, [Some(2), Some(4), Some(6), Some(7)]);
+        assert_eq!(kinds.iter().map(|k| shells_of_kind(k.unwrap())).collect::<Vec<_>>(), [2, 5, 10, 20]);
+        f.gold = false;
+        f.sid = 0;
+        f.stage = 0;
+        assert_eq!(f.drop_kind(), Some(7));
+        f.sid = 5;
+        assert_eq!(f.drop_kind(), None);
+        f.stage = 2;
+        assert_eq!(f.drop_kind(), Some(7));
+        let v = |sp: Species, stage: i32| {
+            let (mut t, id) = tank_with(sp);
+            let f = t.fish_mut(id).unwrap();
+            f.stage = stage;
+            f.shell_value()
+        };
+        assert_eq!(v(Species::Carnivore, 0), 5);
+        assert_eq!(v(Species::Ultravore, 0), 20);
+        assert_eq!(v(Species::Beetlemuncher, 0), 10);
+        assert_eq!(v(Species::BiFish, 0), 2);
+        assert_eq!((v(Species::SylvesterFish, 1), v(Species::SylvesterFish, 0)), (10, 20));
+        assert_eq!((v(Species::BallFish, 0), v(Species::BallFish, 1), v(Species::BallFish, 2)), (1, 2, 5));
+        assert_eq!(v(Species::Starcatcher, 0), 0);
+        assert_eq!(v(Species::Breeder, 2), 0);
+    }
+
+    #[test]
+    fn hungry_fish_hold_and_drops_off_reset() {
+        let (mut t, id) = tank_with(Species::Carnivore);
+        let f = t.fish_mut(id).unwrap();
+        (f.mood, f.drop_baseline, f.hunger) = (0, 4400, -1);
+        let mut rng = MtRand::new(1);
+        for _ in 0..4401 {
+            assert!(t.tick_drops(&mut rng).is_empty());
+        }
+        assert_eq!(t.fish(id).unwrap().drop_counter, 4400 - 90, "held 90 short");
+        t.fish_mut(id).unwrap().hunger = 0;
+        let mut n = 0;
+        while t.tick_drops(&mut rng).is_empty() {
+            n += 1;
+        }
+        assert_eq!(n, 89, "fed: drops once the timer reaches the interval");
+        // Drops off: the timer resets past the interval, nothing builds up.
+        t.settings.allow_shell_drops = false;
+        for _ in 0..4402 {
+            assert!(t.tick_drops(&mut rng).is_empty());
+        }
+        assert!(t.fish(id).unwrap().drop_counter <= 4400);
+        t.settings.allow_shell_drops = true;
+        let e = (0..4401).find_map(|_| t.tick_drops(&mut rng).pop()).unwrap();
+        let f = t.fish(id).unwrap();
+        assert_eq!((e.x, e.y, e.shells, e.kind), (f.x + 5, f.y + 10, 5, 4));
+        // Hidden fish don't drop.
+        t.fish_mut(id).unwrap().hidden = true;
+        let c = t.fish(id).unwrap().drop_counter;
+        t.tick_drops(&mut rng);
+        assert_eq!(t.fish(id).unwrap().drop_counter, c);
+    }
+
+    #[test]
+    fn growth_food_upgrade_and_crown() {
+        let (mut t, id) = tank_with(Species::Guppy);
+        let f = t.fish_mut(id).unwrap();
+        f.growth_threshold = 12;
+        let mut day = 100;
+        let mut meals = 0;
+        let mut crowned_at = None;
+        while crowned_at.is_none() && day < 400 {
+            match f.feed(day, 2) {
+                Some(m) => {
+                    meals += 1;
+                    if m.crowned {
+                        crowned_at = Some(meals);
+                    }
+                }
+                None => day += 1,
+            }
+        }
+        // +2 a meal: 6 meals to stage 1, 6 to stage 2, then 48 to 8 × 12.
+        assert_eq!(crowned_at, Some(6 + 6 + 48));
+        assert_eq!(f.stage, 4);
+        // A guppy special 0 never gets a meal credit.
+        let (mut t, id) = tank_with(Species::Guppy);
+        let f = t.fish_mut(id).unwrap();
+        f.sid = 0;
+        assert_eq!(f.feed(100, 0), None);
+        assert_eq!(f.feeds_today, 0);
+    }
+
+    #[test]
+    fn food_census_by_diet_and_stage() {
+        let mut t = VirtualTank::new(1);
+        let mut shells = 1_000_000;
+        let mut rng = MtRand::new(1);
+        for sp in [
+            Species::Guppy,
+            Species::Carnivore,
+            Species::Starcatcher,
+            Species::Beetlemuncher,
+            Species::Ultravore,
+            Species::BallFish,
+            Species::SylvesterFish,
+            Species::Breeder,
+        ] {
+            t.buy(&offer(sp, 1), &mut shells, 9, &mut rng).unwrap();
+        }
+        assert_eq!(t.food_census(), [1, 1, 1, 1, 1, 0, 0, 1]);
+        t.fish[5].stage = 1; // BallFish → 5
+        t.fish[6].stage = 1; // SylvesterFish → 3
+        t.fish[1].f0 = 1006; // the Oscar on a special diet → 4
+        t.fish[2].hidden = true; // hidden fish don't count
+        assert_eq!(t.food_census(), [0, 0, 1, 2, 1, 1, 0, 0]);
+        assert_eq!(t.feed_options(), vec![2, 3, 4, 5]);
+        assert_eq!((max_pellets(0), max_pellets(7), max_pellets(30)), (5, 7, 9));
+    }
+
+    #[test]
+    fn breeder_makes_one_vt_baby() {
+        let (mut t, id) = tank_with(Species::Breeder);
+        let mut rng = MtRand::new(4);
+        assert_eq!(t.breeder_baby(id, 100, 900, " Jr", &mut rng), None, "stage 0");
+        t.fish_mut(id).unwrap().stage = 2;
+        t.fish_mut(id).unwrap().name = "Mom".into();
+        let b = t.breeder_baby(id, 100, 900, " Jr", &mut rng).unwrap();
+        let baby = t.fish(b).unwrap();
+        assert_eq!((baby.species, baby.name.as_str(), baby.hometown), (Species::Guppy, "Mom Jr", 0));
+        assert!(baby.gold && baby.money_back && baby.born_time == 900);
+        assert_eq!((baby.stage, baby.mood, baby.parent), (0, 3, Some(id)));
+        assert_eq!(t.fish(id).unwrap().babies, 1);
+        assert_eq!(t.breeder_baby(id, 100, 900, " Jr", &mut rng), None, "one only");
+        let mut shells = 0;
+        assert!(t.sell(id, &mut shells, 900));
+        assert_eq!(t.fish(b).unwrap().parent, None);
+    }
+
+    #[test]
+    fn old_saves_migrate() {
+        let text = "version=1\nfish.3.species=guppy\nfish.3.born=20000\nfish.3.mood=5\n";
+        let t = VirtualTank::from_text(text, 1);
+        let f = &t.fish[0];
+        assert_eq!((f.born_time, f.money_back, f.gold), (20_000 * 86_400, true, false));
+        assert_eq!((f.hunger, f.babies, f.parent, f.date_variant), (HUNGER_UNSET, 0, None, 0));
+        assert_eq!((t.saved_at, t.transients.drops.len()), (0, 0));
+        // And the new fields round-trip.
+        let mut t = t;
+        t.fish[0].hunger = -400;
+        t.fish[0].parent = Some(9);
+        t.saved_at = 1_700_000_000;
+        t.transients.drops.push((10.5, 20.0, 5, 4, false));
+        t.transients.feeders.push((100, 200));
+        let back = VirtualTank::from_text(&t.to_text(), 1);
+        assert_eq!(back, t);
     }
 
     #[test]

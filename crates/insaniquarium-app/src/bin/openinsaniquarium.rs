@@ -294,6 +294,10 @@ fn main() {
     if let Some(n) = arg("--shells").and_then(|s| s.parse().ok()) {
         game.profile.shells = n;
     }
+    // The breeder baby's name suffix is the install's text (`vt_text.rs`).
+    game.vt_baby_suffix = insaniquarium_app::vt_text::VtTexts::load(data.root())
+        .baby_suffix()
+        .to_string();
     // Each player has their own tank; dev starts use the old shared file.
     let vt_path = match &store {
         Some(s) => Some(s.vt_file(game.roster.active_player().id)),
@@ -302,7 +306,7 @@ fn main() {
     game.virtual_tank = vt_save::load(vt_path.as_deref(), global.next_u31());
     if args.iter().any(|a| a == "--virtual") {
         let rng = MtRand::new(global.next_u31());
-        game.open_virtual(rng, vt_save::today());
+        game.open_virtual_at(rng, vt_save::today(), vt_save::unix_now());
     }
 
     App::new()
@@ -732,6 +736,7 @@ const ALL_SOUNDS: &[Sound] = &[
     // The final battle (tank 5) and the waves Cyrax summons.
     Sound::EvilLaff,
     Sound::Explosion4,
+    Sound::Crowned,
     Sound::Roar2,
     Sound::Roar3,
     Sound::Guffaw,
@@ -1029,7 +1034,8 @@ fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &Aut
         }
         Screen::Virtual(_) => {
             let inputs = std::mem::take(&mut sim.vt_inputs);
-            sim.game.step_virtual(&inputs, vt_save::today());
+            sim.game
+                .step_virtual_at(&inputs, vt_save::today(), vt_save::unix_now());
         }
         Screen::Menu(_) | Screen::PreviewEnd | Screen::Title { .. } => {
             let inputs = std::mem::take(&mut sim.menu_inputs);
@@ -1044,7 +1050,8 @@ fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &Aut
                 }
                 MenuOut::StartVirtual => {
                     let rng = MtRand::new(sim.global.next_u31());
-                    sim.game.open_virtual(rng, vt_save::today());
+                    sim.game
+                        .open_virtual_at(rng, vt_save::today(), vt_save::unix_now());
                 }
                 MenuOut::Quit => {
                     exit.write(AppExit::Success);

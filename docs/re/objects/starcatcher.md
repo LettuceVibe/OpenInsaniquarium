@@ -197,7 +197,7 @@ If `best < 10000`: `+0xf8 = 100` (no effect, see Fields). Return the star or non
 
 **Star filter** (`0x004d6bf0`): the coin isn't collected (`+0x198 == 0`), and
 - normal game (`app+0x880 == 0`): kind **3** (star), **10** (rising star, `pet-nimbus.md`) or **0x12**;
-- with `app+0x880` set (Virtual Tank, per `carnivore.md`): kind **1** or **2** (silver, gold). The death message "The purple guys eat coins!" belongs to this mode.
+- with `app+0x880` set (once taken for Virtual Tank, per `carnivore.md`): kind **1** or **2** (silver, gold). **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`). The death message "The purple guys eat coins!" belongs to this mode.
 
 Only list `+0xa8` is searched. `AddGameObject` (`0x00543182`) puts every coin with subtype `+0x1a0 ≤ 1` there, except kinds 0xf/0x10.
 
@@ -269,7 +269,7 @@ Used by starvation (`false`), by being eaten (slot 75, `true`) and by Shrapnel's
      3. "Warning! Your starcatcher has died!", id `0x22`.
 
      As with the carnivore chain (`carnivore.md#carnivore-remove`), the 1st death on 2-2 shows the warning, the 2nd the "need stars" hint, the 3rd the "star potions" hint, and later deaths show nothing new.
-   - `app+0x880 ≠ 0`: "The purple guys eat coins!", id `0x22`.
+   - `app+0x880 ≠ 0`: "The purple guys eat coins!", id `0x22`. Dead in Deluxe (`app+0x880` is only ever 0).
 
 `traced` by `tank_2_3_nopets` for step 1 (removed from `+0xd0`, shadow kept). The counter and messages are `static` (the replay doesn't compare them; on 2-3 the message chain doesn't apply).
 
@@ -346,7 +346,7 @@ Within its update the order is: behaviour (no draws in Adventure), then the rero
 - Not yet captured: the 2-2 death messages, the Virtual Tank mode, revival. See [Recording](#recording).
 - Hunger timeline: it starts at 900–1099, so the first chase begins 1–200 ticks after purchase. A meal caps at 1300 (400 ticks of no chasing). An unfed Starcatcher dies 900–1099 ticks (25–31 s) after purchase (`tank2-3_nopets_01`: 903 ticks). Stars from one stage-3 guppy come every 150–349 ticks, so one star guppy can keep a Starcatcher alive (+900 per star), and each star is turned into $200 instead of $40.
 - Coin kind 0x12 passes the star filter (and is a rising kind worth $15). Who drops kind 0x12 isn't known yet.
-- `app+0x880`: taken as "Virtual Tank" from `carnivore.md`/`alien-sylvester.md`. In that mode the Starcatcher eats silver and gold coins, and its death message is "The purple guys eat coins!". This hasn't been verified.
+- `app+0x880`: **not** the Virtual Tank. It is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so the branches below are dead in Deluxe. It was once taken as "Virtual Tank" from `carnivore.md`/`alien-sylvester.md`. In that mode the Starcatcher eats silver and gold coins, and its death message is "The purple guys eat coins!". This hasn't been verified.
 - How the kind-5 coin is drawn (diamond art? pearl art?) and its collect sound (`coin.md` says pearls play a fixed sample).
 - The swim-mode damping (step 3) runs both checks back to back. Near the target, vx can stay a hair off the target forever because of rounding. Worth confirming in a trace.
 - `+0x1a8` (= 1) is serialised but no reader has been found.

@@ -115,5 +115,5 @@ Then the shared tail of `0x004f3590`: the drop-in PRESTO flash while the drop-in
 
 - **5 app draws** on AddPet (x, y, mode, `+0x1b8`, shadow). Per tick: the wander reroll and the coin-sound draw, as Stinky.
 - Collects coins with no alien check; frozen wander target while any coin exists; vx drift without snap (within 0.1 the two steps cancel; check the float residue against a capture).
-- Open: what `app+0x880` is (the silver/gold skip with starcatchers); the right-click path `0x0053bfb0`; `0x005e89cd` / `0x00538060` in draw.
+- Resolved: `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so any branch on it is dead. Open: the right-click path `0x0053bfb0`; `0x005e89cd` / `0x00538060` in draw.
 - First capture should be tank 2-2 (the first level he can be brought to).

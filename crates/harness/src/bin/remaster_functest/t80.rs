@@ -146,6 +146,7 @@ fn snd(s: Sound) -> &'static str {
         Sound::SplashBig => "splashbig",
         Sound::EvilLaff => "evillaff",
         Sound::Explosion4 => "explosion4",
+        Sound::Crowned => "crowned",
     }
 }
 

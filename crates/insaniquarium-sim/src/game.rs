@@ -280,6 +280,9 @@ pub struct Game {
     /// The Virtual Tank's persistent state (the app loads and saves it;
     /// `virtual_tank.rs`). Its shells are `profile.shells`.
     pub virtual_tank: VirtualTank,
+    /// The breeder baby's name suffix, read by the app from the install
+    /// (the exe's string `0x59910c`; empty without it).
+    pub vt_baby_suffix: String,
     /// The Virtual Tank changed since the app last saved it.
     pub vt_dirty: bool,
     /// The tank whose bonus round just ended: leaving its bonus screen
@@ -353,6 +356,7 @@ impl Game {
             music: MusicState::default(),
             final_pets_lost: None,
             virtual_tank: VirtualTank::new(0),
+            vt_baby_suffix: String::new(),
             vt_dirty: false,
             story_tank: None,
             roster,
@@ -992,8 +996,16 @@ impl Game {
     /// (`docs/re`: `PlayTankMusic` stops all music in mode 5; the remaster
     /// plays Insaniq2 49→50, spec §5.8).
     pub fn open_virtual(&mut self, rng: MtRand, day: i64) {
+        let now = self.virtual_tank.saved_at.max(day * 86_400);
+        self.open_virtual_at(rng, day, now);
+    }
+
+    /// [`Self::open_virtual`] at Unix time `now` (the 120-s away rule,
+    /// refunds).
+    pub fn open_virtual_at(&mut self, rng: MtRand, day: i64, now: i64) {
         self.options = None;
-        let mut s = VirtualScreen::new(&mut self.virtual_tank, rng, day);
+        let mut s = VirtualScreen::new_at(&mut self.virtual_tank, rng, day, now);
+        s.baby_suffix = self.vt_baby_suffix.clone();
         s.board.rules = self.rules;
         // The pets screen offers the profile's pets (spec §5.6).
         let limit = crate::virtual_tank::pet_limit(self.profile.bonus_purchases);
@@ -1009,11 +1021,30 @@ impl Game {
     /// One tick of the Virtual Tank on local day `day`. BACK returns to
     /// the main menu (the app saves on `vt_dirty`).
     pub fn step_virtual(&mut self, inputs: &[VtInput], day: i64) {
+        let now = match &self.screen {
+            Screen::Virtual(v) => v.now,
+            _ => return,
+        };
+        self.step_virtual_at(inputs, day, now);
+    }
+
+    /// One tick of the Virtual Tank on local day `day` at Unix time `now`.
+    pub fn step_virtual_at(&mut self, inputs: &[VtInput], day: i64, now: i64) {
         let Screen::Virtual(v) = &mut self.screen else {
             return;
         };
         // Shells live in the Adventure profile (the app's autosave keeps them).
-        let out = v.step(&mut self.virtual_tank, &mut self.profile.shells, inputs, day);
+        let out = v.step_at(&mut self.virtual_tank, &mut self.profile.shells, inputs, day, now);
+        // The Attractor's alien music (`0x0054c480`) and back to the VT's
+        // song once the alien is gone.
+        match v.board.music {
+            Some(crate::sound::Music::Alien) => self.music.alien(),
+            Some(crate::sound::Music::Tank) => {
+                self.music.stop_all();
+                self.music.play(2, 0x36, 1.0);
+            }
+            _ => {}
+        }
         if std::mem::take(&mut v.dirty) {
             self.vt_dirty = true;
         }

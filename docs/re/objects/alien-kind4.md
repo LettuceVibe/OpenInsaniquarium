@@ -41,7 +41,7 @@ The same steps and the same **3 app draws** as kind 1 (ctor 2, shadow 1). The on
 - **Divisor `+0x1b8` = 1.6** (`0x596730`), **health `+0x1f0` = max `+0x1f8` = 100.0** (`0x5c3bd0`).
 - Everything else is the same as kind 1: 160×160, eat delay `+0x1a0 = 100`, `+0x200 = 0`, `+0x158 = 15`, `+0x1d4 = 40`, `+0x1d8 = 20`.
 - RNG: the same 2 app draws in the same order (`rand()` direction → vx ±3.0, then `rand(10)` wander mode).
-- Virtual Tank only (`app+0x880`): health = `grand() % 50 + 70` (the kind-4 arm at `0x004ed2c6`), and `+0x1a8 = 144`. Not reached in Adventure.
+- `app+0x880` set (once taken for Virtual Tank): health = `grand() % 50 + 70` (the kind-4 arm at `0x004ed2c6`), and `+0x1a8 = 144`. Not reached in Adventure. **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`).
 
 `traced` by `gus_feeds` (`tank2-3_gus_01`) and `gus_killed` (`tank2-3_gus_02`).
 
@@ -95,7 +95,7 @@ elif y + 80 < ty: if vy <  3.0: vy += 0.3      # dives faster
 
    The kind `+0x194` is **not** checked here: a potion that drifts into the box would be eaten even though §3.1 never targets one (`static`; Nostradamus is not on 2-3). The first pellet that passes is eaten (at most one per tick):
    - **Damage** (health `+0x1f0`, doubles):
-     - Virtual Tank (`app+0x880`): **−8**, whatever the pellet.
+     - `app+0x880` set (once taken for Virtual Tank): **−8**, whatever the pellet. **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`).
      - Food level `+0x188 == 3` (**star potion**): **−20**, plus an explosion: sample `0x11d` (`EXPLODE`, gap 3, volume 1.0), then app draws `n = rand(3) + 1`. n times:
        - `size = rand(3) + 3`, `y = rand(40) + 10 + iy`, `x = rand(40) + 10 + ix`, then `EffectShot(x, y, size)`;
        - `size = rand(3) + 3`, `y = rand(20) + 20 + iy`, `x = rand(20) + 20 + ix`, then `EffectShot`.

@@ -1,5 +1,10 @@
 # Virtual Tank, from the remaster
 
+> **Note (2026-11-15):** the port's Virtual Tank now follows Deluxe as documented in `docs/re/**`
+> (mainly `docs/re/sim/virtual-tank-sim.md`, §Port status lists what still differs). The
+> remaster's rules below are historical: they record what the remaster does, not what the port
+> does.
+
 Status: every claim here is **`remaster`**: read from the decompiled GDScript of the Godot
 "Insaniquarium Remaster" (`Remastered/decompiled/scripts/`), not from the original binary and not
 traced against a recording. File abbreviations used in citations:

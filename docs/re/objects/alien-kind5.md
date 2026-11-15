@@ -37,7 +37,7 @@ The same steps and the same **3 app draws** as kind 1 (ctor 2, shadow 1). The on
 - Shooting fields (shared defaults): fire timer `+0x1a4 = 0`, fire interval `+0x1a8 = 75`, fire animation `+0x1ac = 0`.
 - Everything else is the same as kind 1: 160×160, eat delay `+0x1a0 = 100`, `+0x200 = 0`, warp `+0x158 = 15`, `+0x1d4 = 40`, `+0x1d8 = 20`, vy 0.
 - RNG: the same 2 app draws in the same order (`rand()` direction → vx ±3.0, then `rand(10)` wander mode).
-- Virtual Tank only (`app+0x880`): health = `grand() % 100 + 150`, `+0x1a8 = 144`. Not reached in Adventure.
+- `app+0x880` set (once taken for Virtual Tank): health = `grand() % 100 + 150`, `+0x1a8 = 144`. Not reached in Adventure. **Dead in Deluxe:** `app+0x880` is only ever written 0 (`../sim/virtual-tank-sim.md#mode-flags`), so this branch is unreachable, in the Virtual Tank too (`static`).
 
 `traced` by `destructor_missiles` (`tank2-4_destructor_01`).
 
@@ -84,7 +84,7 @@ Each tick that reaches step 7, if the kind is 5 **and "has prey"** (`0x004d4580`
 3. `t = PickTarget()` (§6.1). If there is one:
    1. `AddMissile(p1, t, kind 0)` (`0x00544130`, §5), `fired = true`;
    2. sample **`0x128` `SOUND_MISSLE`**, gap 3 (once per volley);
-   3. unless the Virtual Tank (`app+0x880`): `t = PickTarget()`; if found, `AddMissile(p2, t, 0)`; then `t = PickTarget()`; if found, `AddMissile(p3, t, 0)`.
+   3. unless `app+0x880` is set (dead in Deluxe, `../sim/virtual-tank-sim.md#mode-flags`; so always): `t = PickTarget()`; if found, `AddMissile(p2, t, 0)`; then `t = PickTarget()`; if found, `AddMissile(p3, t, 0)`.
 
    Each `AddMissile` sets the target's `+0x98`, and `PickTarget` skips objects whose `+0x98` is set, so **the three missiles go to three different fish**, and a fish that already has a missile on it from an earlier volley can't be picked. If the first pick finds nothing, nothing is fired and no sound plays. If the second finds nothing, the third isn't tried.
 4. Always (fired or not): `+0x1a4 = 0`, **interval `+0x1a8 = rand(50) + 150`** (app; Virtual Tank: `+ 360`).

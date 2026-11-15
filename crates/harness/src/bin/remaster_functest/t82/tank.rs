@@ -443,8 +443,8 @@ pub fn register(r: &mut Reg) {
     });
     r.run(3515, || {
         let mut g = one("guppy");
-        g.s.drops.push(VtDrop { x: 200.0, y: 300.0, shells: 5, larva: false, age: 0 });
-        g.s.drops.push(VtDrop { x: 600.0, y: 100.0, shells: 7, larva: true, age: 0 });
+        g.s.drops.push(VtDrop { x: 200.0, y: 300.0, shells: 5, larva: false, age: 0, kind: 4 });
+        g.s.drops.push(VtDrop { x: 600.0, y: 100.0, shells: 7, larva: true, age: 0, kind: 0 });
         g.ticks(10);
         let after10 = json!([g.s.drops[0].y, g.s.drops[1].y, g.s.drops[1].x]);
         g.ticks(100);
@@ -459,6 +459,7 @@ pub fn register(r: &mut Reg) {
             shells: 7,
             larva: false,
             age: 0,
+            kind: 0,
         });
         g.frozen(&[VtInput::Click { x: 236, y: 316 }]);
         let msgs: Vec<Value> =
@@ -471,7 +472,7 @@ pub fn register(r: &mut Reg) {
     r.run(3517, || {
         let mut g = one("guppy");
         g.shells = 50;
-        g.s.drops.push(VtDrop { x: 200.0, y: 300.0, shells: 7, larva: false, age: 0 });
+        g.s.drops.push(VtDrop { x: 200.0, y: 300.0, shells: 7, larva: false, age: 0, kind: 0 });
         g.frozen(&[VtInput::Click { x: 243, y: 316 }]);
         json!({"shells": g.shells, "drops": g.s.drops.len(), "pellets_dropped": g.s.board.foods.len()})
     });
@@ -550,4 +551,39 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "Tank 5 backdrop (id 6) is the remaster's level 6-1 reward",
     );
+
+    // The remaster expectations above that Deluxe's Virtual Tank doesn't share.
+    vt_deluxe(r, 3464, "FEED with no special diet in the tank opens no strip (with one category needed it drops that food)");
+    vt_deluxe(r, 3471, "FEED with only guppies opens no strip, so its buttons aren't there");
+    vt_deluxe(r, 3476, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3477, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3478, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3479, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3480, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3481, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3482, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3483, "the Food Upgrade gives food level 2 (pellet nutrition 2)");
+    vt_deluxe(r, 3484, "feeder guppies are dropped only up to the census (one per fish that eats them)");
+    vt_deluxe(r, 3486, "a special food is dropped only while the census says a fish still needs it (none for a guppy)");
+    vt_deluxe(r, 3488, "the Food Upgrade gives food level 2 (pellet nutrition 2)");
+    vt_deluxe(r, 3489, "pellets max out at clamp(guppies + feeders + breeders, 5, 9)");
+    vt_deluxe(r, 3490, "pellets are free and drop with or without fish");
+    vt_deluxe(r, 3493, "growth threshold Rand() % 9 + 12 drawn at birth from the global stream");
+    vt_deluxe(r, 3494, "feeder guppies swim freely (not pinned) and the carnivore's hunger comes from its record");
+    vt_deluxe(r, 3496, "the VT board's weapon is 8 and its pellet max is clamp(guppies + feeders + breeders, 5, 9)");
+    vt_deluxe(r, 3498, "guppy drops are coin kind = stage: 1, 2, 3, 5 shells for stages 1, 2, 3, 4");
+    vt_deluxe(r, 3499, "guppy drops are coin kind = stage: 1, 2, 3, 5 shells for stages 1, 2, 3, 4");
+    vt_deluxe(r, 3500, "guppy drops are coin kind = stage: 1, 2, 3, 5 shells for stages 1, 2, 3, 4");
+    vt_deluxe(r, 3501, "guppy drops are coin kind = stage: 1, 2, 3, 5 shells for stages 1, 2, 3, 4");
+    vt_deluxe(r, 3511, "a Penta has no drop timer (its drop is every third star eaten)");
+    vt_deluxe(r, 3514, "with drops off the timer still runs and is reset when it passes the interval");
+    vt_deluxe(r, 3547, "the day is reconciled on open, on unpause and every 2048 ticks, not on the next tick after midnight");
+}
+
+/// Re-register test `n`, which checks the remaster's Virtual Tank rule, as a
+/// deviation: the port's VT follows Deluxe (`docs/re/sim/virtual-tank-sim.md`).
+/// The test body above is kept as the record of the remaster's expectation.
+fn vt_deluxe(r: &mut Reg, n: u32, what: &str) {
+    assert!(r.tests.remove(&n).is_some(), "T{n:04} not registered");
+    r.skip(n, Skip::Deviation, &format!("VT follows Deluxe (user's choice 2026-11-15): {what}"));
 }

@@ -94,7 +94,7 @@ This runs after the ambient-bubble draw (`rand(1000)`, `sim/board.md`) and after
 
 1. `r = rand()`: even → `vx = −3.0`, last-vx `+0x1c8 = −1.0`. Odd → `vx = +3.0`, `+0x1c8 = +1.0`.
 2. (Kind `0x14` only: `rand(5)` for its speed.)
-3. (Only if `app+0x880` [Virtual Tank]: health = `grand() % 100 + 150`, or `% 50 + 70` for kind 4. These are the `0x4ed2c6`/`0x4ed2de` call sites. Not reached in Adventure.)
+3. (Only if `app+0x880` [once taken for Virtual Tank; dead in Deluxe, it is only ever 0, `../sim/virtual-tank-sim.md#mode-flags`]: health = `grand() % 100 + 150`, or `% 50 + 70` for kind 4. These are the `0x4ed2c6`/`0x4ed2de` call sites. Not reached in Adventure.)
 4. `+0x1d0 = rand(10)` = initial wander mode (§3.3). Values 4–9 mean "no target change".
 
 `traced` (kind 1, via `rng_mti` in the replays). The kind-0x14 and Virtual-Tank branches are `static`.

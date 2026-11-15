@@ -26,6 +26,7 @@ pub use final_battle::{FINAL_PETS, FINAL_PETS_T6};
 // `Board::virtual_mode`.
 #[path = "virtual_board.rs"]
 mod virtual_board;
+pub use virtual_board::{VT_ALIEN_KINDS, VtBoard, attractor_anchor, bubbulator_anchor};
 
 // The remaster's update order (remaster port, cause C03): a child module,
 // gated on `Rules::remaster`.
@@ -377,6 +378,8 @@ pub struct Board {
     /// Virtual Tank: the `vt_id`s of owned fish that ate during the last
     /// update, in update order.
     pub vt_meals: Vec<u32>,
+    /// Virtual Tank: the board's VT fields (Bubbulator, Attractor).
+    pub vt: VtBoard,
     /// remaster: C03, the last insertion number given out
     /// (`Board::stamp_new`).
     pub next_seq: u64,
@@ -491,6 +494,7 @@ impl Board {
             feeders: Vec::new(),
             feeder_carnivores: Vec::new(),
             vt_meals: Vec::new(),
+            vt: VtBoard::default(),
             next_seq: 0,
             ghosts: None,
             remaster_state: RemasterState::default(),
@@ -2472,7 +2476,11 @@ impl Board {
                     .map(move |(j, f)| (l, j, f))
             });
             for (c, j, f) in cands {
-                if f.missile.is_some() || (c == 0 && sheltered && f.stage < 2) {
+                // Virtual Tank: owned fish are never targets (`0x004fc070`).
+                if f.missile.is_some()
+                    || (c == 0 && sheltered && f.stage < 2)
+                    || (self.virtual_mode && f.state_ac >= 0)
+                {
                     continue;
                 }
                 let dx = acx.wrapping_sub(f.widget_x.wrapping_add(40));
@@ -2532,7 +2540,11 @@ impl Board {
                     .map(move |(j, f)| (l, j, f))
             });
             for (c, j, f) in cands {
-                if f.missile.is_some() || (c == 0 && sheltered && f.stage < 2) {
+                // Virtual Tank: owned fish are never targets (`0x004fc070`).
+                if f.missile.is_some()
+                    || (c == 0 && sheltered && f.stage < 2)
+                    || (self.virtual_mode && f.state_ac >= 0)
+                {
                     continue;
                 }
                 let dx = acx.wrapping_sub(f.widget_x.wrapping_add(40));
@@ -2717,7 +2729,9 @@ impl Board {
                 widget_y: f.widget_y,
                 size: f.size(),
                 ultravore: f.is_ultravore(),
-                sheltered: shelter && f.kind == crate::fish::FishKind::Guppy && f.stage < 2,
+                // Virtual Tank: owned fish are never prey (`0x004fc070`).
+                sheltered: (shelter && f.kind == crate::fish::FishKind::Guppy && f.stage < 2)
+                    || (self.virtual_mode && f.state_ac >= 0),
                 gone: f.dead,
             })
             .collect();
@@ -3520,6 +3534,10 @@ impl Board {
     /// `Board::TrySpend(price, buzz = 1)` (`0x00540b30`). Money may go
     /// negative when coins in flight cover the gap.
     fn try_spend(&mut self, price: i32) -> bool {
+        // Virtual Tank: everything the board sells is free (`0x00540b65`).
+        if self.virtual_mode {
+            return true;
+        }
         if self.money < price && self.money + self.pending_coin_value() < price {
             // remaster: C40, a failed buy gives no feedback (`try_pay`).
             if self.rules.remaster {
@@ -4307,6 +4325,10 @@ impl Board {
             .map(|s| {
                 let mut f = Fish::new(s.widget_x, s.widget_y, &mut MtRand::new(0));
                 (f.widget_x, f.widget_y, f.stage) = (s.widget_x, s.widget_y, 5);
+                // Virtual Tank: every Starcatcher is an owned fish.
+                if self.virtual_mode {
+                    f.state_ac = 0;
+                }
                 f
             })
             .collect();
@@ -4319,7 +4341,11 @@ impl Board {
             .chain(&self.ultravores)
             .chain(&self.breeders)
             .collect();
-        let prey_mask: Vec<bool> = prey.iter().map(|f| sheltered(f)).collect();
+        // Virtual Tank: aliens skip owned fish (`0x004fc070`: `+0xac >= 0`).
+        let prey_mask: Vec<bool> = prey
+            .iter()
+            .map(|f| sheltered(f) || (self.virtual_mode && f.state_ac >= 0))
+            .collect();
         // Replay-only: the original's address-order tie break
         // (`ArtifactPlan::eat_choice`); `None` in play.
         let prefer = self.artifacts.eat_choice;

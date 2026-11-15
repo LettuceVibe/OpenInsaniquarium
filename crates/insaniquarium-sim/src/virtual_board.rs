@@ -1,38 +1,104 @@
-//! The Virtual Tank's board update (remaster port; spec
-//! `docs/remaster-port/virtual-tank.md` §0, §3). A child module of `board`,
-//! run instead of the Adventure update when `Board::virtual_mode` is set,
-//! so Adventure boards never reach any of this.
+//! The Virtual Tank's board update (Deluxe, `docs/re/sim/virtual-tank-sim.md`,
+//! all `static`). A child module of `board`, run instead of the Adventure
+//! update when `Board::virtual_mode` is set (the original's mode 5), so
+//! Adventure boards never reach any of this.
 //!
-//! The board only animates and eats: owned fish swim and hunt with their
-//! Adventure AI, and every owned fish that eats is reported in
+//! The board animates, eats and fights: owned fish swim and hunt with
+//! their Adventure AI, and every owned fish that eats is reported in
 //! `Board::vt_meals`. Mood, meals per day, growth and shell drops belong to
 //! the persistent `VirtualTank` (`virtual_tank.rs`).
 //!
 //! VT rules applied here:
-//! - Fish can't die: hunger is held at ≥ 5 before each update (the
-//!   remaster's `reserve = max(reserve, 5)`, `VV 1132`; help text "Virtual
-//!   Tank fish can not die").
-//! - No Adventure income: coins the fish drop (guppy coins, diamonds,
-//!   beetle coins, chests) go to a scratch list and vanish (§3.5: "don't
-//!   port the twin diamonds").
-//! - No prey among owned fish: carnivores and Guppycrunchers hunt feeder
-//!   guppies only (§3.9: "the port must make VT fish uneatable by fish").
-//!   The other feed-bar foods (options 1–7) are not board objects: they
-//!   are `VirtualScreen::foods`, eaten by steering the records (§3.3), so
-//!   the board's stars, larvæ and feeder carnivores stay empty.
-//! - No waves, no game over, no messages, no growth by Adventure rules
-//!   (VT growth comes from meals, `virtual_tank.rs`).
+//! - Owned fish (bodies with `state_ac >= 0`, the original's `+0xac`) never
+//!   starve: their hunger runs down to −1000 and stays there
+//!   (`0x004d69d0`). Feeders (`state_ac < 0`) are ordinary prey: they get
+//!   hungry, eat pellets and starve.
+//! - An owned fish that eats is lifted to hunger ≥ 300 (`0x004d6a30`).
+//! - No Adventure income: coins the fish drop go to a scratch list and
+//!   vanish (VT shells come from `VirtualTank::tick_drops`). Coins the
+//!   board itself makes (an alien's diamond) stay in `Board::coins` for
+//!   the screen to turn into shells.
+//! - No owned fish is prey: carnivores and Guppycrunchers hunt feeder
+//!   guppies, aliens and Bilaterus skip owned fish (`0x004fc070`).
+//! - Bubbulator bursts replace the ambient bubbles while it is shown.
+//! - Aliens only come with the Alien Attractor on: the VT wave block
+//!   (warning music and AWOOGA at 275, UNLEASH at 33, the alien at A).
+//! - No Adventure hints, waves, game over or messages.
 
-use super::Board;
+use super::{Board, Warp, alien_event};
 use crate::alien::Shot;
 use crate::coin::CoinStep;
 use crate::fish::{Fish, FishEnv, World};
 use crate::food::FoodStep;
+use crate::sound::{Music, Sound};
 
-/// Hunger floor that keeps VT fish alive (`VV 1132`).
-const MIN_HUNGER: i32 = 5;
-/// Feeder hunger: well fed, so they never chase pellets (`VV 1136–1139`).
-const FEEDER_HUNGER: i32 = 900;
+/// An owned fish that eats is lifted to at least this hunger
+/// (`0x004d6a30`).
+const EAT_FLOOR: i32 = 300;
+/// The alien kinds the Attractor calls (`0x005394e0`: `[2,3,4,5,7,6,8]
+/// [Rand() % 7]`).
+pub const VT_ALIEN_KINDS: [i32; 7] = [2, 3, 4, 5, 7, 6, 8];
+/// The countdown after each attracted alien.
+pub const VT_ALIEN_COUNTDOWN: i32 = 3000;
+/// The Bubbulator cycle (`board+0x448 % 500`).
+pub const BUBBULATOR_CYCLE: i32 = 500;
+
+/// The board's Virtual Tank state (Deluxe board fields named in the
+/// spec). The screen fills the settings in before each update and reads
+/// the counters back into the saved record.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VtBoard {
+    /// Bubbulator shown (`board+0x4fd`; needs it owned).
+    pub bubbulator: bool,
+    /// Alien Attractor on (`board+0x4fe`; needs it owned).
+    pub attractor: bool,
+    /// Backdrop, 1-based (`board+0x3e8`).
+    pub backdrop: i32,
+    /// Bubbulator counter and cel (`board+0x448`, `+0x44c`).
+    pub bubbulator_counter: i32,
+    pub bubbulator_cel: i32,
+    /// Bubbles the Bubbulator (or the ambient emitter) let out this tick,
+    /// for the view.
+    pub bubbles: Vec<(i32, i32)>,
+    /// The Attractor's countdown (`board+0x2c0` in mode 5).
+    pub alien_countdown: i32,
+    /// The next alien kind (`0x005394e0`).
+    pub alien_kind: i32,
+    /// Arrival glow (`board+0x2c4`), 35 at an arrival.
+    pub alien_glow: i32,
+    /// Points A (arrival) and B (`0x00539330`).
+    pub point_a: (i32, i32),
+    pub point_b: (i32, i32),
+    /// Aliens attracted so far (`board+0x45c`).
+    pub aliens_called: i32,
+    /// An alien or Bilaterus was in at the end of the last update.
+    pub alien_in: bool,
+}
+
+/// The Bubbulator's anchor by backdrop (`0x00538b60`).
+pub fn bubbulator_anchor(backdrop: i32) -> (i32, i32) {
+    match backdrop {
+        1 => (470, 300),
+        2 | 3 => (550, 315),
+        4 => (10, 325),
+        5 => (540, 315),
+        6 => (360, 315),
+        _ => (480, 300),
+    }
+}
+
+/// The Alien Attractor's anchor by backdrop (`0x00538c10`).
+pub fn attractor_anchor(backdrop: i32) -> (i32, i32) {
+    match backdrop {
+        1 => (267, 320),
+        2 => (255, 310),
+        3 => (260, 310),
+        4 => (270, 345),
+        5 => (292, 320),
+        6 => (210, 352),
+        _ => (480, 300),
+    }
+}
 
 impl Board {
     /// `Board::Update` in Virtual Tank mode, after the clock and pause
@@ -41,27 +107,8 @@ impl Board {
         self.level_ticks += 1;
         self.move_lights();
         self.vt_meals.clear();
-        // No death: hold every owned fish's hunger at the floor; feeders
-        // are kept fed so they never compete for pellets or hunt.
-        for f in self
-            .guppies
-            .iter_mut()
-            .chain(&mut self.carnivores)
-            .chain(&mut self.beetlemunchers)
-            .chain(&mut self.ultravores)
-            .chain(&mut self.breeders)
-        {
-            f.hunger = f.hunger.max(MIN_HUNGER);
-        }
-        for s in &mut self.starcatchers {
-            s.hunger = s.hunger.max(MIN_HUNGER);
-        }
-        for g in &mut self.guppycrunchers {
-            g.hunger = g.hunger.max(MIN_HUNGER);
-        }
-        for f in self.feeders.iter_mut().chain(&mut self.feeder_carnivores) {
-            f.hunger = FEEDER_HUNGER;
-        }
+        self.vt_bubbles();
+        self.vt_waves();
         // Pellets fall (and fade at the bottom).
         let mut i = 0;
         while i < self.foods.len() {
@@ -73,7 +120,12 @@ impl Board {
             }
         }
         let hunger_before: Vec<(u32, i32)> = self.owned_hunger();
-        let env = FishEnv::default();
+        // With an alien in, fish neither get hungry nor drop (as in
+        // Adventure).
+        let env = FishEnv {
+            has_aliens: self.aliens_in(),
+            ..FishEnv::default()
+        };
         let mut scratch_coins = Vec::new();
         let mut stage_ups = Vec::new();
         let mut dead = Vec::new();
@@ -158,8 +210,9 @@ impl Board {
             }
         }
         remove_indices(&mut self.larvae, larvae_eaten);
-        // Ultravores hunt feeder carnivores only (none here); Breeders eat pellets and
-        // their babies become feeder guppies.
+        // Ultravores hunt feeder carnivores; Breeders eat pellets. A
+        // Breeder's births are the VT's own (`VirtualTank::tick_drops`,
+        // `0x004f4030`): the Adventure births are dropped.
         let mut ultra_eaten = Vec::new();
         let mut babies = Vec::new();
         {
@@ -174,13 +227,7 @@ impl Board {
                 update_keeping_stage(f, env, &mut w);
             }
             for f in &mut self.breeders {
-                // remaster: the remaster deletes Breeder babies (`VV
-                // 1115–1117`). Here a Breeder's stage is its VT growth, and
-                // its babies join the (unsaved) feeder guppies.
-                let stage = f.stage;
-                f.update(env, &mut w);
-                f.stage = stage;
-                f.growth = 0;
+                update_keeping_stage(f, env, &mut w);
             }
         }
         remove_indices(&mut self.feeder_carnivores, ultra_eaten);
@@ -192,38 +239,35 @@ impl Board {
                 update_keeping_stage(f, env, &mut w);
             }
         }
-        for mut b in babies {
-            if self.feeders.len() < crate::virtual_tank::MAX_FEEDERS {
-                b.announces = false;
-                b.hunger = FEEDER_HUNGER;
-                self.feeders.push(b);
-            }
-        }
+        // Feeders starve like any non-VT object (`0x004d69d0`).
+        self.feeders.retain(|f| !f.dead);
+        self.feeder_carnivores.retain(|f| !f.dead);
         // Starcatchers swim with their own AI (no coins to eat here; their
-        // star food is a `VirtualScreen` food).
+        // star food is a `VirtualScreen` food). A VT one never starves.
         for k in 0..self.starcatchers.len() {
-            let out = self.starcatchers[k].update(false, &self.coins, &mut self.rng);
-            if let Some((ci, ..)) = out.ate {
-                self.coins.remove(ci);
-            }
+            self.starcatchers[k].update(env.has_aliens, &[], &mut self.rng);
         }
         // Guppycrunchers hunt feeder guppies; their own larva drops are
         // replaced by the VT shell drop (`virtual_tank.rs`, 7 shells).
         for k in 0..self.guppycrunchers.len() {
-            let out = self.guppycrunchers[k].update(false, &self.feeders, &mut self.rng);
+            let out = self.guppycrunchers[k].update(env.has_aliens, &self.feeders, &mut self.rng);
             if let Some(gi) = out.ate {
                 self.feeders.remove(gi);
             }
         }
-        // Meals: an owned fish whose hunger went up ate this tick.
+        // Meals: an owned fish whose hunger went up ate this tick; it is
+        // lifted to hunger ≥ 300 (`0x004d6a30`).
         let after = self.owned_hunger();
         for ((id, before), (_, now)) in hunger_before.into_iter().zip(after) {
             if now > before {
                 self.vt_meals.push(id);
+                self.vt_set_hunger(id, now.max(EAT_FLOOR));
             }
         }
+        self.vt_update_aliens();
         self.shots.retain_mut(Shot::update);
-        // Board coins (none are added in VT mode) fall and wait on the floor.
+        // Board coins (an alien's diamond) fall and wait on the floor; the
+        // screen turns them into shells.
         let mut i = 0;
         while i < self.coins.len() {
             match self.coins[i].update_with(false, false) {
@@ -238,6 +282,142 @@ impl Board {
         }
         self.message.update();
         self.tick += 1;
+    }
+
+    /// The bubbles (`0x00547610`): while the Bubbulator is shown, its
+    /// cycle (cel `off % 20` for the first 60 ticks of every 500; at cel
+    /// 13 a burst of `Rand() % 5 + 5` bubbles, `dx = Rand() % 41 − 20`
+    /// then `dy = Rand() % 10` each, global stream; BUBBLES only on the
+    /// first burst); otherwise the Adventure ambient emitter (app stream).
+    fn vt_bubbles(&mut self) {
+        self.vt.bubbles.clear();
+        if !self.vt.bubbulator {
+            if self.rng.next_range(1000) == 0 {
+                let n = (self.rng.next_u31() & 3) + 3;
+                for _ in 0..n {
+                    let x = 150 + self.rng.next_range(22) as i32;
+                    let y = 400 + self.rng.next_range(6) as i32;
+                    self.vt.bubbles.push((x, y));
+                }
+                self.play(0x110, Sound::Bubbles);
+            }
+            return;
+        }
+        let off = self.vt.bubbulator_counter.rem_euclid(BUBBULATOR_CYCLE);
+        self.vt.bubbulator_cel = if off < 60 { off % 20 } else { 0 };
+        if self.vt.bubbulator_cel == 13 {
+            if off < 20 {
+                self.play(0x110, Sound::Bubbles);
+            }
+            let (ax, ay) = bubbulator_anchor(self.vt.backdrop);
+            let n = self.global_rng.next_u31() % 5 + 5;
+            for _ in 0..n {
+                let dx = (self.global_rng.next_u31() % 41) as i32 - 20;
+                let dy = (self.global_rng.next_u31() % 10) as i32;
+                self.vt.bubbles.push((ax + dx + 25, ay - dy - 15));
+            }
+        }
+        self.vt.bubbulator_counter += 1;
+    }
+
+    /// The VT wave block: only with the Attractor on and no alien,
+    /// Bilaterus or missile in. −1 a tick; at 275 the alien music, AWOOGA
+    /// and a new point B; at 33 UNLEASH; at ≤ 0 the glow, the alien at A,
+    /// the next kind, countdown 3000. No Adventure hints.
+    fn vt_waves(&mut self) {
+        if self.vt.alien_glow > 0 {
+            self.vt.alien_glow -= 1;
+        }
+        if !self.vt.attractor
+            || self.aliens_in()
+            || !self.bilaterus.is_empty()
+            || !self.missiles.is_empty()
+        {
+            return;
+        }
+        self.vt.alien_countdown -= 1;
+        match self.vt.alien_countdown {
+            275 => {
+                self.music = Some(Music::Alien);
+                self.play(0x106, Sound::Awooga);
+                self.vt_points();
+            }
+            33 => self.play(0x143, Sound::Unleash),
+            c if c <= 0 => {
+                self.vt.alien_glow = 35;
+                let (kind, (x, y)) = (self.vt.alien_kind, self.vt.point_a);
+                self.vt_add_alien(kind, x, y);
+                self.vt_pick_alien();
+                self.vt.aliens_called += 1;
+                self.vt.alien_countdown = VT_ALIEN_COUNTDOWN;
+            }
+            _ => {}
+        }
+    }
+
+    /// `AddAlien` for the Attractor: kind 8 is a Bilaterus.
+    fn vt_add_alien(&mut self, kind: i32, x: i32, y: i32) {
+        if kind == 8 {
+            self.spawn_bilaterus(x, y);
+            self.log(alien_event(8, f64::from(x), f64::from(y)));
+        } else {
+            // Kinds 5 and 6 start on the floor (the Adventure ctor); the
+            // VT fall from A (`alien-kind5.md`, mode 5) is not modelled.
+            let a = self.new_alien(x, y, kind);
+            self.log(alien_event(kind, f64::from(x), f64::from(y)));
+            self.warps.push(Warp::for_alien(&a));
+            self.aliens.push(a);
+            self.shadow_draw();
+            let arrival = match kind {
+                4 => Sound::Guffaw,
+                5 => Sound::Interfer,
+                6 => Sound::Roar2,
+                7 => Sound::Roar3,
+                _ => Sound::Roar,
+            };
+            self.sounds.push(arrival.into());
+        }
+        self.has_aliens = true;
+        self.vt.alien_in = true;
+    }
+
+    /// The next alien (`0x005394e0`): a kind from [`VT_ALIEN_KINDS`] (one
+    /// global draw), then its points.
+    pub fn vt_pick_alien(&mut self) {
+        let k = self.global_rng.next_u31() % VT_ALIEN_KINDS.len() as u32;
+        self.vt.alien_kind = VT_ALIEN_KINDS[k as usize];
+        self.vt_points();
+    }
+
+    /// Points A and B (`0x00539330`): A = the Attractor anchor + (−39,
+    /// −180), +40 x for a Bilaterus; B = (`Next() % 450 + 20`, `Next() %
+    /// 195 + 105`), two app draws, x then y.
+    pub fn vt_points(&mut self) {
+        let (ax, ay) = attractor_anchor(self.vt.backdrop);
+        let bx = if self.vt.alien_kind == 8 { 40 } else { 0 };
+        self.vt.point_a = (ax - 39 + bx, ay - 180);
+        let x = self.rng.next_range(450) as i32 + 20;
+        let y = self.rng.next_range(195) as i32 + 105;
+        self.vt.point_b = (x, y);
+    }
+
+    /// The aliens, Bilaterus and their corpses in the VT; the tank music
+    /// comes back once the last one is gone.
+    fn vt_update_aliens(&mut self) {
+        let mut i = 0;
+        while i < self.aliens.len() {
+            if self.update_alien_at(i) {
+                i += 1;
+            }
+        }
+        self.update_bilateruses();
+        self.update_dead_aliens();
+        self.has_aliens = self.aliens_in();
+        let any = self.aliens_in() || !self.bilaterus.is_empty();
+        if self.vt.alien_in && !any {
+            self.music = Some(Music::Tank);
+        }
+        self.vt.alien_in = any;
     }
 
     /// Put the displayed pets in the tank (spec §5.6): the board's pets are
@@ -295,7 +475,7 @@ impl Board {
             };
             let out = self.fish_pets[i].update_fish_pet(ctx, &mut self.rng);
             if let Some((x, y, motion)) = out.food
-                && self.foods.len() < crate::virtual_tank::MAX_PELLETS
+                && self.foods.len() < self.max_food.max(0) as usize
             {
                 let mut f = crate::food::Food::new_thrown(x, y, motion, &mut self.rng);
                 f.update();
@@ -313,7 +493,6 @@ impl Board {
                 {
                     let mut b = Fish::new(x, y, &mut self.rng);
                     b.announces = false;
-                    b.hunger = FEEDER_HUNGER;
                     self.feeders.push(b);
                     self.play(0x108, crate::sound::Sound::Baby);
                 }
@@ -337,9 +516,62 @@ impl Board {
             .collect()
     }
 
-    /// Drop a free pellet for a Virtual Tank click (`VV _gui_input` step
-    /// 4): at most `max` on the board, level `level` (1 with the Food
-    /// Upgrade), DROPFOOD. Returns whether one was dropped.
+    /// The hunger of owned fish `id`'s body.
+    pub fn vt_hunger(&self, id: u32) -> Option<i32> {
+        self.owned_hunger()
+            .into_iter()
+            .find(|&(v, _)| v == id)
+            .map(|(_, h)| h)
+    }
+
+    /// Set the hunger of owned fish `id`'s body.
+    pub fn vt_set_hunger(&mut self, id: u32, hunger: i32) {
+        if let Some(f) = self
+            .guppies
+            .iter_mut()
+            .chain(&mut self.carnivores)
+            .chain(&mut self.beetlemunchers)
+            .chain(&mut self.ultravores)
+            .chain(&mut self.breeders)
+            .find(|f| f.vt_id == id)
+        {
+            f.hunger = hunger;
+        } else if let Some(s) = self.starcatchers.iter_mut().find(|s| s.vt_id == id) {
+            s.hunger = hunger;
+        } else if let Some(g) = self.guppycrunchers.iter_mut().find(|g| g.vt_id == id) {
+            g.hunger = hunger;
+        }
+    }
+
+    /// Is owned fish `id`'s body running its colour fade (`+0xa0`)?
+    pub fn vt_fading(&self, id: u32) -> bool {
+        self.guppies
+            .iter()
+            .chain(&self.carnivores)
+            .chain(&self.beetlemunchers)
+            .chain(&self.ultravores)
+            .chain(&self.breeders)
+            .find(|f| f.vt_id == id)
+            .map(|f| f.fade != 0)
+            .or_else(|| {
+                self.starcatchers
+                    .iter()
+                    .find(|s| s.vt_id == id)
+                    .map(|s| s.fade != 0)
+            })
+            .or_else(|| {
+                self.guppycrunchers
+                    .iter()
+                    .find(|g| g.vt_id == id)
+                    .map(|g| g.fade != 0)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Drop a free pellet for a Virtual Tank click (`0x00543920`; TrySpend
+    /// `0x00540b30` always succeeds in mode 5): at most `max` on the board,
+    /// at (x − 10, y − 10) inside x 31..586, y ≥ 61, food level `level`,
+    /// DROPFOOD. Returns whether one was dropped.
     pub fn vt_drop_pellet(&mut self, x: i32, y: i32, level: i32, max: usize) -> bool {
         if self.foods.len() >= max {
             return false;
@@ -352,10 +584,10 @@ impl Board {
         true
     }
 
-    /// A feeder guppy (feed-bar option 0, `VV _drop_special` 293–307): a
-    /// bought guppy (`NT spawn_bought_guppy`: x and y draws, the
-    /// constructor, splashing in from y 30 at 18–22 px/tick, the damping
-    /// timer) moved to `x`, flagged as prey.
+    /// A feeder guppy (food category 0): the port's spawner (a bought
+    /// guppy's draws — x, y, the constructor, splashing in from y 30 at
+    /// 18–22 px/tick, the damping timer — moved to `x`). Deluxe's feeder
+    /// spawner `0x00546d70` isn't specified further; kept.
     pub fn vt_add_feeder(&mut self, x: f64) {
         let sx = self.rng.next_range(520) as i32 + 20;
         let sy = self.rng.next_range(265) as i32 + 105;
@@ -365,15 +597,47 @@ impl Board {
         (f.y, f.widget_y) = (30.0, 30);
         f.vy_damp_timer = self.rng.next_range(10) as i32 + 45;
         (f.x, f.widget_x) = (x, x as i32);
-        f.hunger = FEEDER_HUNGER;
         self.feeders.push(f);
         self.vt_play_drop();
+    }
+
+    /// A feeder baby guppy at `(x, y)` (`0x00546ef0`): a breeder's birth
+    /// when feeder guppies are short.
+    pub fn vt_add_feeder_baby(&mut self, x: i32, y: i32) {
+        let mut b = Fish::new(x, y, &mut self.rng);
+        b.announces = false;
+        self.rng.next_range(5);
+        self.feeders.push(b);
+        self.play(0x108, Sound::Baby);
+    }
+
+    /// Put feeders back where a short absence left them (no draws beyond
+    /// the constructor's).
+    pub fn vt_restore_feeders(&mut self, feeders: &[(i32, i32)], carnivores: &[(i32, i32)]) {
+        for &(x, y) in feeders {
+            let mut f = Fish::new(x, y, &mut self.rng);
+            f.announces = false;
+            (f.x, f.y, f.widget_x, f.widget_y) = (f64::from(x), f64::from(y), x, y);
+            self.feeders.push(f);
+        }
+        for &(x, y) in carnivores {
+            let mut f = Fish::new_carnivore(x, y, &mut self.rng);
+            f.announces = false;
+            (f.x, f.y, f.widget_x, f.widget_y) = (f64::from(x), f64::from(y), x, y);
+            self.feeder_carnivores.push(f);
+        }
     }
 
     /// DROPFOOD for a feed-bar food.
     pub fn vt_play_drop(&mut self) {
         self.play(0x118, crate::sound::Sound::DropFood);
     }
+
+    /// Unpause (`0x0053db80`): point B is drawn again.
+    pub fn vt_unpause(&mut self) {
+        self.vt_points();
+    }
+
 }
 
 /// `Fish::update` without Adventure growth: VT growth is by meals per day.
