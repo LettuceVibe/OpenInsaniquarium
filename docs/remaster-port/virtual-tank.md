@@ -496,7 +496,7 @@ Named specials (`VS SPECIAL` 36–42, `special_fish` 45–58; each can be owned 
 | sid | Name | Class | Fields |
 |---|---|---|---|
 | 0 | Rocky | Guppy | f104, f0 1006, variant, colours [0x2288FF, 0xFFFFFF] |
-| 1 | Ludwig | Carnivore | f110, variant, colours [0x000000, 0x8DF6BE, 0x009FFA] |
+| 1 | Ludwig | Carnivore | f110, variant, colours [0x000000, 0x8DF5BE, 0x009FFA] (`VS 38`: 9303486) |
 | 2 | Cookie | Gekko | f0 6 ("Cookie will feed your more exotic fish." — no such behaviour; f0 6 isn't a diet key) |
 | 3 | Johnny V. | Carnivore | f0 3, variant, random seed `r % 1000` |
 | 4 | Kilgore | Ultravore | f104, f110 |
@@ -736,6 +736,130 @@ hatch/bonus song family. **`docs/re` disagrees**: `PlayTankMusic` stops all musi
 Prefer silence (`MusicState::stop_all`) by default; offer the remaster's song behind
 `--music remaster` like `music-fixes.md` does.
 
+### 5.9 Port status: pets screen, Tank Setup, naming fish
+
+Built from the remaster's code (`static` against `VV`; nothing here is traced against Deluxe).
+Reference tests: T2541, T3551–T3564, T3571, T3592–T3594, T3602–T3616, T3619–T3629.
+
+- **Naming a fish when buying it** (`VV _buy`, `_name_new_fish`, `static`): a fish slot that passes
+  the shells and capacity checks opens "Name Your Fish" (`VtDialog::NameFish`) instead of "Confirm
+  Purchase"; upgrades and backdrops still confirm. OK (or Enter) buys; a typed name that is not
+  blank after trimming replaces the default name; Cancel buys nothing. Default names are the
+  remaster's `FISH_NAMES`, so a Guppycruncher is "Grubber" and a Beetlemuncher "Gekko" (T3556).
+- **Rename** (`VV _begin_rename`, `static`): the fish screen's Rename button (290, 390, 72, 28) opens
+  an edit on the current name at (232, 133, 180, 28). Enter keeps a non-blank trimmed name; any other
+  fish-screen input closes the edit unchanged (the remaster rebuilds its UI); Escape cancels.
+- **Text entry**: the app turns key presses into `VtInput::Char` / `Backspace` / `Enter` (Escape is
+  the dialog's Cancel), applied at the start of the next tick like clicks, so a replay of the input
+  list is deterministic. Control characters are ignored; at most 32 characters (`LineEdit.max_length`).
+- **Pets screen** (`VV _build_pets`, `_draw_pets`, `VM toggle_pet`, `static`): bubbles for pet ids
+  0–23 (`_pet_slot_of`: ids 0–19 in the fish screen's four columns, five each; 20–23 in two pairs
+  under the card); only pets the profile owns are clickable; a click takes the pet out of the tank
+  or puts it in while fewer than the limit are shown (3; 7 once the profile has made 6 bonus-store
+  purchases, `PR _pet_limit`). The card shows the hovered owned pet, else the first displayed one,
+  else "Choose N more pet(s) / to display in your tank", else "Your tank is full of pets.". Return
+  to Tank puts the displayed pets on the board (`Board::vt_set_pets`, `AddPet` draws). The tank-6
+  pets (24+) are remaster-only and not offered.
+- **Pets in the tank** (`guess` for the details): pets run their Adventure update with no coins to
+  collect, no aliens and no owned fish as prey; whatever they make that pays in Adventure is dropped
+  (the remaster deletes every twin-board coin). Zorf's food falls as a pellet (within the 6-pellet
+  limit), Brinkley eats pellets, Prego's babies become feeder guppies. The original's VT pet
+  branches (§5.6 list) are not applied, and pets 20–23 have no Rust body yet (`board.rs` TODO).
+- **Tank Setup** (`VV _build_setup`, `_draw_setup`, `_setup_help`, `static`): five checkboxes at
+  `CHECK_Y`, hit (335, y − 18, 280, 36); Show Bubbulator / Enable Alien Attractor are greyed and
+  ignore clicks until bought; "Screensaver..." toggles `settings.screensaver` only (the screensaver
+  itself is out of scope); Prev/Next cycle the owned backdrops with wrap-around; Sell sells the shown
+  backdrop (+10000, falls back to the first owned; refused for the last one) and plays BUY even when
+  refused, with no confirmation; Return to Tank. The help line follows the pointer (`SetupHelp`):
+  checkbox, Screensaver, Sell, Prev/Next, else the welcome line.
+- **Help texts are not in the repo**: the app finds them in the install's `Insaniquarium.exe` by an
+  FNV-1a hash of each string (`crates/insaniquarium-app/src/vt_text.rs`); without the exe the line is
+  empty.
+- **Deluxe differences** (from the exe's strings only, `static`; the remaster's behaviour is
+  implemented): Deluxe asks "Are you sure that you want to sell this backdrop?" with the refund value
+  and refuses the only backdrop with a "Not Allowed" dialog; clicking a greyed checkbox shows an
+  "Unavailable" dialog ("You must buy the bubbulator/alien attractor in order to use this option.");
+  "Hide All" has a "Show All" label; the fish card has "Resale Value"/"Full Refund" lines; the setup
+  screen has a "User: %s" line. None of these are ported.
+
+### 5.10 Port status: model tables, drop positions, purchase flow, RNG
+
+`remaster` (read from `VM`/`VV`/`VS`, checked by the remaster's tests named; nothing here is traced
+against Deluxe, and no Deluxe trace or replay test covers the Virtual Tank, so these follow the
+remaster without a `Rules` gate):
+
+- **Food options** (`VM food_option`, T2473, T2474, T2476): `Species::food_option` follows
+  `CLASS_OPTION` (Bi-Fish 0, Sylvester Fish 4, Ball Fish 7) and `VtFish::food_option` lets a special
+  diet (`SPECIAL_DIET_OPTION`, `virtual_tank::diet_option`) override it. `VirtualTank::feed_options`
+  is the remaster's list (0–7); the feed bar uses `feed_bar_options`, the same list without 4–7,
+  whose foods aren't built (§3.2), so the virtual-only species still eat click pellets.
+- **Drop interval** (T2491): the mood is capped at 6 but a negative mood is not raised to 0, so it
+  lengthens the interval (`mini(MOOD_MAX, mood)`).
+- **Shell value** (T2520): the Guppycruncher's `shell_value` is 0; its larva worth 7 comes from the
+  drop step, as before.
+- **Growth** (T2527): only guppies grow from meals (`VM feed`); Breeders no longer do (their births
+  are deleted by the remaster's twin board anyway, §3.9).
+- **Ludwig** (T2581): colour 0x8DF5BE.
+- **Drop positions** (T2549–T2562): the remaster's record position is the twin's centre (`VV 1155`);
+  ours is the body's top-left, so drops now offset from `VtFish::centre()` (top-left + 40, + 80 for
+  the 160-px Ultravore): shells at centre + (5, 10) (Ultravore + (40, 90)), larvae at centre + (4,
+  −10), the Starcatcher's 5-shell reward at centre + (5, −12). They used to sit 40 px up-left.
+- **Purchase flow** (T2704, T3551–T3564, T3571, T3587): `vt_store::confirm` has no question for a
+  fish (""), a fish slot opens "Name Your Fish" whose prompt is `vt_store::NAME_PROMPT` (the app shows
+  it above the edit line, without Deluxe's guarantee note), and the thank-you counter is decremented
+  before a tick's inputs, so it reads the full 108 ticks (3.024 s) right after a purchase.
+- **Hint banner** (T3519): set at tick 150 and counted down from the next tick (`VV 782–785`'s
+  `elif`), so it reads 185 on tick 150.
+- **Godot RNG** (C45, T2548): `virtual_tank::GodotRng` is Godot 4's `RandomNumberGenerator`
+  (PCG32: `pcg32_srandom_r(seed, PCG_DEFAULT_INC_64)`, `randi` = `pcg32_random_r`); `tick_drops`
+  takes any `DropRng`. The remaster seeds its VT stream with `randomize()`, so no seed reproduces
+  a remaster session. Since §5.11 the screen's `vt_rng` is one of these (with `randf`).
+
+Not done here: the Bubbulator puffs and Alien Attractor (T2565–T2570, T3521–T3543), VT screensaver
+mode (T3452, T3453).
+
+### 5.11 Port status: feed-bar foods, the twin board's stream, small fixes (C48, C45)
+
+`static` (read from `VV`/`VM`/`NT`), checked by the remaster tests named; the twin-board stream of
+T3494 was also compared tick by tick against a trace printed from the remaster exe (`confirmed` for
+that test). No Deluxe behaviour is known for any of this (the Deluxe VT foods are only a hypothesis,
+§3.2), so, like §5.10, it follows the remaster without a `Rules` gate, except the one fish draw
+noted below.
+
+- **Feed-bar foods 1–7** (T3473–T3486): `VirtualScreen::foods` holds `VtFood { x, y, nutrition,
+  kind }`, not board objects. `drop_special(tank, kind)` (the feed bar's `Feed(o)` calls it) puts one
+  at `x = 71 + randf·475`, y 120, nutrition 1 with the Food Upgrade, no limit, DROPFOOD. Each tank
+  tick, after the shell-drop counters, foods sink 0.65 px (clamped at 399); then every record with
+  meals left today steers its body toward the nearest food of its option (0.55 / 0.45 along the unit
+  vector) and, if that food was within 24 px, `VtFish::feed` with the food's nutrition: the food is
+  removed and the Starcatcher's 5-shell reward drops at the post-move centre + (5, −12); then foods at
+  the floor are gone (so a food lives 430 ticks). The port's earlier star coins, larvæ and feeder
+  carnivores for options 1–3 are gone; the board's `coins`/`larvae`/`feeder_carnivores` stay empty in
+  VT mode. The feed bar still offers 0–3 (`feed_bar_options`); kinds 4–7 can be dropped but nothing
+  offers them. The app draws a food as `IMAGE_FOOD` column 0, row = kind (5–7 use row 4), 17 px,
+  centred (`VV _draw_tank`).
+- **Feeder guppies** (T3484, T3494): `NT spawn_bought_guppy`'s draws (x, y, the guppy constructor,
+  splash vy 18–22 from y 30, damping timer), then moved to `x = 60 + randf·440` (unrounded).
+- **Twin spawns** (T3493, T3494): a record's body is made by its species' bought spawner (x and y
+  draws, constructor, splash-vy draw, damping-timer draw), then put on the record with vy 0
+  (`VV _nb_ensure`). The view's lights now draw from the board's global stream, so the board stream
+  starts with the spawns. `VirtualScreen::reseed_twin(tank, seed)` rebuilds the bodies on a seeded
+  stream: the remaster tests do `seed(82)` and the board takes the first `randi() & 0x7fffffff`; the
+  harness rig does the same and sets `vt_rng = GodotRng::new(82)` (`v._rng.seed = 82`).
+- **The view stream** (`vt_rng`, `GodotRng` with `randf`): shell-drop baselines and the feed-bar x
+  come from it, as in `VV`. The app seeds it from the board seed.
+- **Update order** (T3494): owned guppies, carnivores, then the feeder guppies (the remaster's one
+  fish list has the owned twins first, feeders after), then the other kinds as before. The World's
+  `remaster` flag now follows `Board::rules`.
+- **No bubble draws under remaster rules** (`fish.rs` `clamp_and_bubbles`, `// remaster: C48`): `NT
+  update_fish` has no splash-bubble draws, so a fish rising out of a splash draws nothing. This is
+  behind `w.remaster`, so Deluxe is unchanged; it also fixed the Adventure test T158.
+- **Real cause of T3493/T3494**: not the Godot RNG of §5.10 but the twin board: its seed, the spawn
+  draws above, feeders updated before carnivores, and the bubble draws. With those, the first meal
+  comes on tick 115 / 255 as in the remaster.
+- **Fish screen** (T3589): clicking an empty slot keeps the selection.
+- **"+N" popup** (T3516): at the drop's top-left x (not + 16), drawn left-aligned on its baseline.
+
 ## 6. Mapping to the Rust engine
 
 | VT feature | Reuse | New |
@@ -750,7 +874,7 @@ Prefer silence (`MusicState::stop_all`) by default; offer the remaster's song be
 | Feed-bar foods | `food.rs` `Food` | new VT food kinds (§3.2), 0.65 px/tick fall, steer-to-food from §3.3 (or the original's kinds 3/4/5 once specced) |
 | Shell drops | `coin.rs` `Coin` (fall/rest), `larva.rs` `Larva` | a VT shell coin (`IMAGE_SHELLS`, 20×4 cels), value per §3.4; larva rising 1 px/tick worth 7 |
 | Aliens | `alien.rs` `Alien::new/update/hit`, `bilaterus.rs`, the board's laser click | VT alien health/fall/no-missile branches from `docs/re` (§3.7); attractor countdown and spawn at the anchor |
-| Pets | `pet.rs`, `Board::add_pet_at`, `pet_screen.rs` slot layout | VT branches per pet (§5.6), display limit 3/7 |
+| Pets | `pet.rs`, `Board::add_pet_at` | done: `VirtualScreen` pets view, `VirtualTank::toggle_pet`, `Board::vt_set_pets` and the VT pet pass (§5.9); VT branches per pet (§5.6) still open |
 | Store | `sexy_core::rand::MtRand` (= `NativeRand`) | `vt_store.rs`: `build(day, seed, upgrades, backdrops, owned_specials)` exactly as §4 (testable against the GDScript with fixed seeds) |
 | Music | `music.rs` `MusicState::stop_all`, `play_now` | `MusicState::virtual_tank(remaster: bool)` |
 | Sounds | `sound.rs` `Sound::{DropFood, Slurp, Chomp, Diamond, Buy, Buzzer, …}` | `PrimalScream` if missing |
@@ -787,7 +911,7 @@ Each phase is playable on its own. Mark guesses `// remaster:` as in tank 4.
    (pellet level 1), Alien Attractor (countdown 3000, warning at 33, spawn at the anchor, VT alien
    rules from `docs/re`, 5-shell diamond, persisted `activeAlien`), f104 scream. Files:
    `virtual_tank.rs`, `alien.rs`, `bilaterus.rs`, `board.rs`, `sound.rs`.
-6. **Phase 5 — backdrops, setup, pets.** Backdrops 0–5 (buy/select/sell, rare id 5), the Tank Setup
+6. **Phase 5 — backdrops, setup, pets.** *(Built, §5.9: the Tank Setup screen, the pets screen and pets in the tank, fish naming; the per-pet VT branches remain.)* Backdrops 0–5 (buy/select/sell, rare id 5), the Tank Setup
    screen and its five settings, the Pets screen with the 3/7 limit and the VT pet branches from
    `docs/re`. Files: `virtual_tank.rs`, `pet.rs`, `pet_screen.rs` (slot layout reuse), app scenes.
 7. **Phase 6 — Virtual-only fish and features.** Bi-Fish, Ball Fish, Sylvester Fish and the

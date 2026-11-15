@@ -1,0 +1,233 @@
+//! Remaster modules t_82* (T3447–T3660): the Virtual Tank screen — opening, the menu bar,
+//! feeding, shell drops, the store, the fish screen, pets/setup screens and drawing.
+//!
+//! Our counterpart is `insaniquarium-sim`'s `VirtualScreen` (driven by `VtInput`s, one
+//! `step` per 28 ms tick) over the persistent `VirtualTank`. The remaster rig (`h_82_vt.gd`)
+//! opens on day 20000 with store seed 12345 and 100000 shells; every fish added in a
+//! test's setup is bought that day, so ids start at 1.
+
+mod screens;
+mod store;
+mod tank;
+
+use crate::reg::Reg;
+use insaniquarium_sim::virtual_screen::{
+    VirtualScreen, VtButton, VtDialog, VtInput, VtOut, VtView,
+};
+use insaniquarium_sim::virtual_tank::{GodotRng, Species, VirtualTank, VtFish};
+use insaniquarium_sim::vt_store::{self, FishOffer, Offer, OfferKind, Upgrade};
+use serde_json::{Value, json};
+use sexy_core::rand::MtRand;
+
+/// The rig's day number and store seed (`h_82_vt.gd` DAY, `storeSeed`).
+pub const DAY: i64 = 20000;
+pub const STORE_SEED: u32 = 12345;
+/// The rig's default shell balance.
+pub const SHELLS: i32 = 100_000;
+/// One sim tick in seconds (the original's 28 ms update).
+pub const TICK_S: f64 = 0.028;
+
+/// A Virtual Tank as the rig builds it: fresh state, store seed 12345.
+pub fn tank() -> VirtualTank {
+    VirtualTank::new(STORE_SEED)
+}
+
+/// Buy a fish of species `key` (remaster key) into `t` on [`DAY`], at the store's own
+/// price for a plain one; capacity is not checked (like the rig's `add_fish`).
+pub fn add_fish(t: &mut VirtualTank, key: &str) -> u32 {
+    let sp = Species::from_key(key).unwrap_or_else(|| panic!("species {key}"));
+    let o = FishOffer::plain(sp);
+    let price = o.price();
+    let f = t.new_fish(&o, price, DAY, &mut MtRand::new(82));
+    let id = f.id;
+    t.fish.push(f);
+    id
+}
+
+pub fn fish_mut(t: &mut VirtualTank, id: u32) -> &mut VtFish {
+    t.fish_mut(id).expect("fish")
+}
+
+/// The Virtual Tank screen open on a tank, with the profile's shells and the day.
+pub struct Rig {
+    pub t: VirtualTank,
+    pub s: VirtualScreen,
+    pub shells: i32,
+    pub day: i64,
+    pub backs: i32,
+}
+
+impl Rig {
+    /// Open the screen; the welcome dialog is dismissed (as the rig does) unless `keep`.
+    pub fn open_with(mut t: VirtualTank, shells: i32, keep_welcome: bool) -> Rig {
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(82), DAY);
+        s.board.rules = crate::reg::RULES;
+        // The rig's `seed(82)`: the twin board is seeded with the first `randi()` after it
+        // (`VV _nb_ensure`), and `v._rng.seed = 82`.
+        s.reseed_twin(&t, GodotRng::new(82).randi() & 0x7fff_ffff);
+        s.vt_rng = GodotRng::new(82);
+        if !keep_welcome && s.dialog == Some(VtDialog::Welcome) {
+            s.dialog = None;
+        }
+        Rig {
+            t,
+            s,
+            shells,
+            day: DAY,
+            backs: 0,
+        }
+    }
+
+    pub fn open(t: VirtualTank) -> Rig {
+        Rig::open_with(t, SHELLS, false)
+    }
+
+    pub fn step(&mut self, inputs: &[VtInput]) {
+        if self.s.step(&mut self.t, &mut self.shells, inputs, self.day) == VtOut::Leave {
+            self.backs += 1;
+        }
+    }
+
+    pub fn ticks(&mut self, n: usize) {
+        for _ in 0..n {
+            self.step(&[]);
+        }
+    }
+
+    /// Apply tank-screen inputs without the tank ticking afterwards (so a dropped object
+    /// is seen where it entered): STORE is pressed last, which pauses this tick, and the
+    /// view is put back.
+    pub fn frozen(&mut self, inputs: &[VtInput]) {
+        let mut v = inputs.to_vec();
+        v.push(VtInput::Bar(VtButton::Store));
+        self.step(&v);
+        self.s.view = VtView::Tank;
+        self.s.stock = None;
+    }
+
+    /// Fish-screen selection as the remaster reports it: −1 off the fish screen or on an
+    /// empty slot.
+    pub fn sel_fish(&self) -> i64 {
+        if self.s.view == VtView::Fish && self.s.selected < self.t.fish.len() {
+            self.s.selected as i64
+        } else {
+            -1
+        }
+    }
+
+    pub fn dialogs(&self) -> usize {
+        usize::from(self.s.dialog.is_some())
+    }
+
+    /// Every body on the board (owned fish and feeders).
+    pub fn board_fish(&self) -> usize {
+        let b = &self.s.board;
+        b.guppies.len()
+            + b.carnivores.len()
+            + b.ultravores.len()
+            + b.breeders.len()
+            + b.beetlemunchers.len()
+            + b.starcatchers.len()
+            + b.guppycrunchers.len()
+            + b.feeders.len()
+            + b.feeder_carnivores.len()
+    }
+
+    pub fn offer(&self, slot: usize) -> Offer {
+        self.s.stock.as_ref().expect("store open").slots[slot].clone()
+    }
+
+    /// (title, body) of the open dialog: titles are the app's names for the dialog
+    /// kinds (`vt_scene.rs`), bodies the sim's store texts.
+    pub fn dlg_info(&self) -> (String, String) {
+        let Some(d) = &self.s.dialog else {
+            return (String::new(), String::new());
+        };
+        let off = |s: usize| self.s.stock.as_ref().and_then(|st| st.slots.get(s));
+        match d {
+            VtDialog::Welcome => ("WELCOME TO VIRTUAL TANK!".into(), String::new()),
+            VtDialog::NotEnoughShells(s) => (
+                "Not Enough Shells".into(),
+                off(*s).map(vt_store::not_enough).unwrap_or_default(),
+            ),
+            VtDialog::TankFull => (
+                "Fishtank is Full".into(),
+                vt_store::tank_full(self.t.upgrades.bubbulator).into(),
+            ),
+            VtDialog::ConfirmBuy(s) => (
+                "Confirm Purchase".into(),
+                off(*s).map(vt_store::confirm).unwrap_or_default(),
+            ),
+            VtDialog::SellFish(_) => ("Sell Fish?".into(), String::new()),
+            VtDialog::NameFish(_) => ("Name Your Fish".into(), vt_store::NAME_PROMPT.into()),
+        }
+    }
+}
+
+pub fn view_name(v: VtView) -> &'static str {
+    match v {
+        VtView::Tank => "tank",
+        VtView::Store => "store",
+        VtView::Fish => "fish",
+        VtView::Pets => "pets",
+        VtView::Setup => "setup",
+    }
+}
+
+/// The remaster's upgrade ids.
+pub fn upgrade_id(u: Upgrade) -> &'static str {
+    match u {
+        Upgrade::Bubbulator => "bubbulator",
+        Upgrade::AlienAttractor => "alien_attractor",
+        Upgrade::FoodUpgrade => "food_upgrade",
+    }
+}
+
+/// `offer_brief`: "fish:key[+variant][+special] $price", "upgrade:id $p", "backdrop:n $p".
+pub fn brief(o: &Offer) -> String {
+    match &o.kind {
+        OfferKind::Upgrade(u) => format!("upgrade:{} ${}", upgrade_id(*u), o.price),
+        OfferKind::Backdrop(b) => format!("backdrop:{b} ${}", o.price),
+        OfferKind::Fish(f) => format!(
+            "fish:{}{}{} ${}",
+            f.species.key(),
+            if f.variant { "+variant" } else { "" },
+            if f.category() != 9 { "+special" } else { "" },
+            o.price
+        ),
+    }
+}
+
+/// `fish_brief`: "key 'name' stN fedN moodN[ hidden]".
+pub fn fish_brief(f: &VtFish) -> String {
+    format!(
+        "{} '{}' st{} fed{} mood{}{}",
+        f.species.key(),
+        f.name,
+        f.stage,
+        f.feeds_today,
+        f.mood,
+        if f.hidden { " hidden" } else { "" }
+    )
+}
+
+pub fn all_fish(t: &VirtualTank) -> Value {
+    json!(t.fish.iter().map(fish_brief).collect::<Vec<_>>())
+}
+
+pub fn upgrades_json(t: &VirtualTank) -> Value {
+    let u = &t.upgrades;
+    json!({"alien_attractor": u.alien_attractor, "bubbulator": u.bubbulator, "food_upgrade": u.food_upgrade})
+}
+
+pub fn settings_json(t: &VirtualTank) -> Value {
+    let s = &t.settings;
+    json!({"alienAttractor": s.alien_attractor, "allowShellDrops": s.allow_shell_drops, "alwaysShowHungry": s.always_show_hungry,
+        "showBubbulator": s.show_bubbulator, "showNames": s.show_names})
+}
+
+pub fn register(r: &mut Reg) {
+    tank::register(r);
+    store::register(r);
+    screens::register(r);
+}

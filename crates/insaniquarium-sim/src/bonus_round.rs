@@ -3,6 +3,7 @@
 //! counter. Ported from the remaster (`docs/remaster-port/tank5-and-bonus.md`
 //! §1), **not** replay-tested against the original.
 
+use crate::board::Rules;
 use crate::sound::{Played, Sound};
 use sexy_core::rand::MtRand;
 
@@ -12,8 +13,8 @@ pub const COUNTDOWN: u32 = 160;
 pub const HIT: i32 = 72;
 /// Clicks at or above this y are ignored (§1.3).
 pub const TOP: i32 = 75;
-const FLOOR: f32 = 370.0;
-const WALLET_X: f32 = 550.0;
+const FLOOR: f64 = 370.0;
+const WALLET_X: f64 = 550.0;
 
 /// Shells per coin kind (`BONUS_SHELLS`).
 pub fn shells_for(kind: i32) -> i32 {
@@ -29,13 +30,15 @@ pub fn shells_for(kind: i32) -> i32 {
 
 #[derive(Debug, Clone)]
 pub struct BonusCoin {
-    pub x: f32,
-    pub y: f32,
+    /// remaster: C42, positions and speed are f64 (the remaster's GDScript
+    /// floats); Deluxe rules round every step to f32.
+    pub x: f64,
+    pub y: f64,
     pub ix: i32,
     pub iy: i32,
     /// 1, 2, 4, 6 (shell rows 0–3) or 7 (bag).
     pub kind: i32,
-    pub vy: f32,
+    pub vy: f64,
     pub collected: bool,
     /// Ticks left resting on the floor (0 = falling).
     pub expire: i32,
@@ -56,6 +59,14 @@ pub struct BonusRound {
     /// The last tick that spawned shells.
     pub last_spawn: u32,
     pub sounds: Vec<Played>,
+    /// The game's rules (`Game::rules`).
+    pub rules: Rules,
+    /// remaster: C04, the tick each collect sound last played (the
+    /// remaster's `_snd_gate`, 3 ticks): points, diamond, pearl, bag.
+    pub sound_last: [Option<u32>; 4],
+    /// remaster: C42, the extra play width of a wide tank (`TankBounds.extra`,
+    /// 213 on the remaster's 853-px view). 0 keeps the 640-wide tank.
+    pub extra: i32,
     rng: MtRand,
 }
 
@@ -70,6 +81,9 @@ impl BonusRound {
             won_ticks: 0,
             last_spawn: 0,
             sounds: Vec::new(),
+            rules: Rules::default(),
+            sound_last: [None; 4],
+            extra: 0,
             rng,
         }
     }
@@ -99,22 +113,54 @@ impl BonusRound {
         if y <= TOP || self.won {
             return;
         }
-        let hit = self.coins.iter_mut().rev().find(|c| {
+        let hit = self.coins.iter().rposition(|c| {
             !c.collected && (c.ix..c.ix + HIT).contains(&x) && (c.iy..c.iy + HIT).contains(&y)
         });
-        if let Some(c) = hit {
-            c.collected = true;
-            let sound = match c.kind {
-                4 => Sound::Diamond,
-                6 => Sound::Pearl,
-                7 => Sound::BonusCollect,
-                _ => {
-                    self.rng.next_u31(); // The variant draw; a bonus board always plays `points`.
-                    Sound::Points
-                }
-            };
-            self.sounds.push(Played { sound, volume: 1.0 });
+        if let Some(i) = hit {
+            self.collect(i);
         }
+    }
+
+    /// Collect coin `i` (the remaster's `collect_coin`): it flies to the
+    /// shell counter, and its pickup sound plays. Does nothing if it is
+    /// already collected.
+    pub fn collect(&mut self, i: usize) {
+        if self.coins[i].collected {
+            return;
+        }
+        self.coins[i].collected = true;
+        let kind = self.coins[i].kind;
+        if self.rules.remaster {
+            // remaster: C04, `_coin_snd` on a bonus board: each sound
+            // is gated to one per 3 ticks, and the points variant is
+            // drawn only when its gate opens.
+            let (slot, sound) = match kind {
+                4 => (1, Sound::Diamond),
+                6 => (2, Sound::Pearl),
+                7 => (3, Sound::BonusCollect),
+                _ => (0, Sound::Points),
+            };
+            let tick = self.tick;
+            let last = &mut self.sound_last[slot];
+            if last.is_none_or(|t| tick - t >= 3) {
+                *last = Some(tick);
+                if slot == 0 {
+                    self.rng.next_u31();
+                }
+                self.sounds.push(Played { sound, volume: 1.0 });
+            }
+            return;
+        }
+        let sound = match kind {
+            4 => Sound::Diamond,
+            6 => Sound::Pearl,
+            7 => Sound::BonusCollect,
+            _ => {
+                self.rng.next_u31(); // The variant draw; a bonus board always plays `points`.
+                Sound::Points
+            }
+        };
+        self.sounds.push(Played { sound, volume: 1.0 });
     }
 
     pub fn step(&mut self) {
@@ -138,9 +184,14 @@ impl BonusRound {
             self.last_spawn = self.tick;
             let n = 1 + (self.rng.next_u31() & 1);
             for _ in 0..n {
-                let x = (self.rng.next_u31() % 520 + 20) as f32;
-                let y = (self.rng.next_u31() % 10 + 50) as f32;
-                let vy = 1.0 + 0.3 * (self.rng.next_u31() % 10) as f32;
+                let x = f64::from(self.rng.next_u31() % (520 + self.extra as u32) + 20);
+                let y = f64::from(self.rng.next_u31() % 10 + 50);
+                let n = self.rng.next_u31() % 10;
+                let vy = if self.rules.remaster {
+                    1.0 + 0.3 * f64::from(n)
+                } else {
+                    f64::from(1.0 + 0.3 * n as f32)
+                };
                 let kind = match self.rng.next_u31() % 100 {
                     0..20 => 1,
                     20..40 => 2,
@@ -168,6 +219,10 @@ impl BonusRound {
 
     /// One coin tick (§1.4); false when it is removed.
     fn update_coin(&mut self, i: usize) -> bool {
+        // Deluxe rules keep f32 arithmetic: every step is rounded to f32
+        // (exact, as each f64 op on f32 inputs rounds correctly to f32).
+        let f = |v: f64| if self.rules.remaster { v } else { f64::from(v as f32) };
+        let wallet = WALLET_X + f64::from(self.extra);
         let c = &mut self.coins[i];
         c.anim += 1;
         if c.anim > 79 {
@@ -181,7 +236,7 @@ impl BonusRound {
             c.expire = 0;
         }
         if !c.collected {
-            c.y += c.vy;
+            c.y = f(c.y + c.vy);
             if c.y >= FLOOR {
                 c.y = FLOOR;
                 c.expire = 5;
@@ -190,8 +245,8 @@ impl BonusRound {
             c.iy = c.y as i32;
             return true;
         }
-        c.x -= (c.x - WALLET_X) / 7.0;
-        c.y += (30.0 - c.y) / 7.0;
+        c.x = f(c.x - f(f(c.x - wallet) / 7.0));
+        c.y = f(c.y + f(f(30.0 - c.y) / 7.0));
         if c.iy < 40 {
             self.shells += shells_for(c.kind);
             return false;

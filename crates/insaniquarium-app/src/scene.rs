@@ -129,6 +129,28 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_SCL_ITCHY",
     "IMAGE_SCL_PREGO",
     "IMAGE_SCL_ZORF",
+    // Virtual Tank pets screen and Tank Setup (vt_scene.rs).
+    "IMAGE_SCL_CLYDE",
+    "IMAGE_SCL_VERT",
+    "IMAGE_SCL_RUFUS",
+    "IMAGE_SCL_MERYL",
+    "IMAGE_SCL_WADSWORTH",
+    "IMAGE_SCL_SEYMOUR",
+    "IMAGE_SCL_SHRAPNEL",
+    "IMAGE_SCL_GUMBO",
+    "IMAGE_SCL_BLIP",
+    "IMAGE_SCL_RHUBARB",
+    "IMAGE_SCL_NIMBUS",
+    "IMAGE_SCL_AMP",
+    "IMAGE_SCL_GASH",
+    "IMAGE_SCL_ANGIE",
+    "IMAGE_SCL_PRESTO",
+    "IMAGE_SCL_BRINKLEY",
+    "IMAGE_SCL_NOSTRADAMUS",
+    "IMAGE_SCL_STANLEY",
+    "IMAGE_SCL_WALTER",
+    "IMAGE_CHECKED",
+    "IMAGE_UNCHECKED",
     "IMAGE_WAVE",
     "IMAGE_WAVESIDE",
     "IMAGE_TANKLIGHTING",
@@ -146,6 +168,9 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_SCL_ULTRA",
     // Tank 5 (remaster-port/tank5-and-bonus.md §2.11).
     "IMAGE_BOSS",
+    // The ending's cast (`ending_cels`).
+    "IMAGE_ULYSSES",
+    "IMAGE_PSYCHOSQUID",
     "IMAGE_MINISYLV",
     "IMAGE_HEALTHBARTUBE",
     // Pets 10–18 (all in the final battle's tank).
@@ -405,6 +430,8 @@ pub struct Fonts {
     /// Virtual Tank composite images (panels, boxes, buttons) by key
     /// (`vt_scene.rs`).
     vt: HashMap<String, Arc<Rgba>>,
+    /// Virtual Tank texts read from the install's exe (`vt_text.rs`).
+    vt_texts: crate::vt_text::VtTexts,
 }
 
 impl Fonts {
@@ -464,6 +491,7 @@ impl Fonts {
             boss_bar: None,
             ending_bg: None,
             vt: HashMap::new(),
+            vt_texts: crate::vt_text::VtTexts::load(data.root()),
         }
     }
 
@@ -499,6 +527,7 @@ impl Fonts {
             boss_bar: None,
             ending_bg: None,
             vt: HashMap::new(),
+            vt_texts: crate::vt_text::VtTexts::default(),
         }
     }
 
@@ -847,22 +876,23 @@ impl Fonts {
             self.pets_confirm = Some((Arc::new(img), rects));
         }
         if self.pets_bg.is_none() {
-            self.pets_bg = render_pets_background(images, f17, f10).map(Arc::new);
+            let buttons = (s.continue_rect(), s.menu_rect());
+            self.pets_bg = render_pets_background(images, f17, f10, buttons).map(Arc::new);
         }
-        for id in [s.shown, s.fallback] {
+        for id in [s.card(), s.fallback] {
             if id >= 0 && !self.pets_info.contains_key(&id) {
                 let img = render_pet_info(f15, tiny, id);
                 self.pets_info.insert(id, Arc::new(img));
             }
         }
-        let line1 = s.prompt().unwrap_or_default();
-        if let std::collections::hash_map::Entry::Vacant(e) = self.pets_prompt.entry(line1) {
-            let line2 = if e.key().is_empty() {
-                ""
-            } else {
-                "to take to the next level"
-            };
-            let img = render_pet_prompt(tiny, e.key(), line2);
+        let (line1, line2) = (
+            s.prompt().unwrap_or_default(),
+            s.prompt_line2().unwrap_or_default(),
+        );
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            self.pets_prompt.entry(pet_prompt_key(s))
+        {
+            let img = render_pet_prompt(tiny, &line1, line2);
             e.insert(Arc::new(img));
         }
     }
@@ -887,7 +917,7 @@ impl Fonts {
         } else {
             255
         };
-        if let Some(img) = self.pets_info.get(&s.shown) {
+        if let Some(img) = self.pets_info.get(&s.card()) {
             out.push(at(img, 5.3, a));
         }
         if (1..=4).contains(&c)
@@ -895,7 +925,7 @@ impl Fonts {
         {
             out.push(at(img, 5.31, 255 - a));
         }
-        if let Some(img) = self.pets_prompt.get(&s.prompt().unwrap_or_default()) {
+        if let Some(img) = self.pets_prompt.get(&pet_prompt_key(s)) {
             out.push(at(img, 5.4, 255));
         }
         if s.confirm_open
@@ -1053,7 +1083,7 @@ pub fn frame(
             texts: Vec::new(),
         },
         Screen::Ending(e) => Frame {
-            cels: Vec::new(),
+            cels: ending_cels(e),
             texts: fonts.ending_text(e),
         },
         Screen::Virtual(v) => vt_scene::frame(
@@ -1065,8 +1095,11 @@ pub fn frame(
             fonts,
             images,
         ),
-        // Drawn by the app from `menus` (whole-screen layers).
-        Screen::Menu(_) | Screen::PreviewEnd => Frame::default(),
+        // Drawn by the app from `menus` (whole-screen layers); the story
+        // screen from `story.rs`.
+        Screen::Menu(_) | Screen::PreviewEnd | Screen::Story(_) | Screen::Notice(_) => {
+            Frame::default()
+        }
     }
 }
 
@@ -1096,8 +1129,9 @@ fn ending_labels(
     const BODY: [u8; 3] = [215, 255, 255];
     const GOLD: [u8; 3] = [255, 199, 0];
     let mut v = Vec::new();
-    for (text, kind, y) in e.visible() {
-        let y = y as i32;
+    for (text, kind, y, art) in e.visible() {
+        // A cast name sits under its creature (`_draw`: `y + size + 8`).
+        let y = y as i32 + art.map_or(0, |a| a.size + 8);
         match kind {
             K::Heading => v.push((RoundFont::J17, text.to_string(), 325, y, GOLD)),
             K::Accent | K::Role => v.push((RoundFont::J12, text.to_string(), 325, y, GOLD)),
@@ -1108,6 +1142,43 @@ fn ending_labels(
         }
     }
     v
+}
+
+/// The ending's cast pictures (C52, `ending_screen.gd` `_draw`): each
+/// creature `size` px wide, centred on (325, top + size / 2 + 2), animated
+/// at 80 ms a frame. Bilaterus's segmented art isn't drawn (its cels aren't
+/// a single sprite in Deluxe's art).
+fn ending_cels(e: &insaniquarium_sim::ending::Ending) -> Vec<Cel> {
+    use insaniquarium_sim::ending::Art;
+    let frame = (e.ticks as i32 * 28 / 80) % 10;
+    let mut out = Vec::new();
+    for (_, _, y, art) in e.visible() {
+        let Some(a) = art else { continue };
+        let sheet = match a.art {
+            Art::SmallSwim => "IMAGE_SMALLSWIM",
+            Art::Starcatcher => "IMAGE_STARCATCHER",
+            Art::Guppycruncher => "IMAGE_GRUBBER",
+            Art::Beetlemuncher => "IMAGE_GEKKO",
+            Art::Breeder => "IMAGE_BREEDER",
+            Art::Ultravore => "IMAGE_ULTRA",
+            Art::Sylvester => "IMAGE_SYLV",
+            Art::Balrog => "IMAGE_BALROG",
+            Art::Gus => "IMAGE_GUS",
+            Art::Destructor => "IMAGE_DESTRUCTOR",
+            Art::Ulysses => "IMAGE_ULYSSES",
+            Art::Psychosquid => "IMAGE_PSYCHOSQUID",
+            Art::Cyrax => "IMAGE_BOSS",
+            Art::Bilaterus => continue,
+            Art::Pet(id) => match vt_scene::pet_scl(id) {
+                Some(s) => s,
+                None => continue,
+            },
+        };
+        let mut c = Cel::new(sheet, frame, a.row, 325 - a.size / 2, y as i32 + 2, 1.0);
+        c.size = Some((a.size, a.size));
+        out.push(c);
+    }
+    out
 }
 
 /// Cyrax's health bar width: `clamp(trunc(127·hp/hp0), 0, 127)`.
@@ -2832,7 +2903,7 @@ fn pets_cels(s: &PetScreen, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> 
         };
         cels.push(Cel::new(sheet, f, 0, x, y, z).alpha(i32::from(alpha)));
     };
-    picture(s.shown, a, 5.2);
+    picture(s.card(), a, 5.2);
     if (1..=4).contains(&c) {
         picture(s.fallback, 255 - a, 5.21);
     }
@@ -2872,7 +2943,22 @@ fn pet_icon(pet: i32) -> Option<(&'static str, &'static AnimInfo)> {
 /// the title bar and Menu hole, the panel and its button frame, then a hole
 /// cut at each bubble (`IMAGE_PETBUTTONHOLE`'s shape made transparent), then
 /// the title and the two buttons.
-fn render_pets_background(img: &GameImages, f17: &ImageFont, f10: &ImageFont) -> Option<Rgba> {
+/// The prompt cache key: both lines.
+fn pet_prompt_key(s: &PetScreen) -> String {
+    format!(
+        "{}\n{}",
+        s.prompt().unwrap_or_default(),
+        s.prompt_line2().unwrap_or_default()
+    )
+}
+
+/// `buttons`: the Continue and Menu rects (the screen's, Deluxe or remaster).
+fn render_pets_background(
+    img: &GameImages,
+    f17: &ImageFont,
+    f10: &ImageFont,
+    buttons: (Rect, Rect),
+) -> Option<Rgba> {
     let mut bg = Rgba::new_transparent(WIDTH, HEIGHT);
     bg.draw_image_box(img.get("IMAGE_SCREENBACK")?, (-5, -5, 650, 490));
     let title = img.get("IMAGE_SCREENTITLE")?;
@@ -2907,8 +2993,8 @@ fn render_pets_background(img: &GameImages, f17: &ImageFont, f10: &ImageFont) ->
     let b = img.get("IMAGE_MAINBUTTON")?;
     let up = b.crop(0, 0, b.width / 3, b.height);
     for (label, (x, y, w, _)) in [
-        ("Click Here To Continue", pet_screen::CONTINUE),
-        ("Menu", pet_screen::MENU),
+        ("Click Here To Continue", buttons.0),
+        ("Menu", buttons.1),
     ] {
         let r = (x, y, w, b.height as i32);
         bg.draw_image_box(&up, r);

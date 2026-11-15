@@ -25,6 +25,12 @@ mod final_battle;
 #[path = "virtual_board.rs"]
 mod virtual_board;
 
+// The remaster's update order (remaster port, cause C03): a child module,
+// gated on `Rules::remaster`.
+#[path = "remaster_update.rs"]
+mod remaster_update;
+pub use remaster_update::FishList;
+
 /// Player input, applied at the start of a tick.
 /// A board dialog's button stays disabled until the dialog has updated this
 /// many times (`MoneyDialog` slot 76 @ `0x00530a30` with 30 from
@@ -54,6 +60,12 @@ pub enum Input {
     /// is unknown, but the food position can be recovered from the
     /// velocity change.
     DropFood { x: i32, y: i32 },
+    /// The left button is still down at board coordinates (sent every
+    /// tick it stays down after a `Click`): auto-feed follows it
+    /// (`docs/remaster-port/story-and-autofeed.md` §2).
+    Hold { x: i32, y: i32 },
+    /// The left button went up: auto-feed stops.
+    HoldEnd,
 }
 
 /// Modal dialogs the board can raise. While one is up the board is paused.
@@ -94,11 +106,25 @@ pub enum ClickResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rules {
     pub classic: bool,
+    /// Play like the Insaniquarium Remaster where it differs from Deluxe
+    /// (its RNG draw order, update order, shop and pet rules). Off for the
+    /// Deluxe replay/trace tests; the app turns it on by default. Code gated
+    /// by it is marked `// remaster:` (docs/remaster-port/remaster-rules.md).
+    pub remaster: bool,
 }
 
 impl Rules {
     /// Play exactly like the original (bugs included).
-    pub const CLASSIC: Rules = Rules { classic: true };
+    pub const CLASSIC: Rules = Rules {
+        classic: true,
+        remaster: false,
+    };
+    /// Play like the remaster (its own behaviour where it differs from
+    /// Deluxe; Deluxe bug fixes it shares stay on).
+    pub const REMASTER: Rules = Rules {
+        classic: false,
+        remaster: true,
+    };
 }
 
 /// Which sample Prego's births play (`0x005382c0`).
@@ -116,6 +142,9 @@ pub enum PregoSound {
 #[derive(Debug, Clone)]
 pub struct Board {
     pub rules: Rules,
+    /// remaster: C06, how hard the board plays (alien health, egg prices).
+    /// Set with [`Board::set_difficulty`]; the original's values by default.
+    pub difficulty: crate::difficulty::Difficulty,
     /// Replay-only: which of this tick's effect shots draw the original's
     /// stale start delay (`alien::ArtifactPlan`). Empty in play.
     pub artifacts: crate::alien::ArtifactPlan,
@@ -145,6 +174,8 @@ pub struct Board {
     pub money_flash: i32,
     /// `board+0x444`: running-tick counter (animates button icons).
     pub level_ticks: i32,
+    /// remaster: Blip has scanned this level (`blip_done`): one sonar a level.
+    pub blip_done: bool,
     /// Tutorial help arrows: `+0x4b2` (buy fish), `+0x4d8` (buy egg).
     pub arrow_buy_fish: bool,
     pub arrow_buy_egg: bool,
@@ -241,6 +272,14 @@ pub struct Board {
     pub wave_countdown: i32,
     pub wave_2c4: i32,
     pub food_lockout: i32,
+    /// Auto-feed (`+0x4ec` armed, `+0x3c0` press time): the level tick of
+    /// the press that reached the feeding path, while the button is held.
+    pub feed_hold: Option<i32>,
+    /// Where the held button is (the last `Input::Hold`).
+    pub hold_pos: (i32, i32),
+    /// An `Input::Hold` came with this step's inputs: only then does the
+    /// held button feed (replays, which send none, never auto-feed).
+    pub hold_now: bool,
     pub wave_a: (i32, i32),
     pub wave_b: (i32, i32),
     pub waves: i32,
@@ -268,6 +307,13 @@ pub struct Board {
     /// Sounds started during the last `step` (presentation only; cleared
     /// at the start of each step).
     pub sounds: Vec<Played>,
+    /// remaster: C11, one entry per fighter-pet hit this step (the
+    /// remaster's per-hit "itchy" event): the length of `sounds` at the hit
+    /// and whether its throttled PUNCH was played. Observation only.
+    pub punch_marks: Vec<(usize, bool)>,
+    /// remaster: C30, Seymours that Presto changed away from: the
+    /// remaster never takes them off its coin-slowing count.
+    pub seymour_left: u32,
     /// Music change requested during the last `step` (presentation only).
     pub music: Option<Music>,
     /// `board+0xf0`: warp-in holes (cosmetic, no RNG).
@@ -292,6 +338,9 @@ pub struct Board {
     pub boss_mini: i32,
     /// Tank 5: ids of the pets lost (remaster `pets_lost`).
     pub pets_lost: Vec<i32>,
+    /// remaster: C43 Tank 5: the profile's boss relief points; Cyrax
+    /// arrives with `5000 − clamp(relief − 1, 0, 20) × 125` HP (0: 5000).
+    pub boss_relief: i32,
     /// Tank 5: kind-0/1 missiles homing on a pet, as (missile id, pet id).
     pub pet_targets: Vec<(u32, i32)>,
     /// Profile `+0x50` (times beaten), for tank 5's warning line.
@@ -308,12 +357,19 @@ pub struct Board {
     /// Virtual Tank: the `vt_id`s of owned fish that ate during the last
     /// update, in update order.
     pub vt_meals: Vec<u32>,
+    /// remaster: C03, the last insertion number given out
+    /// (`Board::stamp_new`).
+    pub next_seq: u64,
+    /// remaster: C03, fish eaten during the running fish pass, still due
+    /// their update this tick (`None` outside the pass).
+    pub ghosts: Option<Vec<(FishList, Fish)>>,
 }
 
 impl Board {
     pub fn new(rng: MtRand, global_rng: MtRand) -> Self {
         Self {
             rules: Rules::default(),
+            difficulty: Default::default(),
             artifacts: Default::default(),
             prego_sound: PregoSound::Baby,
             money: 0,
@@ -328,6 +384,7 @@ impl Board {
             level_complete: false,
             money_flash: 0,
             level_ticks: 0,
+            blip_done: false,
             arrow_buy_fish: false,
             arrow_buy_egg: false,
             arrow_food_quality: false,
@@ -363,6 +420,9 @@ impl Board {
             wave_countdown: 3000,
             wave_2c4: 0,
             food_lockout: 0,
+            feed_hold: None,
+            hold_pos: (0, 0),
+            hold_now: false,
             wave_a: (0, 0),
             wave_b: (0, 0),
             waves: 0,
@@ -375,6 +435,8 @@ impl Board {
             sample_last: [i32::MIN / 2; 64],
             sample_stamps: Vec::new(),
             sounds: Vec::new(),
+            punch_marks: Vec::new(),
+            seymour_left: 0,
             music: None,
             warps: Vec::new(),
             dead_fish: Vec::new(),
@@ -392,12 +454,15 @@ impl Board {
             boss_summon: 0,
             boss_mini: 0,
             pets_lost: Vec::new(),
+            boss_relief: 0,
             pet_targets: Vec::new(),
             times_beaten: 0,
             virtual_mode: false,
             feeders: Vec::new(),
             feeder_carnivores: Vec::new(),
             vt_meals: Vec::new(),
+            next_seq: 0,
+            ghosts: None,
         }
     }
 
@@ -422,7 +487,7 @@ impl Board {
         // `0x00544800` gives it a floor shadow; `Shadow::Shadow` (`0x004ec4f0`)
         // draws its y as `410 + r % 5`. Shadows are cosmetic otherwise.
         // TODO(spec): Shadow::Update, if it ever draws.
-        self.rng.next_range(5);
+        self.shadow_draw();
     }
 
     /// A board at the start of an Adventure level: `Board::InitLevel` then
@@ -435,12 +500,33 @@ impl Board {
         level: i32,
         pets: &[i32],
     ) -> Self {
+        Self::start_level_with(Rules::default(), rng, global_rng, tank, level, pets)
+    }
+
+    /// [`Self::start_level`] under `rules` (the level start's draws depend
+    /// on them, so they are set before it runs).
+    pub fn start_level_with(
+        rules: Rules,
+        rng: MtRand,
+        global_rng: MtRand,
+        tank: i32,
+        level: i32,
+        pets: &[i32],
+    ) -> Self {
         let mut b = Board::new(rng, global_rng);
+        b.rules = rules;
         b.tank = tank;
         b.level = level;
         b.money = 200;
         b.shop = Shop::adventure(tank, level);
         b.tutorial = tank == 1 && level == 1;
+        if rules.remaster {
+            // remaster: C05, the guppy slot is unlocked from creation.
+            b.shop.unlock_at_creation();
+            // remaster: C07, the message line starts empty and idle
+            // (`hint_t` 0; Deluxe's widget starts at 185).
+            b.message.timer = 0;
+        }
         // SetupShop's alien table, tank 1 (`alien-sylvester.md#level-setup`).
         if tank == 1 {
             (b.wave_kind, b.wave_countdown) = match level {
@@ -452,32 +538,12 @@ impl Board {
         }
         // `Board::Board` (`0x00542150`): the three light-band x positions,
         // `r % 640` each (cosmetic, board.md#tank-lighting).
-        for x in &mut b.light_x {
-            *x = b.rng.next_range(640) as f32;
-        }
-        // `InitLevel` → `SetupShop`, after the ctor's draws: tank 2's wave
-        // table (shop-bar.md#shop-setup); 2-5 draws its kind.
-        if tank == 2 {
-            b.wave_countdown = 3000;
-            b.wave_kind = match level {
-                1 => 2,
-                2 => 3,
-                3 => 4,
-                4 => 5,
-                _ => (b.rng.next_u31() & 1) as i32 | 4,
-            };
-        }
-        // Tank 3 wave table (`0x00541200`, tank-3 branch at `0x5415BE`).
-        // 3-2 and 3-5 each make one app draw; the rest are direct.
-        if tank == 3 {
-            b.wave_countdown = 3000;
-            b.wave_kind = match level {
-                1 => 3,
-                2 => (b.rng.next_u31() & 1) as i32 | 4,
-                3 => 7,
-                4 => 6,
-                _ => (b.rng.next_u31() & 1) as i32 | 6,
-            };
+        // remaster: C01, no light-band draws (the bands start at x 0).
+        if !rules.remaster {
+            for x in &mut b.light_x {
+                *x = b.rng.next_range(640) as f32;
+            }
+            b.tank_2_3_wave_table();
         }
         // Tank 4 (shop-bar.md#shop-setup, remaster-port/tank4.md §1.3): no
         // draw.
@@ -507,7 +573,7 @@ impl Board {
             let mut f = Fish::new_breeder(x, y, &mut b.rng);
             f.growth = 2;
             b.breeders.push(f);
-            b.rng.next_range(5);
+            b.shadow_draw();
             // remaster: the Breeder button shows from tick 0 (how the
             // original reveals it is not in docs/re).
             b.shop.reveal(Slot::Breeder, false);
@@ -521,6 +587,11 @@ impl Board {
         for g in &mut b.guppies {
             g.growth = 2;
         }
+        // remaster: C01, the 2-5 / 3-2 / 3-5 wave-kind draw comes after the
+        // start fish (`start_level`'s alien-type pick).
+        if rules.remaster {
+            b.tank_2_3_wave_table();
+        }
         // The welcome line (`PopulateLevel` @ `0x00549be1`, Adventure).
         // TODO(spec): `profile+0x59` (replays after beating the game).
         let welcome = match (tank, level) {
@@ -529,10 +600,88 @@ impl Board {
             (2, 1) => Some(("Welcome to the second tank! Now things get tricky!", 0x13)),
             _ => None,
         };
-        if let Some((text, id)) = welcome {
+        // remaster: C07, no welcome line.
+        if let Some((text, id)) = welcome
+            && !rules.remaster
+        {
             b.show_message(text, false, id);
         }
         b
+    }
+
+    /// `InitLevel` → `SetupShop`, after the ctor's draws: the tank-2 and
+    /// tank-3 wave tables (shop-bar.md#shop-setup). 2-5, 3-2 and 3-5 draw
+    /// their kind (one app draw each); the rest are direct.
+    fn tank_2_3_wave_table(&mut self) {
+        let level = self.level;
+        if self.tank == 2 {
+            self.wave_countdown = 3000;
+            self.wave_kind = match level {
+                1 => 2,
+                2 => 3,
+                3 => 4,
+                4 => 5,
+                _ => (self.rng.next_u31() & 1) as i32 | 4,
+            };
+        }
+        // Tank 3 wave table (`0x00541200`, tank-3 branch at `0x5415BE`).
+        if self.tank == 3 {
+            self.wave_countdown = 3000;
+            self.wave_kind = match level {
+                1 => 3,
+                2 => (self.rng.next_u31() & 1) as i32 | 4,
+                3 => 7,
+                4 => 6,
+                _ => (self.rng.next_u31() & 1) as i32 | 6,
+            };
+        }
+    }
+
+    /// The floor-shadow ctor draw (`Shadow::Shadow` @ `0x004ec4f0`: y =
+    /// `410 + r % 5`) every created fish and pet but Niko makes. remaster:
+    /// C02, the remaster has no shadows, so no draw (returns 410).
+    fn shadow_draw(&mut self) -> i32 {
+        if self.rules.remaster {
+            return 410;
+        }
+        self.rng.next_range(5) as i32 + 410
+    }
+
+    /// A purchase's splash sound (`0x00538360`: the variant from one
+    /// unthrottled draw). remaster: C02, no draw (`spawn_bought_*` makes
+    /// none); the first variant plays.
+    fn play_splash(&mut self) {
+        let r = if self.rules.remaster {
+            0
+        } else {
+            self.rng.next_range(3)
+        };
+        self.sounds.push(Sound::splash(r).into());
+    }
+
+    /// remaster: C06, play at `d`: stores it and prices the egg piece
+    /// (remaster `_egg_scaled`, from this level's table price). Aliens made
+    /// with [`Self::new_alien`] from now on get its health scale.
+    pub fn set_difficulty(&mut self, d: crate::difficulty::Difficulty) {
+        self.difficulty = d;
+        let egg = Slot::EggPiece as usize;
+        if self.tank <= 4 {
+            let base = Shop::adventure(self.tank, self.level).price[egg];
+            self.shop.price[egg] = d.egg_price(base);
+        }
+    }
+
+    /// An alien of `kind` at (`x`, `y`): `Alien::new` with the
+    /// difficulty's health scale (remaster `new_alien`; C06). Cyrax
+    /// (kind 21) keeps his health.
+    pub fn new_alien(&mut self, x: i32, y: i32, kind: i32) -> Alien {
+        let mut a = Alien::new(x, y, kind, &mut self.rng);
+        let k = self.difficulty.hp_scale();
+        if kind != 21 && k != 1.0 {
+            a.health *= k;
+            a.max_health *= k;
+        }
+        a
     }
 
     /// `Board::ShowMessage` (`0x0053e950`, board.md#message-line).
@@ -571,18 +720,37 @@ impl Board {
                         5 => 6,
                         t => t,
                     };
-                    Pet::niko(a, _b, backdrop, &mut self.rng)
+                    let mut p = Pet::niko(a, _b, backdrop, &mut self.rng);
+                    // remaster: C26, the ctor keeps its position; only a
+                    // spawn moves him to the tank's home spot (NIKO_HOME).
+                    if self.rules.remaster {
+                        let home = match self.tank {
+                            1 => Some((96, 250)),
+                            2 => Some((175, 163)),
+                            3 => Some((145, 260)),
+                            4 => Some((67, 185)),
+                            5 => Some((160, 176)),
+                            _ => None,
+                        };
+                        let (x, y) = home.filter(|_| at.is_none()).unwrap_or((a, _b));
+                        (p.x, p.y, p.widget_x, p.widget_y) = (f64::from(x), f64::from(y), x, y);
+                    }
+                    p
                 }
                 crate::pet::CLYDE => Pet::clyde(a, _b, &mut self.rng),
                 crate::pet::RUFUS => Pet::rufus(a, _b, &mut self.rng),
                 crate::pet::RHUBARB => Pet::rhubarb(a, _b, &mut self.rng),
                 _ => Pet::stinky(a, _b, &mut self.rng),
             };
+            p.remaster = self.rules.remaster;
             if presto {
                 // The ctor's floor y and Niko's fixed spot (`0x004d89f0`)
-                // only apply to unflagged pets.
-                (p.x, p.y) = (f64::from(a), f64::from(_b));
-                (p.widget_x, p.widget_y) = (a, _b);
+                // only apply to unflagged pets. remaster: C30, the ctor's
+                // floor y applies to Presto's forms too.
+                if !self.rules.remaster {
+                    (p.x, p.y) = (f64::from(a), f64::from(_b));
+                    (p.widget_x, p.widget_y) = (a, _b);
+                }
                 p.presto = true;
                 p.countdown_1ac = recharge;
             }
@@ -590,7 +758,7 @@ impl Board {
             // `tank1-3_full_01` starts with 3 shadows for 2 guppies + Stinky.
             // The others' type-1 Shadow ctor draws its floor y (`board.md#shadows`).
             if id != NIKO {
-                p.shadow_y = self.rng.next_range(5) as i32 + 410;
+                p.shadow_y = self.shadow_draw();
             }
             self.pets.push(p);
             return;
@@ -620,14 +788,19 @@ impl Board {
             crate::itchy::WALTER => Fish::new_walter(a, _b, rng),
             // TODO(spec): pets 20–23 (bonus-pets-plan.md).
             _ => {
-                self.rng.next_range(5);
+                self.shadow_draw();
                 return;
             }
         };
         f.presto = presto;
         f.recharge = recharge;
+        if self.rules.remaster && id == crate::itchy::MERYL {
+            // remaster: C34, `new_fish_pet` clears Meryl's blink flag, so
+            // her first cel-0 tick draws the blink roll.
+            f.blink = false;
+        }
         self.fish_pets.push(f);
-        self.rng.next_range(5);
+        self.shadow_draw();
     }
 
     /// The pet id of fish pet `f` (`+0x234`).
@@ -682,6 +855,10 @@ impl Board {
         if self.shop.hit(x, y).is_some() {
             return;
         }
+        // remaster: C43, Presto's menu lists the owned pets other than
+        // Presto (id 19); with none it does not open (`_presto_menu`).
+        let no_menu =
+            self.rules.remaster && !(0..self.owned.len()).any(|id| id != 19 && self.owned[id]);
         let hit =
             |wx: i32, wy: i32, w: i32| (wx..wx + w).contains(&x) && (wy..wy + 80).contains(&y);
         if let Some(i) = self
@@ -691,6 +868,9 @@ impl Board {
         {
             let f = &self.fish_pets[i];
             let (r, wx, wy, w) = (f.recharge, f.widget_x, f.widget_y, f.widget_w());
+            if no_menu {
+                return;
+            }
             if self.presto_ready(r, wx, wy, w) {
                 self.pet_dialog = Some(crate::presto::PetDialog::new());
             }
@@ -703,6 +883,9 @@ impl Board {
         {
             let p = &self.pets[i];
             let (r, wx, wy) = (p.countdown_1ac, p.widget_x, p.widget_y);
+            if no_menu {
+                return;
+            }
             if self.presto_ready(r, wx, wy, 80) {
                 self.pet_dialog = Some(crate::presto::PetDialog::new());
             }
@@ -756,7 +939,11 @@ impl Board {
             }
             // `0x004d6250`: a sheltering Wadsworth releases his guppies,
             // Meryl's song stops.
+            // remaster: C30, a change undoes neither the shelter nor the
+            // Seymour count.
             match old.kind {
+                crate::fish::FishKind::Wadsworth if self.rules.remaster => {}
+                crate::fish::FishKind::Seymour if self.rules.remaster => self.seymour_left += 1,
                 crate::fish::FishKind::Wadsworth if old.blink => self.shelter = None,
                 crate::fish::FishKind::Meryl => self.song = false,
                 _ => {}
@@ -778,18 +965,47 @@ impl Board {
             // it its first update this tick.
             self.dead_fish.push(DeadFish::from_fish(g));
             if (i as i32) < cap {
+                // remaster: C33, the diamond sits at the guppy's own corner.
+                let (dx, dy) = if self.rules.remaster { (0.0, 0.0) } else { (15.0, 10.0) };
                 self.coins
-                    .push(Coin::new((g.x + 15.0) as i32, (g.y + 10.0) as i32, 5));
+                    .push(Coin::new((g.x + dx) as i32, (g.y + dy) as i32, 5));
+            }
+            if self.rules.remaster {
+                // remaster: C04, three bare draws per victim; they make
+                // its spark here.
+                let kind = self.rng.next_range(3) as i32 + 3;
+                let delay = self.rng.next_range(3) as i32;
+                let r = self.rng.next_range(200) as i32 + 50;
+                if self.shots.len() < 20 {
+                    self.shots.push(Shot {
+                        kind,
+                        delay,
+                        age: 0,
+                        frame: 0,
+                        r,
+                        widget_x: g.x as i32,
+                        widget_y: g.y as i32,
+                    });
+                }
+                continue;
             }
             let s = self.rng.next_range(3) as i32 + 3;
             self.add_effect_shot(g.x as i32, g.y as i32, s);
         }
+        // remaster: C04, the free guppy comes only when no fish of any
+        // kind is left.
+        let empty = if self.rules.remaster {
+            self.no_fish()
+        } else {
+            self.guppies.is_empty() && self.carnivores.is_empty()
+        };
         // TODO(spec): id-21 pets the zap also takes.
-        if self.guppies.is_empty() && self.carnivores.is_empty() {
+        if empty {
             self.add_random_guppy();
         }
         self.play(0x119, Sound::Eel1);
-        if !victims.is_empty() {
+        // remaster: C41, the zap plays no death sound.
+        if !victims.is_empty() && !self.rules.remaster {
             self.play(0x117, Sound::Die);
         }
         let f = &mut self.fish_pets[amp];
@@ -803,7 +1019,20 @@ impl Board {
         let mut f = Fish::new(x, y, &mut self.rng);
         f.announces = self.tutorial;
         self.guppies.push(f);
-        self.rng.next_range(5);
+        self.shadow_draw();
+    }
+
+    /// No fish of any kind is left (the remaster's `has_fish` is false):
+    /// guppies, carnivores, Breeders, Ultravores, Starcatchers,
+    /// Guppycrunchers and Beetlemunchers. Pets don't count.
+    pub fn no_fish(&self) -> bool {
+        self.guppies.is_empty()
+            && self.carnivores.is_empty()
+            && self.breeders.is_empty()
+            && self.ultravores.is_empty()
+            && self.starcatchers.is_empty()
+            && self.guppycrunchers.is_empty()
+            && self.beetlemunchers.is_empty()
     }
 
     /// Any alien or Bilaterus is in (`0x004da780`: `+0xb8`/`+0xf4`).
@@ -843,9 +1072,14 @@ impl Board {
 
     /// Board mouse-down, normal food-drop path. Spec: food.md#dropping-food.
     pub fn click(&mut self, x: i32, y: i32) -> ClickResult {
+        // A new press re-arms auto-feed only if it reaches the feeding path.
+        self.feed_hold = None;
         // Shop buttons are top-level widgets: they take the click first and
-        // purchase on mouse-down (shop-bar.md#input-path).
-        if let Some(slot) = self.shop.hit(x, y) {
+        // purchase on mouse-down (shop-bar.md#input-path). remaster: C43,
+        // they are the view's, not the board's (`Self::apply_inputs`).
+        if !self.rules.remaster
+            && let Some(slot) = self.shop.hit(x, y)
+        {
             return self.purchase(slot);
         }
         if self.tank == 5 {
@@ -865,12 +1099,23 @@ impl Board {
             {
                 if self.fish_pets[i].clicks < 2 {
                     self.fish_pets[i].clicks += 1;
-                    self.play(0x11b, Sound::Eel3);
+                    if self.rules.remaster {
+                        // remaster: C41, the crackle is not throttled.
+                        self.sounds.push(Sound::Eel3.into());
+                    } else {
+                        self.play(0x11b, Sound::Eel3);
+                    }
                 } else {
                     self.amp_zap(i);
                 }
                 return ClickResult::Ignored;
             }
+            // remaster: C29, the remaster's `_pet_click` for Walter.
+            if self.rules.remaster {
+                if let Some(r) = self.walter_click_remaster(x, y) {
+                    return r;
+                }
+            } else
             // Walter is mouse-visible: a click on him punches, unless he's
             // busy, turning or tired, when it falls through to the tank
             // (pet-walter.md#clicks-slot-54-0x004fbe20--0x004fb680).
@@ -994,6 +1239,11 @@ impl Board {
                 self.food_lockout = 0;
             }
         }
+        // The press reached the feeding path (the board's or a guppy's):
+        // holding the button now auto-feeds (`+0x4ec = 1`, `+0x3c0` = now;
+        // food.md#clicking-on-a-guppy step 6).
+        self.feed_hold = Some(self.level_ticks);
+        self.hold_pos = (x, y);
         // Guppies are next in z-order (the last one on top): a click on one
         // drops food through its own handler (food.md#clicking-on-a-guppy).
         if let Some(i) = self.guppies.iter().rposition(|f| {
@@ -1013,6 +1263,36 @@ impl Board {
             self.money -= self.food_price;
         }
         self.add_food_delay(x - 10, y - 10, 0)
+    }
+
+    /// Hold-to-auto-feed (`docs/remaster-port/story-and-autofeed.md` §2).
+    /// remaster: `NativeTank.update_board`'s held-mouse drop — every
+    /// `16 − max_food` level ticks, once 200 ms (more than 7 ticks) have
+    /// passed since the press, inside the tank, paid silently (coins in
+    /// flight count), one pellet with edible delay 20. docs/re has the
+    /// original's state (`+0x4ec`, `+0x3c0`) but not its timing.
+    fn auto_feed(&mut self) {
+        let Some(pressed) = self.feed_hold.filter(|_| self.hold_now) else {
+            return;
+        };
+        let (x, y) = self.hold_pos;
+        let period = (16 - self.max_food).max(1);
+        if self.level_ticks % period != 0
+            || (self.level_ticks - pressed) * 28 <= 200
+            || !(31..=586).contains(&x)
+            || !(61..=399).contains(&y)
+        {
+            return;
+        }
+        if !self.potion_armed {
+            if self.money < self.food_price
+                && self.money + self.pending_coin_value() < self.food_price
+            {
+                return;
+            }
+            self.money -= self.food_price;
+        }
+        self.add_food_delay(x - 10, y - 10, 20);
     }
 
     /// `Fish` mouse-down (slot 55 @ `0x004e4c10`, food.md#clicking-on-a-
@@ -1091,7 +1371,11 @@ impl Board {
                         );
                     } else {
                         // `EffectShot(x − 40, y − 40, 2)` and the hit sound.
-                        self.add_effect_shot(x - 40, y - 40, 2);
+                        // remaster: `hit_alien` makes no effect draw (the
+                        // view draws its spark from the "laser" event).
+                        if !self.rules.remaster {
+                            self.add_effect_shot(x - 40, y - 40, 2);
+                        }
                         self.play(0x126, Sound::Hit);
                         if killed {
                             self.kill_alien(i);
@@ -1118,6 +1402,14 @@ impl Board {
             for mi in 0..self.missiles.len() {
                 if handled {
                     break;
+                }
+                // remaster: C39, a click on a kind-1 ball always lands and
+                // bats it (`click_missile`); its fish keeps the link.
+                if self.rules.remaster && self.missiles[mi].kind == 1 {
+                    if self.missiles[mi].click_bat(x, y) {
+                        handled = true;
+                    }
+                    continue;
                 }
                 if self.missiles[mi].click_redirect(x, y) {
                     // Kind 1: redirect; clear both the target fish's link
@@ -1186,15 +1478,14 @@ impl Board {
             &mut self.carnivores[victim - n]
         };
         f.dead = true;
-        let mut corpse = DeadFish::from_fish(f);
+        let corpse = DeadFish::from_fish(f);
         if victim >= n {
             self.carnivore_died();
         }
         if self.sample_ready(0x117, 3) {
             self.sounds.push(Sound::Die.into());
         }
-        corpse.update();
-        self.dead_fish.push(corpse);
+        self.add_fresh_corpse(corpse);
     }
 
     /// A bomb removed without being banked (`0x004d5510`): EXPLODE, then
@@ -1227,31 +1518,57 @@ impl Board {
     fn update_starcatchers(&mut self) {
         let mut i = 0;
         while i < self.starcatchers.len() {
-            let has_aliens = !self.aliens.is_empty();
-            let out = self.starcatchers[i].update(has_aliens, &self.coins, &mut self.rng);
-            if let Some((ci, x, y)) = out.ate {
-                // The star goes unbanked; a rising $200 coin (kind 5) and BUY.
-                self.coins.remove(ci);
-                self.coins.push(Coin::new(x, y, 5));
-                self.play(0x111, Sound::Buy);
+            if self.update_starcatcher_at(i) {
+                i += 1;
             }
-            if out.died {
-                // Starved (`0x004f3c60`): DIE (pitch +4), a kind-8 corpse
-                // with vy 0, the 2-2 message chain. The rest of the update
-                // already ran this tick (its reroll draw is real).
-                let mut s = self.starcatchers.remove(i);
-                (s.x, s.y, s.vx) = out.died_at;
-                self.play(0x117, Sound::Die);
-                let mut d = crate::fish::DeadFish::starcatcher(&s);
-                d.update();
-                self.dead_fish.push(d);
-                if (self.tank, self.level) == (2, 2) {
-                    self.starcatcher_died_messages();
-                }
-                continue;
-            }
-            i += 1;
         }
+    }
+
+    /// Starcatcher `i`'s update and its effects; false when it died (and
+    /// was removed).
+    fn update_starcatcher_at(&mut self, i: usize) -> bool {
+        let out = if self.rules.remaster {
+            // remaster: C14/C25, the remaster's update; Bilateruses count
+            // as aliens.
+            let has_aliens = self.aliens_in();
+            self.starcatchers[i].update_remaster(has_aliens, &self.coins, &mut self.rng)
+        } else {
+            let has_aliens = !self.aliens.is_empty();
+            self.starcatchers[i].update(has_aliens, &self.coins, &mut self.rng)
+        };
+        if let Some((ci, x, y)) = out.ate {
+            // The star goes unbanked; a rising $200 coin (kind 5) and BUY.
+            self.coins.remove(ci);
+            self.coins.push(Coin::new(x, y, 5));
+            self.play(0x111, Sound::Buy);
+        }
+        if out.died {
+            // Starved (`0x004f3c60`): DIE (pitch +4), a kind-8 corpse
+            // with vy 0, the 2-2 message chain. The rest of the update
+            // already ran this tick (its reroll draw is real).
+            let mut s = self.starcatchers.remove(i);
+            (s.x, s.y, s.vx) = out.died_at;
+            self.play(0x117, Sound::Die);
+            // remaster: C16, the corpse starts from the body's own vy.
+            let d = crate::fish::DeadFish::starcatcher(&s, self.rules.remaster);
+            self.add_fresh_corpse(d);
+            if (self.tank, self.level) == (2, 2) {
+                self.starcatcher_died_messages();
+            }
+            return false;
+        }
+        true
+    }
+
+    /// A corpse made during the object pass. Deluxe: it joins the end of
+    /// the update list and updates this tick. remaster: C03, it waits for
+    /// the dead-fish pass (later this tick, or next tick when that pass
+    /// already ran).
+    fn add_fresh_corpse(&mut self, mut d: DeadFish) {
+        if !self.rules.remaster {
+            d.update();
+        }
+        self.dead_fish.push(d);
     }
 
     /// The 2-2 chain when a starving Starcatcher is lost (`0x004f3ad0`):
@@ -1276,27 +1593,61 @@ impl Board {
     fn update_guppycrunchers(&mut self) {
         let mut i = 0;
         while i < self.guppycrunchers.len() {
-            let has_aliens = !self.aliens.is_empty();
-            let out = self.guppycrunchers[i].update(has_aliens, &self.guppies, &mut self.rng);
-            if let Some(gi) = out.ate {
-                self.guppies.remove(gi);
-                // TODO(spec): gore draws (r%3+2 sprites, each with RNG).
-                // TODO(spec): eat sound.
+            if self.update_guppycruncher_at(i) {
+                i += 1;
             }
-            if let Some((lx, ly)) = out.drop_larva {
+        }
+    }
+
+    /// Guppycruncher `i`'s update and its effects; false when it died
+    /// (and was removed).
+    fn update_guppycruncher_at(&mut self, i: usize) -> bool {
+        let remaster = self.rules.remaster;
+        let out = if remaster {
+            // remaster: C13, the remaster's grubber update.
+            let has_aliens = self.aliens_in();
+            self.guppycrunchers[i].update_remaster(has_aliens, &self.guppies, &mut self.rng)
+        } else {
+            let has_aliens = !self.aliens.is_empty();
+            self.guppycrunchers[i].update(has_aliens, &self.guppies, &mut self.rng)
+        };
+        if let Some(gi) = out.ate {
+            let g = self.guppies.remove(gi);
+            if remaster {
+                // remaster: C13, the guppy takes its missile with it.
+                self.release_missile(g.missile);
+            }
+            self.keep_ghost(FishList::Guppy, g);
+            // TODO(spec): gore draws (r%3+2 sprites, each with RNG).
+            // TODO(spec): eat sound.
+        }
+        if let Some((lx, ly)) = out.drop_larva {
+            if remaster {
+                // remaster: C22, the Beetle is a rising kind-20 coin.
+                self.coins.push(Coin::new_bug(lx, ly));
+            } else {
                 // TODO(spec): Beetle ctor draws and full update.
                 self.larvae.push(crate::larva::Larva::new(lx, ly));
             }
-            if out.died {
-                let mut g = self.guppycrunchers.remove(i);
-                (g.x, g.y, g.vx) = out.died_at;
-                self.play(0x117, Sound::Die);
-                let d = crate::fish::DeadFish::guppycruncher(&g);
-                self.dead_fish.push(d);
-                continue;
-            }
-            i += 1;
         }
+        if out.died {
+            let mut g = self.guppycrunchers.remove(i);
+            (g.x, g.y, g.vx) = out.died_at;
+            self.play(0x117, Sound::Die);
+            // remaster: C16, the corpse starts from the body's own vy.
+            let d = crate::fish::DeadFish::guppycruncher(&g, remaster);
+            self.dead_fish.push(d);
+            // remaster: C19, the 3-1 chain (`_die_hint`).
+            if self.rules.remaster && (self.tank, self.level) == (3, 1) {
+                message::show_chain_desc(
+                    &mut self.message,
+                    &mut self.hints,
+                    &message::CRUNCHER_DIED,
+                );
+            }
+            return false;
+        }
+        true
     }
 
     /// A star potion exploding (at the bottom, or in a small/medium
@@ -1315,9 +1666,21 @@ impl Board {
     /// The missile pass (`+0xdc`, right after the fish pets in z-order).
     /// Stanley's ball: a hit does 15 HP; at 0 the alien dies inside the
     /// ball's update (pet-stanley.md#the-ball-missle-kind-2).
+    /// The missile pass alone (the remaster tests' `update_missile` on each
+    /// missile), with its effects: hits, sweeps, deaths and removals.
+    pub fn update_missiles_only(&mut self) {
+        self.update_missiles();
+    }
+
     fn update_missiles(&mut self) {
         let mut i = 0;
         while i < self.missiles.len() {
+            if self.rules.remaster && self.missiles[i].kind <= 1 {
+                if self.update_missile_remaster(i) {
+                    i += 1;
+                }
+                continue;
+            }
             if self.missiles[i].kind == 0 {
                 if self.update_missile_kind0(i) {
                     i += 1;
@@ -1351,7 +1714,7 @@ impl Board {
                     if self.aliens[target].health <= 0.0 {
                         let n = self.dead_aliens.len();
                         self.kill_alien(target);
-                        self.update_dead_aliens_from(n);
+                        self.update_new_dead_aliens(n);
                     }
                 }
             }
@@ -1366,10 +1729,81 @@ impl Board {
         self.play(0x122, Sound::Grow);
         self.add_pet_at(crate::presto::PRESTO, Some((wx, wy)), true);
         let old = self.fish_pets.remove(i);
+        // remaster: C30, as in `presto_change`.
         match old.kind {
+            crate::fish::FishKind::Wadsworth if self.rules.remaster => {}
+            crate::fish::FishKind::Seymour if self.rules.remaster => self.seymour_left += 1,
             crate::fish::FishKind::Wadsworth if old.blink => self.shelter = None,
             crate::fish::FishKind::Meryl => self.song = false,
             _ => {}
+        }
+    }
+
+    /// remaster: C29, the remaster's `_glove_update` hit pass: every fish
+    /// in insertion order (guppies, carnivores, ultravores and
+    /// beetlemunchers; not breeders, starcatchers or guppycrunchers), then
+    /// the fish pets (but Prego and Walter `w`), by their widget centre
+    /// (an ultravore's is +80). The knock-back draw is the board's.
+    fn glove_hits_remaster(&mut self, w: usize, px: i32, py: i32, s: f64) {
+        use crate::fish::FishKind as K;
+        let (px, py) = (f64::from(px), f64::from(py));
+        // By widget centre: an ultravore's widget is 160 × 160, Amp's 160 × 80.
+        let hit_at = |f: &Fish, w: i32, h: i32| {
+            let cx = f64::from(f.widget_x) + f64::from(w) / 2.0;
+            let cy = f64::from(f.widget_y) + f64::from(h) / 2.0;
+            f.push_timer < 1 && px - 40.0 < cx && cx < px + 40.0 && py - 40.0 < cy && cy < py + 40.0
+        };
+        // Candidates: (list, index, power).
+        let mut hits: Vec<(Option<FishList>, usize, i32)> = Vec::new();
+        let lists = [
+            (FishList::Guppy, &self.guppies),
+            (FishList::Carnivore, &self.carnivores),
+            (FishList::Ultravore, &self.ultravores),
+            (FishList::Beetlemuncher, &self.beetlemunchers),
+        ];
+        let mut fish: Vec<(u64, FishList, usize)> = Vec::new();
+        for (l, v) in lists {
+            for (j, f) in v.iter().enumerate() {
+                if hit_at(f, f.size(), f.size()) {
+                    fish.push((f.seq, l, j));
+                }
+            }
+        }
+        // Insertion order (stable: unstamped fish keep list order).
+        fish.sort_by_key(|&(seq, _, _)| seq);
+        hits.extend(fish.into_iter().map(|(_, l, j)| (Some(l), j, 5)));
+        for (j, f) in self.fish_pets.iter().enumerate() {
+            if j == w || f.kind == K::Prego || !hit_at(f, f.widget_w(), 80) {
+                continue;
+            }
+            let k = match f.kind {
+                K::Vert | K::Shrapnel | K::Amp => 5,
+                K::Nostradamus => 10,
+                _ => -1,
+            };
+            hits.push((None, j, k));
+        }
+        let hit = !hits.is_empty();
+        for (list, j, k) in hits {
+            let flip = self.rng.next_u31() & 1 == 0;
+            let f = match list {
+                Some(FishList::Guppy) => &mut self.guppies[j],
+                Some(FishList::Carnivore) => &mut self.carnivores[j],
+                Some(FishList::Ultravore) => &mut self.ultravores[j],
+                Some(_) => &mut self.beetlemunchers[j],
+                None => &mut self.fish_pets[j],
+            };
+            if k > 0 {
+                f.coin_timer = f.coin_interval - k;
+            }
+            f.push_timer = 50;
+            f.misc_timer = 180;
+            f.push = s * if flip { 15.0 } else { 10.0 };
+        }
+        let glove = self.fish_pets[w].glove.as_mut().expect("glove");
+        if hit && glove.sound_cooldown == 0 {
+            glove.sound_cooldown = 5;
+            self.play(0x130, Sound::Punch);
         }
     }
 
@@ -1388,6 +1822,9 @@ impl Board {
             return;
         };
         let s = if g.right { 1.0 } else { -1.0 };
+        if self.rules.remaster {
+            return self.glove_hits_remaster(w, px, py, s);
+        }
         let hit_by = |f: &Fish| {
             let (cx, cy) = (f.widget_x + 40, f.widget_y + 40);
             f.push_timer <= 0 && px - 40 < cx && cx < px + 40 && py - 40 < cy && cy < py + 40
@@ -1500,13 +1937,142 @@ impl Board {
         if self.sample_ready(0x117, 3) {
             self.sounds.push(Sound::Die.into());
         }
-        let mut d = corpse;
-        d.update();
-        self.dead_fish.push(d);
+        self.add_fresh_corpse(corpse);
         self.fish_list_mut(l).remove(j);
         if l == 1 {
             self.carnivore_died();
         }
+    }
+
+    /// remaster: C39, a kind-0/1 missile's update (`_update_missile_core`):
+    /// its target must still hold it; a batted kind 1 hits the first alien
+    /// it is over (30 HP) and kills every fish it passes over; an unbatted
+    /// one kills every fish it passes over but its target, then hits its
+    /// target (the missile goes first, then the fish), else trails smoke
+    /// (`r % 3`, two more draws on 0). Returns false if it was removed.
+    fn update_missile_remaster(&mut self, i: usize) -> bool {
+        use crate::missile::MissileStep;
+        let id = self.missiles[i].id;
+        let Some(target) = self.missile_target(id) else {
+            self.explode_missile(i);
+            return false;
+        };
+        let batted = self.missiles[i].kind == 1 && self.missiles[i].bounced;
+        let mut i = i;
+        if self.missiles[i].shot_progress == 0 {
+            if batted {
+                let (mx, my) = (self.missiles[i].x + 40.0, self.missiles[i].y + 40.0);
+                let hit = self.aliens.iter().position(|a| {
+                    let (ax, ay) = (f64::from(a.widget_x), f64::from(a.widget_y));
+                    ax + 30.0 < mx && mx < ax + 140.0 && ay + 10.0 < my && my < ay + 150.0
+                });
+                if let Some(a) = hit {
+                    self.aliens[a].health -= 30.0;
+                    self.aliens[a].cooldown = 10;
+                    self.explode_missile(i);
+                    if self.aliens[a].health <= 0.0 {
+                        let n = self.dead_aliens.len();
+                        self.kill_alien(a);
+                        self.update_new_dead_aliens(n);
+                    }
+                    return false;
+                }
+            }
+            let skip = (!batted).then_some(target);
+            match self.missile_sweep(i, skip) {
+                Some(k) => i = k,
+                None => return false,
+            }
+        }
+        // The sweep may have moved the target in its list.
+        let Some(target) = self.missile_target(id) else {
+            self.explode_missile(i);
+            return false;
+        };
+        let pos = self.target_pos(target);
+        let m = &mut self.missiles[i];
+        let step = if m.kind == 0 {
+            m.update_missile(Some(pos))
+        } else {
+            m.update_missile_k1(Some(pos), false)
+        };
+        match step {
+            MissileStep::HitFish => {
+                self.explode_missile(i);
+                if let Some(t) = self.missile_target_after(target) {
+                    self.missile_kill(t);
+                }
+                false
+            }
+            MissileStep::Explode | MissileStep::Remove => {
+                self.explode_missile(i);
+                false
+            }
+            _ => {
+                if !batted && self.missiles[i].shot_progress == 0 && self.rng.next_range(3) == 0 {
+                    let a = self.rng.next_range(5) as i32;
+                    let b = self.rng.next_range(5) as i32;
+                    let m = &self.missiles[i];
+                    let x = m.widget_x - 20 * (m.vx as i32) + 17 + a;
+                    let y = m.widget_y - 16 * (m.vy as i32) + 17 + b;
+                    self.add_effect_shot(x, y, 8);
+                }
+                true
+            }
+        }
+    }
+
+    /// The target (`l`, `j`) of a missile that was just removed, if it is
+    /// still there (removing the missile only unlinks it).
+    fn missile_target_after(&self, (l, j): (u8, usize)) -> Option<(u8, usize)> {
+        let n = match l {
+            4 => self.fish_pets.len(),
+            5 => self.pets.len(),
+            _ => self.fish_list(l).len(),
+        };
+        (j < n).then_some((l, j))
+    }
+
+    /// remaster: C39, `_missile_sweep`: every fish (but `skip`) whose box
+    /// holds missile `i`'s centre dies, in insertion order, its own missile
+    /// removed first. Deviation: only guppies, carnivores, ultravores and
+    /// breeders (not beetlemunchers, starcatchers or guppycrunchers).
+    /// Returns missile `i`'s index afterwards, `None` if it was removed.
+    fn missile_sweep(&mut self, i: usize, skip: Option<(u8, usize)>) -> Option<usize> {
+        let (cx, cy) = (self.missiles[i].x + 40.0, self.missiles[i].y + 40.0);
+        let mut victims: Vec<(u64, u8, usize)> = Vec::new();
+        for l in 0..4u8 {
+            for (j, f) in self.fish_list(l).iter().enumerate() {
+                if skip == Some((l, j)) || f.dead {
+                    continue;
+                }
+                let big = f.is_ultravore();
+                let (lo, hi) = if big { (8.0, 140.0) } else { (10.0, 70.0) };
+                let (fx, fy) = (f64::from(f.widget_x), f64::from(f.widget_y));
+                if fx + lo < cx && cx < fx + hi && fy + lo < cy && cy < fy + hi {
+                    victims.push((f.seq, l, j));
+                }
+            }
+        }
+        victims.sort_by_key(|&(seq, _, _)| seq);
+        let mut cur = Some(i);
+        let mut gone: Vec<(u8, usize)> = Vec::new();
+        for (_, l, j0) in victims {
+            let j = j0 - gone.iter().filter(|&&(gl, gj)| gl == l && gj < j0).count();
+            if let Some(mid) = self.fish_list(l)[j].missile
+                && let Some(k) = self.missiles.iter().position(|m| m.id == mid)
+            {
+                self.explode_missile(k);
+                cur = match cur {
+                    Some(c) if c == k => None,
+                    Some(c) if k < c => Some(c - 1),
+                    c => c,
+                };
+            }
+            self.missile_kill((l, j));
+            gone.push((l, j0));
+        }
+        cur
     }
 
     /// One kind-0 missile's update (alien-kind5.md#52). Returns false if it
@@ -1648,7 +2214,12 @@ impl Board {
             let Some((c, j)) = pick else { break };
             let id = self.next_missile_id;
             self.next_missile_id += 1;
-            let m = crate::missile::Missile::new_missile(x, y, id, &mut self.global_rng);
+            // remaster: C37, the row comes from the board stream.
+            let m = if self.rules.remaster {
+                crate::missile::Missile::new_missile(x, y, id, &mut self.rng).remastered()
+            } else {
+                crate::missile::Missile::new_missile(x, y, id, &mut self.global_rng)
+            };
             self.missiles.push(m);
             self.link_missile(c, j, id);
             fired = true;
@@ -1700,7 +2271,12 @@ impl Board {
             let Some((c, j)) = pick else { break };
             let id = self.next_missile_id;
             self.next_missile_id += 1;
-            let mut m = crate::missile::Missile::new_missile_k1(x, y, id, &mut self.global_rng);
+            // remaster: C37, the row comes from the board stream.
+            let mut m = if self.rules.remaster {
+                crate::missile::Missile::new_missile_k1(x, y, id, &mut self.rng).remastered()
+            } else {
+                crate::missile::Missile::new_missile_k1(x, y, id, &mut self.global_rng)
+            };
             m.target = Some(0); // original stores fish ptr; we just need non-None for snapshot
             self.missiles.push(m);
             self.link_missile(c, j, id);
@@ -1745,8 +2321,16 @@ impl Board {
             self.play(0x131, Sound::Rattle);
         }
         let explosion = |b: &mut Board, (x, y): (i32, i32)| {
-            b.play(0x11d, Sound::Explode);
-            b.play(0x11e, Sound::Explosion1);
+            if b.rules.remaster {
+                // remaster: each head's "explosion" event plays, with no
+                // sample gate (`_bil_head_dies`), so a second head killed a
+                // tick later still booms.
+                b.sounds.push(Sound::Explode.into());
+                b.sounds.push(Sound::Explosion1.into());
+            } else {
+                b.play(0x11d, Sound::Explode);
+                b.play(0x11e, Sound::Explosion1);
+            }
             // A cosmetic boom (no draw; tank4.md §4.6 has no debris).
             if b.shots.len() < 20 {
                 b.shots.push(Shot {
@@ -1806,8 +2390,16 @@ impl Board {
         let mut k = 0;
         while k < self.bilaterus.len() {
             let shelter = self.shelter.is_some();
-            let mut prey: Vec<crate::bilaterus::Prey> = (0..4u8)
-                .flat_map(|l| self.fish_list(l).iter())
+            let mut refs: Vec<(u8, usize)> = (0..4u8)
+                .flat_map(|l| (0..self.fish_list(l).len()).map(move |j| (l, j)))
+                .collect();
+            // remaster: C03, one fish list in insertion order.
+            if self.rules.remaster {
+                refs.sort_by_key(|&(l, j)| self.fish_list(l)[j].seq);
+            }
+            let mut prey: Vec<crate::bilaterus::Prey> = refs
+                .iter()
+                .map(|&(l, j)| &self.fish_list(l)[j])
                 .map(|f| crate::bilaterus::Prey {
                     widget_x: f.widget_x,
                     widget_y: f.widget_y,
@@ -1846,24 +2438,7 @@ impl Board {
                 self.lose_pet(l, j, true);
             }
             if !ate.is_empty() {
-                let lens = [
-                    self.guppies.len(),
-                    self.carnivores.len(),
-                    self.ultravores.len(),
-                ];
-                let mut victims: Vec<(u8, usize)> = ate
-                    .iter()
-                    .map(|&i| {
-                        let mut j = i;
-                        for (l, &n) in lens.iter().enumerate() {
-                            if j < n {
-                                return (l as u8, j);
-                            }
-                            j -= n;
-                        }
-                        (3, j)
-                    })
-                    .collect();
+                let mut victims: Vec<(u8, usize)> = ate.iter().map(|&i| refs[i]).collect();
                 for &(l, j) in &victims {
                     let f = &self.fish_list(l)[j];
                     let (wx, wy) = (f.widget_x, f.widget_y);
@@ -1981,6 +2556,16 @@ impl Board {
         self.update_dead_aliens_from(0);
     }
 
+    /// Corpses from index `n` on, made during the object pass. Deluxe:
+    /// they join the end of the update list and update this tick.
+    /// remaster: C03, they wait for the dead-alien pass (after the aliens
+    /// and missiles this tick, or next tick).
+    fn update_new_dead_aliens(&mut self, n: usize) {
+        if !self.rules.remaster {
+            self.update_dead_aliens_from(n);
+        }
+    }
+
     /// [`Self::update_dead_aliens`] for the corpses from index `start` on.
     fn update_dead_aliens_from(&mut self, start: usize) {
         let mut i = start;
@@ -2028,7 +2613,8 @@ impl Board {
                     self.add_effect_shot(x, y, k);
                 }
             }
-            self.dead_aliens[i].drift();
+            let floor_after = self.rules.remaster;
+            self.dead_aliens[i].drift_with(floor_after);
             i += 1;
         }
     }
@@ -2065,16 +2651,86 @@ impl Board {
     }
 
     /// Wave countdown (`Board::Update` `0x005481c4`..`0x00548e05`), tank 1.
+    /// The wave kind's re-roll after a wave spawns (the remaster's
+    /// `_reroll_selector`): 1-5, 2-5, 3-2, 3-5 and tank 4 draw the next
+    /// wave's kind; the other levels keep theirs.
+    pub fn reroll_wave_kind(&mut self) {
+        if self.tank == 1 && self.level == 5 {
+            self.wave_kind = if self.rng.next_u31() & 1 != 0 { 3 } else { 9 };
+        }
+        // 2-5's re-roll (alien-kind4.md#1-wave-timing): a pair
+        // becomes 4 or 5, then 1 in 10 swaps 4 ↔ 5, else 1 in 20
+        // makes the next wave the pair.
+        if self.tank == 2 && self.level == 5 {
+            if self.wave_kind == 9 {
+                self.wave_kind = (!self.rng.next_u31() & 1) as i32 | 4;
+            }
+            if self.rng.next_u31().is_multiple_of(10) {
+                self.wave_kind = if self.wave_kind != 5 { 5 } else { 4 };
+            } else if self.rng.next_u31().is_multiple_of(20) {
+                self.wave_kind = 9;
+            }
+        }
+        // Tank 3 re-rolls (`0x00548cb0`): 3-2 has a 1-in-10
+        // 4↔5 swap (1 draw); 3-5 re-draws between 6 and 7
+        // (1 draw, always applied).
+        if self.tank == 3 && self.level == 2 {
+            if self.rng.next_u31().is_multiple_of(10) {
+                self.wave_kind = if self.wave_kind != 5 { 5 } else { 4 };
+            }
+        }
+        if self.tank == 3 && self.level == 5 {
+            // remaster: C38, the polarity is the other way round (6 on an
+            // even draw).
+            let odd = self.rng.next_u31() & 1;
+            self.wave_kind = if self.rules.remaster {
+                odd as i32 | 6
+            } else {
+                (!odd & 1) as i32 | 6
+            };
+        }
+        // Tank 4 re-rolls (remaster `_reroll_selector`, tank4.md
+        // §1.6; not in docs/re): 4-3 4 or 10, 4-4 8 or 11, 4-5
+        // `r % 5`: 0–1 → 10, 2–3 → 11, 4 → 8.
+        if self.tank == 4 {
+            match self.level {
+                3 => self.wave_kind = if self.rng.next_u31() & 1 != 0 { 4 } else { 10 },
+                4 => self.wave_kind = if self.rng.next_u31() & 1 != 0 { 8 } else { 11 },
+                5 => {
+                    self.wave_kind = match self.rng.next_range(5) {
+                        0 | 1 => 10,
+                        2 | 3 => 11,
+                        _ => 8,
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn update_waves(&mut self) {
         if self.wave_2c4 != 0 {
             self.wave_2c4 -= 1;
         }
         // Skipped while any alien or missile (Stanley's balls) exists
         // (`alien-sylvester.md#per-tick-countdown`, step 2).
-        if self.aliens_in() || !self.missiles.is_empty() || self.wave_kind == 0 {
+        // remaster: C38, the countdown pauses for the boss but not for
+        // missiles (`_step_wave`).
+        let paused = if self.rules.remaster {
+            self.aliens_in() || self.boss.is_some()
+        } else {
+            self.aliens_in() || !self.missiles.is_empty()
+        };
+        if paused || self.wave_kind == 0 {
             return;
         }
         self.wave_countdown -= 1;
+        // remaster: C38, a 30-tick shake before every wave but on tank 5,
+        // and no Sneeze of Power.
+        let remaster_30 = self.rules.remaster && self.wave_countdown == 30;
+        if remaster_30 && self.tank != 5 {
+            self.shake = 30;
+        }
         match self.wave_countdown {
             // One-time hints (`0x005483e0`): each pauses the board until
             // dismissed, then is marked shown (`+0x4b3`, `+0x4b4`, `+0x4c1`).
@@ -2108,7 +2764,11 @@ impl Board {
                     7 => "ALIEN SIGNATURE TYPE-P DETECTED",
                     _ => "ENEMY APPROACHING",
                 };
-                message::show_warning(&mut self.message, text);
+                // remaster: the "warning" event only flashes the tank red
+                // and sounds; no warning line.
+                if !self.rules.remaster {
+                    message::show_warning(&mut self.message, text);
+                }
                 self.music = Some(Music::Alien);
                 self.play(0x106, Sound::Awooga);
                 self.wave_a = (
@@ -2122,7 +2782,8 @@ impl Board {
             }
             // Sneeze of Power (`0x00543f40`, pet-nostradamus.md): with a
             // nose in, a 50 % chance (global stream) to postpone the wave.
-            30 if self.tank != 5
+            30 if !remaster_30
+                && self.tank != 5
                 && self
                     .fish_pets
                     .iter()
@@ -2151,11 +2812,11 @@ impl Board {
                         self.spawn_bilaterus(x, y);
                         continue;
                     }
-                    let a = Alien::new(x, y, kind, &mut self.rng);
+                    let a = self.new_alien(x, y, kind); // C06
                     self.warps.push(Warp::for_alien(&a));
                     self.aliens.push(a);
-                    // Its shadow.
-                    self.rng.next_range(5);
+                    // Its shadow (remaster: C02, none).
+                    self.shadow_draw();
                     // Arrival roar (kinds 1–3) or Gus's guffaw, played
                     // directly.
                     let arrival = match kind {
@@ -2168,50 +2829,7 @@ impl Board {
                     self.sounds.push(arrival.into());
                 }
                 self.has_aliens = true;
-                if self.tank == 1 && self.level == 5 {
-                    self.wave_kind = if self.rng.next_u31() & 1 != 0 { 3 } else { 9 };
-                }
-                // 2-5's re-roll (alien-kind4.md#1-wave-timing): a pair
-                // becomes 4 or 5, then 1 in 10 swaps 4 ↔ 5, else 1 in 20
-                // makes the next wave the pair.
-                if self.tank == 2 && self.level == 5 {
-                    if self.wave_kind == 9 {
-                        self.wave_kind = (!self.rng.next_u31() & 1) as i32 | 4;
-                    }
-                    if self.rng.next_u31().is_multiple_of(10) {
-                        self.wave_kind = if self.wave_kind != 5 { 5 } else { 4 };
-                    } else if self.rng.next_u31().is_multiple_of(20) {
-                        self.wave_kind = 9;
-                    }
-                }
-                // Tank 3 re-rolls (`0x00548cb0`): 3-2 has a 1-in-10
-                // 4↔5 swap (1 draw); 3-5 re-draws between 6 and 7
-                // (1 draw, always applied).
-                if self.tank == 3 && self.level == 2 {
-                    if self.rng.next_u31().is_multiple_of(10) {
-                        self.wave_kind = if self.wave_kind != 5 { 5 } else { 4 };
-                    }
-                }
-                if self.tank == 3 && self.level == 5 {
-                    self.wave_kind = (!self.rng.next_u31() & 1) as i32 | 6;
-                }
-                // Tank 4 re-rolls (remaster `_reroll_selector`, tank4.md
-                // §1.6; not in docs/re): 4-3 4 or 10, 4-4 8 or 11, 4-5
-                // `r % 5`: 0–1 → 10, 2–3 → 11, 4 → 8.
-                if self.tank == 4 {
-                    match self.level {
-                        3 => self.wave_kind = if self.rng.next_u31() & 1 != 0 { 4 } else { 10 },
-                        4 => self.wave_kind = if self.rng.next_u31() & 1 != 0 { 8 } else { 11 },
-                        5 => {
-                            self.wave_kind = match self.rng.next_range(5) {
-                                0 | 1 => 10,
-                                2 | 3 => 11,
-                                _ => 8,
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                self.reroll_wave_kind();
                 self.waves += 1;
                 self.wave_countdown = 3000;
             }
@@ -2225,7 +2843,14 @@ impl Board {
     /// TODO(spec): treasure chests and the other kinds' samples.
     fn play_collect_sound(&mut self, kind: i32) {
         // `0x005383d0` (POINTS family) also for Shrapnel's bomb (0x11).
-        if matches!(kind, 1 | 2 | 3 | 8 | 9 | 10 | 0x11) && self.sample_ready(0x12c, 3) {
+        // remaster: C04, `_coin_snd` plays the points family (gate, then
+        // the `r & 3` variant draw) for every kind but 4-7, 11-14 and 21.
+        let points = if self.rules.remaster {
+            !matches!(kind, 4..=7 | 11..=14 | 21)
+        } else {
+            matches!(kind, 1 | 2 | 3 | 8 | 9 | 10 | 0x11)
+        };
+        if points && self.sample_ready(0x12c, 3) {
             let r = self.rng.next_u31() & 3;
             self.sounds.push(Sound::points(r).into());
         } else if matches!(kind, 4 | 5 | 11 | 12) {
@@ -2259,6 +2884,29 @@ impl Board {
     }
 
     /// `0x00538230(id, gap, 1.0)`.
+    /// remaster: C29, a click on Walter's whole widget always lands: he
+    /// punches if he can (`walter_click`; not counted on tank 5).
+    pub(super) fn walter_click_remaster(&mut self, x: i32, y: i32) -> Option<ClickResult> {
+        let i = self.fish_pets.iter().position(|f| {
+            f.kind == crate::fish::FishKind::Walter
+                && (f.widget_x..f.widget_x + 80).contains(&x)
+                && (f.widget_y..f.widget_y + 80).contains(&y)
+        })?;
+        let tank5 = self.tank == 5;
+        if self.fish_pets[i].walter_click(tank5) {
+            self.play(0x136, Sound::Sfx);
+        }
+        Some(ClickResult::Ignored)
+    }
+
+    /// A fighter pet's hit (Rufus, Itchy, Gash): PUNCH with the pet's own
+    /// gap, and the hit logged in `punch_marks` whether it played or not.
+    fn pet_punch(&mut self, gap: i32) {
+        let at = self.sounds.len();
+        self.play_throttled(0x130, gap, Sound::Punch);
+        self.punch_marks.push((at, self.sounds.len() > at));
+    }
+
     fn play_throttled(&mut self, id: usize, gap: i32, sound: Sound) {
         if self.sample_ready(id, gap) {
             self.sounds.push(sound.into());
@@ -2349,9 +2997,14 @@ impl Board {
     pub fn apply_inputs(&mut self, inputs: &[Input]) {
         self.artifacts.made = 0;
         self.sounds.clear();
+        self.punch_marks.clear();
         self.sample_stamps.clear();
         self.music = None;
+        self.hold_now = false;
         for i in inputs {
+            // remaster: C03, objects the last input made get their
+            // insertion numbers in order.
+            self.stamp_new();
             // The PRESTO CHANGE-O dialog covers the screen: it takes every
             // mouse event while it is up (pet-presto.md#the-petdialog-0x005355c0).
             if let Some(d) = &mut self.pet_dialog {
@@ -2373,10 +3026,24 @@ impl Board {
                         self.focus_paused = p;
                     }
                     Input::DismissDialog | Input::Buy(_) | Input::DropFood { .. } => {}
+                    Input::Hold { .. } => {}
+                    Input::HoldEnd => self.feed_hold = None,
                 }
                 continue;
             }
             match *i {
+                // remaster: C43, the view passes presses on the menu bar
+                // (y ≤ 75) only to the shop buttons, and those not while
+                // paused (`_on_shop`); the board never sees them.
+                Input::Click { x, y } if self.rules.remaster && y <= 75 => {
+                    if let Some(slot) = self.shop.hit(x, y)
+                        && self.dialog.is_none()
+                        && !self.paused
+                    {
+                        self.purchase(slot);
+                    }
+                }
+                Input::Buy(_) if self.rules.remaster && self.paused => {}
                 // The focus-loss pause is the "Game Paused" dialog (id 18,
                 // `zoo_b_01`): clicks go to it, not the board.
                 Input::Click { x, y } if self.dialog.is_none() && !self.focus_paused => {
@@ -2417,8 +3084,14 @@ impl Board {
                     self.add_food_delay(x, y, 0);
                 }
                 Input::DropFood { .. } => {}
+                Input::Hold { x, y } => {
+                    self.hold_pos = (x, y);
+                    self.hold_now = true;
+                }
+                Input::HoldEnd => self.feed_hold = None,
             }
         }
+        self.stamp_new();
     }
 
     /// Value of collected coins still flying to the counter
@@ -2435,6 +3108,10 @@ impl Board {
     /// negative when coins in flight cover the gap.
     fn try_spend(&mut self, price: i32) -> bool {
         if self.money < price && self.money + self.pending_coin_value() < price {
+            // remaster: C40, a failed buy gives no feedback (`try_pay`).
+            if self.rules.remaster {
+                return false;
+            }
             if self.sample_ready(0x112, 3) {
                 self.sounds.push(Sound::Buzzer.into());
             }
@@ -2449,10 +3126,19 @@ impl Board {
         true
     }
 
-    /// `Board::Purchase(slot)` (`0x00549380`), the slots tank 1 uses.
+    /// `Board::Purchase(slot)` (`0x00549380`).
     pub fn purchase(&mut self, slot: Slot) -> ClickResult {
         let i = slot as usize;
         if !self.shop.revealed[i] {
+            return ClickResult::Ignored;
+        }
+        // remaster: C40, nothing sells once the level is won or lost, and
+        // the egg piece stops at 4 (`_buy` / `shop_available`).
+        if self.rules.remaster
+            && (self.level_complete
+                || self.dialog == Some(Dialog::GameOver)
+                || (slot == Slot::EggPiece && self.egg_count >= EGG_DONE))
+        {
             return ClickResult::Ignored;
         }
         let price = self.shop.price[i];
@@ -2468,13 +3154,59 @@ impl Board {
             Slot::Guppycruncher => self.buy_guppycruncher(price),
             Slot::Breeder => self.buy_breeder(price),
             Slot::Ultravore => self.buy_ultravore(price),
-            // TODO(spec): other slots.
-            _ => return ClickResult::Ignored,
+            Slot::Beetlemuncher => self.buy_beetlemuncher(price),
         };
+        if ok && self.rules.remaster {
+            self.remaster_bought(slot);
+        }
         if ok {
             ClickResult::Bought(slot)
         } else {
             ClickResult::CantAfford
+        }
+    }
+
+    /// remaster: C21/C41, after a purchase (`buy`): the slots it unlocks
+    /// (`purchase_unlock`), then its sounds: BUY for every item, GROW for
+    /// a creature, SPLASHBIG for a carnivore, HATCH for the winning egg
+    /// piece. Not throttled.
+    fn remaster_bought(&mut self, slot: Slot) {
+        let (tank, level) = (self.tank, self.level);
+        let unlock: &[Slot] = match slot {
+            Slot::FoodQuality if (tank, level) == (1, 2) => &[Slot::FoodQuantity, Slot::EggPiece],
+            Slot::Carnivore if tank == 4 && level > 1 => {
+                &[Slot::Ultravore, Slot::Weapon, Slot::EggPiece]
+            }
+            Slot::Carnivore if tank == 4 => &[Slot::EggPiece],
+            Slot::Carnivore | Slot::Starcatcher | Slot::Beetlemuncher | Slot::Ultravore => {
+                &[Slot::Weapon, Slot::EggPiece]
+            }
+            Slot::Guppycruncher if level == 1 => &[Slot::EggPiece],
+            Slot::Guppycruncher => &[Slot::Beetlemuncher],
+            _ => &[],
+        };
+        for &u in unlock {
+            self.shop.reveal(u, true);
+        }
+        self.sounds.push(Sound::Buy.into());
+        let creature = !matches!(
+            slot,
+            Slot::FoodQuality
+                | Slot::FoodQuantity
+                | Slot::StarPotion
+                | Slot::Weapon
+                | Slot::EggPiece
+        );
+        if creature {
+            self.sounds.push(Sound::Grow.into());
+        }
+        if slot == Slot::Carnivore {
+            self.sounds.push(Sound::SplashBig.into());
+        }
+        // The win plays the hatch sample at once (`won`; the remaster's
+        // applause 0.6 s later is not ported).
+        if slot == Slot::EggPiece && self.level_complete {
+            self.sounds.push(Sound::Hatch.into());
         }
     }
 
@@ -2495,9 +3227,11 @@ impl Board {
         self.arrow_buy_fish = false;
         // Purchase sounds: a throttled `SOUND_GROW` (`0x0054941c`), then a
         // splash variant picked with one unthrottled draw (`0x00538360`).
-        self.play(0x122, Sound::Grow);
-        let r = self.rng.next_range(3);
-        self.sounds.push(Sound::splash(r).into());
+        // remaster: C41, `remaster_bought` plays them.
+        if !self.rules.remaster {
+            self.play(0x122, Sound::Grow);
+            self.play_splash();
+        }
         true
     }
 
@@ -2508,6 +3242,10 @@ impl Board {
             return false;
         }
         self.add_carnivore();
+        // remaster: C21/C41, `remaster_bought` unlocks and plays.
+        if self.rules.remaster {
+            return true;
+        }
         // Tank 4 past level 1 reveals the Ultravore first (shop-bar.md).
         if self.tank == 4 && self.level > 1 {
             self.shop.reveal(Slot::Ultravore, true);
@@ -2515,8 +3253,7 @@ impl Board {
         self.shop.reveal(Slot::Weapon, true);
         self.shop.reveal(Slot::EggPiece, true);
         self.play(0x122, Sound::Grow);
-        let r = self.rng.next_range(3);
-        self.sounds.push(Sound::splash(r).into());
+        self.play_splash();
         true
     }
 
@@ -2535,10 +3272,12 @@ impl Board {
         f.widget_y = 30;
         f.vy_damp_timer = self.rng.next_range(10) as i32 + 45;
         self.breeders.push(f);
-        self.rng.next_range(5);
-        self.play(0x122, Sound::Grow);
-        let r = self.rng.next_range(3);
-        self.sounds.push(Sound::splash(r).into());
+        self.shadow_draw();
+        // remaster: C41, `remaster_bought` plays.
+        if !self.rules.remaster {
+            self.play(0x122, Sound::Grow);
+            self.play_splash();
+        }
         true
     }
 
@@ -2557,7 +3296,11 @@ impl Board {
         f.widget_y = 40;
         f.vy_damp_timer = self.rng.next_range(10) as i32 + 45;
         self.ultravores.push(f);
-        self.rng.next_range(5);
+        self.shadow_draw();
+        // remaster: C21/C41, `remaster_bought` unlocks and plays.
+        if self.rules.remaster {
+            return true;
+        }
         self.shop.reveal(Slot::Weapon, true);
         self.shop.reveal(Slot::EggPiece, true);
         self.play(0x122, Sound::Grow);
@@ -2580,7 +3323,8 @@ impl Board {
             }
         }
         self.potion_armed = true;
-        if self.sample_ready(0x111, 3) {
+        // remaster: C41, `remaster_bought` plays BUY.
+        if !self.rules.remaster && self.sample_ready(0x111, 3) {
             self.sounds.push(Sound::Buy.into());
         }
         true
@@ -2593,13 +3337,16 @@ impl Board {
             return false;
         }
         let mut s = crate::starcatcher::Starcatcher::bought(&mut self.rng);
-        s.shadow_y = self.rng.next_range(5) as i32 + 410;
+        s.shadow_y = self.shadow_draw();
         self.starcatchers.push(s);
+        // remaster: C21/C41, `remaster_bought` unlocks and plays.
+        if self.rules.remaster {
+            return true;
+        }
         self.shop.reveal(Slot::Weapon, true);
         self.shop.reveal(Slot::EggPiece, true);
         self.play(0x122, Sound::Grow);
-        let r = self.rng.next_range(3);
-        self.sounds.push(Sound::splash(r).into());
+        self.play_splash();
         true
     }
 
@@ -2611,16 +3358,46 @@ impl Board {
             return false;
         }
         let mut g = crate::guppycruncher::Guppycruncher::bought(&mut self.rng);
-        g.shadow_y = self.rng.next_range(5) as i32 + 410;
+        g.shadow_y = self.shadow_draw();
         self.guppycrunchers.push(g);
+        // remaster: C21/C41, `remaster_bought` unlocks and plays.
+        if self.rules.remaster {
+            return true;
+        }
         self.play(0x122, Sound::Grow);
-        let r = self.rng.next_range(3);
-        self.sounds.push(Sound::splash(r).into());
+        self.play_splash();
         if self.level == 1 {
             self.shop.reveal(Slot::EggPiece, true);
         } else {
             self.shop.reveal(Slot::Beetlemuncher, true);
         }
+        true
+    }
+
+    /// Slot 8 (`0x00549380` case 8, beetlemuncher.md#construction):
+    /// spend, `BuyBeetlemuncher` (x, y, 7 ctor draws, vy, damp, shadow),
+    /// reveal 10 and 11, GROW, the splash draw. C23.
+    fn buy_beetlemuncher(&mut self, price: i32) -> bool {
+        if !self.try_spend(price) {
+            return false;
+        }
+        let x = self.rng.next_range(520) as i32 + 20;
+        let y = self.rng.next_range(265) as i32 + 105;
+        let mut f = Fish::new_beetlemuncher(x, y, &mut self.rng);
+        f.vy = f64::from(self.rng.next_range(5) + 23);
+        f.y = 40.0;
+        f.widget_y = 40;
+        f.vy_damp_timer = self.rng.next_range(10) as i32 + 45;
+        self.beetlemunchers.push(f);
+        self.shadow_draw();
+        // remaster: C21/C41, `remaster_bought` unlocks and plays.
+        if self.rules.remaster {
+            return true;
+        }
+        self.shop.reveal(Slot::Weapon, true);
+        self.shop.reveal(Slot::EggPiece, true);
+        self.play(0x122, Sound::Grow);
+        self.play_splash();
         true
     }
 
@@ -2635,7 +3412,8 @@ impl Board {
         if self.laser == 12 {
             self.show_message("Hold down mouse button for Rapid Fire!", false, -1);
         }
-        if self.sample_ready(0x111, 3) {
+        // remaster: C41, `remaster_bought` plays BUY.
+        if !self.rules.remaster && self.sample_ready(0x111, 3) {
             self.sounds.push(Sound::Buy.into());
         }
         true
@@ -2649,7 +3427,18 @@ impl Board {
         }
         self.arrow_food_quality = false;
         self.food_level += 1;
-        if self.tank == 1 && self.level == 2 && !self.shop.revealed[Slot::EggPiece as usize] {
+        if self.rules.remaster {
+            // remaster: C21, the 1-2 hint on every buy (one-time);
+            // `remaster_bought` unlocks.
+            if (self.tank, self.level) == (1, 2) {
+                self.show_message(
+                    "Upgrade Food Quantity to drop more food at once!",
+                    false,
+                    0xc,
+                );
+            }
+        } else if self.tank == 1 && self.level == 2 && !self.shop.revealed[Slot::EggPiece as usize]
+        {
             self.shop.reveal(Slot::FoodQuantity, true);
             self.shop.reveal(Slot::EggPiece, true);
             self.show_message(
@@ -2658,7 +3447,8 @@ impl Board {
                 0xc,
             );
         }
-        if self.sample_ready(0x111, 3) {
+        // remaster: C41, `remaster_bought` plays BUY.
+        if !self.rules.remaster && self.sample_ready(0x111, 3) {
             self.sounds.push(Sound::Buy.into());
         }
         true
@@ -2673,7 +3463,8 @@ impl Board {
             self.show_message("Hold down mouse button to Auto-Feed!", false, -1);
         }
         self.max_food += 1;
-        if self.sample_ready(0x111, 3) {
+        // remaster: C41, `remaster_bought` plays BUY.
+        if !self.rules.remaster && self.sample_ready(0x111, 3) {
             self.sounds.push(Sound::Buy.into());
         }
         true
@@ -2689,7 +3480,8 @@ impl Board {
             self.show_message("Collect 2 more egg pieces to finish level!", false, 0xa);
         }
         self.egg_count += 1;
-        if self.sample_ready(0x111, 3) {
+        // remaster: C41, `remaster_bought` plays BUY.
+        if !self.rules.remaster && self.sample_ready(0x111, 3) {
             self.sounds.push(Sound::Buy.into());
         }
         if self.egg_count >= EGG_DONE {
@@ -2703,6 +3495,10 @@ impl Board {
 
     /// `Fish::OnStageUp` (`0x004f1840`) shop reveals for tank 1-1.
     fn on_stage_up(&mut self, stage: i32) {
+        if self.rules.remaster {
+            self.remaster_stage_up(stage);
+            return;
+        }
         let first_level = self.tank == 1 && self.level == 1;
         match stage {
             // Tank 4 maps no guppy slot: stage 1 reveals the Breeder
@@ -2772,6 +3568,59 @@ impl Board {
         }
     }
 
+    /// remaster: C05/C19/C21, a guppy growing to `stage`
+    /// (`growth_unlock`, then `_after_growth_check`'s hints): the slots it
+    /// unlocks, bay or not, then the tutorial lines, each shown once and
+    /// only while no other message is up.
+    fn remaster_stage_up(&mut self, stage: i32) {
+        use Slot as S;
+        let (tank, level) = (self.tank, self.level);
+        let unlock: &[Slot] = match (stage, tank) {
+            (1, 4) => &[S::Guppy, S::Breeder],
+            (1, _) => &[S::Guppy],
+            (2, 1) if level == 1 => &[S::EggPiece],
+            (2, 1) if level == 2 => &[S::FoodQuality],
+            (2, 1) | (2, 4) => &[S::FoodQuality, S::FoodQuantity, S::Carnivore],
+            (2, 2) if level == 1 => &[S::FoodQuality, S::FoodQuantity, S::StarPotion, S::EggPiece],
+            (2, 2) => &[
+                S::FoodQuality,
+                S::FoodQuantity,
+                S::StarPotion,
+                S::Starcatcher,
+            ],
+            (2, 3) => &[S::FoodQuality, S::FoodQuantity, S::Guppycruncher],
+            _ => &[],
+        };
+        // The Deluxe bar's arrows, the first time each slot shows.
+        if self.tutorial && stage == 1 && !self.hints[9] {
+            self.arrow_buy_fish = true;
+        }
+        if self.tutorial && stage == 2 && !self.shop.revealed[S::EggPiece as usize] {
+            self.arrow_buy_fish = false;
+            self.arrow_buy_egg = true;
+        }
+        if (tank, level, stage) == (1, 2, 2) && !self.shop.revealed[S::FoodQuality as usize] {
+            self.arrow_food_quality = true;
+        }
+        for &u in unlock {
+            self.shop.reveal(u, true);
+        }
+        if !self.message.idle() {
+            return;
+        }
+        if self.tutorial && stage == 1 {
+            self.show_message("Your fish has grown! Good work!", false, 9);
+        } else if self.tutorial && stage == 2 {
+            self.show_message("Buy 3 egg pieces to complete level!", false, 7);
+        } else if (tank, level, stage) == (1, 2, 2) {
+            self.show_message(
+                "Upgrade Food Quality to make food more nourishing!",
+                false,
+                0xb,
+            );
+        }
+    }
+
     /// `WinFishApp` dialog-button handler (vtable slot 3 @ `0x00552a8a`).
     fn dismiss_dialog(&mut self) {
         // Game over has no "continue": the board stays paused under it.
@@ -2834,7 +3683,7 @@ impl Board {
         f.vy_damp_timer = self.rng.next_range(10) as i32 + 45;
         self.carnivores.push(f);
         // Shadow ctor draw.
-        self.rng.next_range(5);
+        self.shadow_draw();
     }
 
     /// One pet's update and what it asks the board to do.
@@ -2851,6 +3700,7 @@ impl Board {
         } else {
             Vec::new()
         };
+        self.pets[i].boss = self.rules.remaster && self.boss.is_some();
         self.pets[i].update(
             self.has_aliens,
             &self.aliens,
@@ -2859,6 +3709,7 @@ impl Board {
             &mut self.rng,
             &mut out,
         );
+        self.pets[i].boss = false;
         // Rhubarb's flings (`0x004e7e5a`): vy and the damp timer.
         for &(f, vy) in &out.flings {
             let Some(fish) = self.all_fish_mut().nth(f) else {
@@ -2872,8 +3723,12 @@ impl Board {
         // Rufus's hits (`0x004e7c30`): health only; the alien dies in its
         // own update.
         for &(a, damage) in &out.hits {
-            self.aliens[a].health -= damage;
-            self.play_throttled(0x130, 10, Sound::Punch);
+            // remaster: C28, while the boss exists Rufus still punches but
+            // deals no damage.
+            if !(self.rules.remaster && self.boss.is_some()) {
+                self.aliens[a].health -= damage;
+            }
+            self.pet_punch(10);
         }
         if let Some(ci) = out.picked {
             // `0x004ddc40`: bank the coin, remove it, play its sound.
@@ -2885,6 +3740,13 @@ impl Board {
             self.play(sound.sample_id(), sound);
         }
         if let Some((x, y)) = out.pearl {
+            // remaster: C04, four bare draws when the pearl appears (the
+            // remaster's `_pet_counters`; Niko makes no draw after it).
+            if self.rules.remaster {
+                for _ in 0..4 {
+                    self.rng.next_u31();
+                }
+            }
             // The pearl list updates later this tick (Niko is first).
             self.pearls.push(Coin::new_pearl(x, y));
         }
@@ -2935,6 +3797,7 @@ impl Board {
                 .map(|f| (f.widget_x, f.widget_y)),
             fed: false,
             babies: &mut Vec::new(),
+            remaster: self.rules.remaster,
         };
         for &i in born {
             self.guppies[i].update(env, &mut world);
@@ -2945,6 +3808,702 @@ impl Board {
         }
         self.fish_pets.append(&mut noses);
         self.dead_fish.extend(new_dead);
+    }
+
+    /// Alien `i`'s volley: the missiles at its targets, then the next
+    /// interval.
+    pub(super) fn fire_alien_volley(&mut self, i: usize, points: [(i32, i32); 3]) {
+        let fired = if self.aliens[i].kind == 6 {
+            self.fire_volley_k1(i, points)
+        } else {
+            self.fire_volley(i, points)
+        };
+        self.aliens[i].finish_volley(fired, &mut self.rng);
+    }
+
+    /// Alien `i`'s update (`+0xb8`, pass 1) and what it does to the board;
+    /// false when it died (and was removed).
+    fn update_alien_at(&mut self, i: usize) -> bool {
+        let mut out = AlienOut::default();
+        // Wadsworth's shelter hides small and medium guppies from every
+        // alien (`0x00500ff0`). Indices stay those of the full list.
+        // Guppies only: not Breeders (tank4.md §5).
+        let sheltered = |f: &Fish| {
+            self.shelter.is_some() && f.kind == crate::fish::FishKind::Guppy && f.stage < 2
+        };
+        // Starcatchers are prey too (types 5..10,
+        // alien-sylvester.md#31-nearest-prey-0x004e8b60); the alien only
+        // reads a prey's widget position, so they go in as stand-ins.
+        let stand_ins: Vec<Fish> = self
+            .starcatchers
+            .iter()
+            .map(|s| {
+                let mut f = Fish::new(s.widget_x, s.widget_y, &mut MtRand::new(0));
+                (f.widget_x, f.widget_y, f.stage) = (s.widget_x, s.widget_y, 5);
+                f
+            })
+            .collect();
+        let prey: Vec<&Fish> = self
+            .guppies
+            .iter()
+            .chain(&self.carnivores)
+            .chain(&self.beetlemunchers)
+            .chain(&stand_ins)
+            .chain(&self.ultravores)
+            .chain(&self.breeders)
+            .collect();
+        let prey_mask: Vec<bool> = prey.iter().map(|f| sheltered(f)).collect();
+        // Replay-only: the original's address-order tie break
+        // (`ArtifactPlan::eat_choice`); `None` in play.
+        let prefer = self.artifacts.eat_choice;
+        let foods: Vec<crate::alien::FoodView> = self
+            .foods
+            .iter()
+            .map(|f| crate::alien::FoodView {
+                widget_x: f.widget_x,
+                widget_y: f.widget_y,
+                delay: f.delay,
+                kind: f.kind,
+                level: f.level,
+            })
+            .collect();
+        self.aliens[i].remaster = self.rules.remaster;
+        self.aliens[i].update_with_food(
+            &prey,
+            &prey_mask,
+            prefer,
+            &foods,
+            &mut self.rng,
+            &mut out,
+        );
+        // Kind 7 inv→normal: clear the "Stop shooting!" message
+        // and play the transition roar.  The original's PlaySample
+        // fires inside Alien::Update, so the sound lands on the
+        // same tick as the flip (not deferred).
+        if out.became_normal {
+            self.message.timer = 0;
+            self.play(0x135, Sound::Roar3);
+        }
+        if let Some(points) = out.volley {
+            self.fire_alien_volley(i, points);
+            out.died = self.aliens[i].health <= 0.0;
+        }
+        if let Some(fi) = out.ate_food {
+            // Gus ate a pellet: a star potion explodes first, then the
+            // slurp, then the pellet is removed (alien-kind4.md#32).
+            if self.foods[fi].level == 3 {
+                self.play(0x11d, Sound::Explode);
+                let (ix, iy) = (self.aliens[i].widget_x, self.aliens[i].widget_y);
+                let n = self.rng.next_range(3) + 1;
+                for _ in 0..n {
+                    let k = self.rng.next_range(3) as i32 + 3;
+                    let y = self.rng.next_range(40) as i32 + 10 + iy;
+                    let x = self.rng.next_range(40) as i32 + 10 + ix;
+                    self.add_effect_shot(x, y, k);
+                    let k = self.rng.next_range(3) as i32 + 3;
+                    let y = self.rng.next_range(20) as i32 + 20 + iy;
+                    let x = self.rng.next_range(20) as i32 + 20 + ix;
+                    self.add_effect_shot(x, y, k);
+                }
+            }
+            if self.sample_ready(0x138, 3) {
+                let s = Sound::slurp(self.rng.next_range(5));
+                self.sounds.push(s.into());
+            }
+            self.foods.remove(fi);
+        }
+        if let Some(g) = out.ate {
+            let (ng, nc, nb) = (
+                self.guppies.len(),
+                self.carnivores.len(),
+                self.beetlemunchers.len(),
+            );
+            let (ns, nu) = (stand_ins.len(), self.ultravores.len());
+            let victim = if g < ng {
+                self.guppies.remove(g)
+            } else if g < ng + nc {
+                let c = self.carnivores.remove(g - ng);
+                self.carnivore_died();
+                c
+            } else if g < ng + nc + nb {
+                self.beetlemunchers.remove(g - ng - nc)
+            } else if g < ng + nc + nb + ns {
+                // A Starcatcher eaten (slot 75 → remove(true): no
+                // corpse; messages only if it was starving).
+                let k = g - ng - nc - nb;
+                let s = self.starcatchers.remove(k);
+                if s.hunger <= 0 && (self.tank, self.level) == (2, 2) {
+                    self.starcatcher_died_messages();
+                }
+                stand_ins[k].clone()
+            } else if g < ng + nc + nb + ns + nu {
+                self.ultravores.remove(g - ng - nc - nb - ns)
+            } else {
+                self.breeders.remove(g - ng - nc - nb - ns - nu)
+            };
+            self.eat_gore(victim.widget_x, victim.widget_y);
+        }
+        if out.died {
+            // A corpse made during the object pass joins the end of the
+            // update list and updates this tick (`tank1-4_full_01`: life
+            // 124 on the kill tick when Itchy's stab finished the alien).
+            let n = self.dead_aliens.len();
+            self.kill_alien(i);
+            self.update_new_dead_aliens(n);
+            return false;
+        }
+        true
+    }
+
+    /// Fish-shaped pet `i`'s update (`+0xb4`) and its effects; false when
+    /// it was replaced (Presto's revert adds the new pet at the end). Guppies
+    /// Prego gives birth to are added to `born` (indices into `guppies`).
+    fn update_fish_pet_at(&mut self, i: usize, born: &mut Vec<usize>) -> bool {
+        // Zorf's hungry check (`0x004e5b8e`): guppies, then breeders,
+        // with hunger below 300.
+        let hungry = self
+            .guppies
+            .iter()
+            .chain(&self.breeders)
+            .any(|g| g.hunger < 300);
+        let heads: Vec<(i32, i32)> = self.bilaterus.iter().filter_map(|b| b.head()).collect();
+        let hidden = self
+            .shop
+            .position
+            .iter()
+            .zip(&self.shop.revealed)
+            .any(|(p, &r)| p.is_some() && !r);
+        let balled: Vec<usize> = self.missiles.iter().filter_map(|m| m.target).collect();
+        let missile_views: Vec<crate::itchy::MissileView> = self
+            .missiles
+            .iter()
+            .enumerate()
+            .map(|(k, m)| crate::itchy::MissileView {
+                index: k,
+                kind: m.kind,
+                launch: m.launch,
+                shot: m.shot_progress >= 1,
+                bounced: m.bounced,
+                widget_x: m.widget_x,
+                widget_y: m.widget_y,
+                // remaster: C32, Stanley also sees kind-1 missiles' fish.
+                target: if m.kind == 0 || (self.rules.remaster && m.kind == 1) {
+                    self.missile_target(m.id).map(|t| self.target_pos(t))
+                } else {
+                    None
+                },
+            })
+            .collect();
+        // remaster: Nimbus sees pearls and notes too (the remaster keeps
+        // them in its one coin list): ours are behind the coins, in order.
+        let nimbus_coins: Option<Vec<Coin>> = (self.rules.remaster
+            && self.fish_pets[i].kind == crate::fish::FishKind::Nimbus)
+            .then(|| {
+                self.coins
+                    .iter()
+                    .chain(self.pearls.iter().filter(|c| c.text.is_none()))
+                    .chain(&self.notes)
+                    .cloned()
+                    .collect()
+            });
+        let ctx = crate::itchy::PetCtx {
+            aliens: &self.aliens,
+            hungry,
+            guppies: &self.guppies,
+            coins: nimbus_coins.as_deref().unwrap_or(&self.coins),
+            foods: &self.foods,
+            // remaster: Blip scans once a level past tick 200, hidden
+            // bays or not (`blip_done`).
+            reveal_due: if self.rules.remaster {
+                !self.blip_done && self.level_ticks > 200
+            } else {
+                hidden && self.level_ticks > 200
+            },
+            corpses: &self.dead_fish,
+            brinkley: self
+                .fish_pets
+                .iter()
+                .any(|f| f.kind == crate::fish::FishKind::Brinkley),
+            balled: &balled,
+            missiles: &missile_views,
+            heads: &heads,
+            remaster: self.rules.remaster,
+            level_ticks: self.level_ticks,
+        };
+        // The gate publishes the position from before his move.
+        let (pre_wx, pre_wy) = (self.fish_pets[i].widget_x, self.fish_pets[i].widget_y);
+        let out = self.fish_pets[i].update_fish_pet(ctx, &mut self.rng);
+        if out.revert {
+            // Slot 73 with 19: Presto is added at the end of `+0xb4`
+            // (he updates later in this pass) and this pet is removed.
+            self.presto_revert(i);
+            return false;
+        }
+        if let Some((x, y, motion)) = out.food {
+            // Food made in the object pass updates in it (board.md).
+            let mut f = crate::food::Food::new_thrown(x, y, motion, &mut self.rng);
+            // remaster: C33, its food pass ran before the pets: the pellet
+            // first moves next tick.
+            if !self.rules.remaster {
+                f.update();
+            }
+            self.foods.push(f);
+        }
+        match out.shelter {
+            Some(true) => self.shelter = Some((pre_wx, pre_wy)),
+            Some(false) => {
+                // Release: two bubbles (global stream, not modelled).
+                self.shelter = None;
+            }
+            None => {}
+        }
+        if let Some(on) = out.song {
+            self.song = on;
+            if on {
+                let (wx, wy) = (self.fish_pets[i].widget_x, self.fish_pets[i].widget_y);
+                self.notes.push(Coin::new(wx + 15, wy - 5, 16));
+                self.play(0x137, Sound::Sing);
+            }
+        }
+        // remaster: C28, Itchy and Gash neither hit nor punch while the
+        // boss exists.
+        let boss_guard = self.rules.remaster && self.boss.is_some();
+        if let Some(a) = out.stabbed.filter(|_| !boss_guard) {
+            crate::itchy::stab(&mut self.aliens[a]);
+            // `0x00538340(11)`: PUNCH, throttled to one per 11 ticks.
+            self.pet_punch(11);
+        }
+        if let Some((x, y)) = out.coin {
+            // Coins come after `+0xb4` in z-order: it updates this tick.
+            self.coins.push(Coin::new(x, y, crate::coin::kind::GOLD));
+        }
+        if let Some(a) = out.bite.filter(|_| !boss_guard) {
+            // Gash (`0x004fb5b0`): 3 HP (0.5 for kinds 4/5), PUNCH gap
+            // 9; at 0 the alien dies on the spot.
+            let dmg = if matches!(self.aliens[a].kind, 4 | 5) {
+                0.5
+            } else {
+                3.0
+            };
+            self.aliens[a].health -= dmg;
+            // remaster: C11, the punch comes before the death.
+            if self.rules.remaster {
+                self.pet_punch(9);
+            }
+            if self.aliens[a].health <= 0.0 {
+                let n = self.dead_aliens.len();
+                self.kill_alien(a);
+                self.update_new_dead_aliens(n);
+            }
+            if !self.rules.remaster {
+                self.pet_punch(9);
+            }
+        }
+        if let Some(k) = out.bite_head {
+            // Gash bites a Bilaterus's leading head (tank4.md §4.5):
+            // 3 HP, PUNCH gap 9.
+            // remaster: C11, the punch comes before the head's death.
+            if self.rules.remaster {
+                self.pet_punch(9);
+            }
+            let mut bo = crate::bilaterus::BilOut::default();
+            self.bilaterus[k].bite(&mut bo);
+            self.bilaterus_out(k, bo);
+            if !self.rules.remaster {
+                self.pet_punch(9);
+            }
+        }
+        if let Some(g) = out.swallow {
+            // Gash swallows a guppy: removed, no corpse; the chomp
+            // sound draws `r % 3` unless throttled.
+            self.guppies.remove(g);
+            if self.sample_ready(0x113, 3) {
+                let s = if self.rng.next_range(3) == 0 {
+                    Sound::Chomp2
+                } else {
+                    Sound::Chomp
+                };
+                self.sounds.push(s.into());
+            }
+        }
+        if let Some(c) = out.revive
+            && self.dead_fish[c].turn == 100
+        {
+            // Angie (`0x004d5630`): the countdown starts.
+            self.dead_fish[c].turn = 10;
+        }
+        if out.reveal_shop {
+            self.blip_done = true;
+            // Blip (`0x004f7b01`): SONAR, then every slot revealed.
+            self.play(0x13c, Sound::Sonar);
+            for slot in Slot::ALL {
+                self.shop.reveal(slot, true);
+            }
+        }
+        if let Some((ci, _)) = out.toss_coin
+            && self.rules.remaster
+            && ci >= self.coins.len()
+        {
+            // remaster: a tossed pearl or note is made anew where it was
+            // (its life starts over), moving up.
+            let mut k = ci - self.coins.len();
+            let pearls: Vec<usize> = (0..self.pearls.len())
+                .filter(|&j| self.pearls[j].text.is_none())
+                .collect();
+            let list = if k < pearls.len() {
+                k = pearls[k];
+                &mut self.pearls
+            } else {
+                k -= pearls.len();
+                &mut self.notes
+            };
+            let c = list.remove(k);
+            let mut n = Coin::new(c.widget_x, c.widget_y, c.kind);
+            n.vy = -1.0;
+            list.push(n);
+        } else if let Some((ci, y)) = out.toss_coin {
+            // Nimbus: the coin is replaced by its rising kind.
+            let c = self.coins.remove(ci);
+            let kind = if c.kind <= 7 { c.kind + 7 } else { c.kind };
+            if self.rules.remaster {
+                // remaster: C33, the new coin starts where the old one was,
+                // moving up.
+                let mut n = Coin::new(c.widget_x, c.widget_y, kind);
+                n.vy = -1.0;
+                self.coins.push(n);
+            } else {
+                self.coins.push(Coin::new(c.widget_x, y, kind));
+            }
+        }
+        if let Some((fi, _)) = out.toss_food
+            && self.rules.remaster
+        {
+            // remaster: C33, a tossed pellet in the old one's place (one
+            // draw); no limit or sound, and food has already moved this tick.
+            let f = self.foods.remove(fi);
+            let mut n = Food::new_pellet(f.widget_x, f.widget_y, f.level, &mut self.rng);
+            n.tossed = true;
+            self.foods.push(n);
+        } else if let Some((fi, y)) = out.toss_food {
+            // Nimbus: the pellet is removed and dropped again, tossed
+            // (the normal drop path: limit check, 1 draw, DROPFOOD).
+            let f = self.foods.remove(fi);
+            self.add_tossed_food(f.widget_x, y, f.level);
+        }
+        if out.charged {
+            self.play(0x11a, Sound::Eel2);
+        }
+        if let Some(fi) = out.eat {
+            // Brinkley (`0x004fe740`, pet-brinkley.md#eat): slurp (one
+            // draw unless throttled), the pellet goes, every 3rd is a
+            // rising coin. Coins come after `+0xb4`: it updates this tick.
+            if self.sample_ready(0x138, 3) {
+                let s = Sound::slurp(self.rng.next_range(5));
+                self.sounds.push(s.into());
+            }
+            self.foods.remove(fi);
+            if let Some((x, y, kind)) = self.fish_pets[i].brinkley_ate_with(pre_wx, pre_wy, self.rules.remaster) {
+                self.coins.push(Coin::new(x, y, kind));
+            }
+        }
+        if let Some((x, y)) = out.potion {
+            // Straight onto `+0xac` (no AddFood limit or sound). Made in
+            // the object pass, it joins the end of the widget list and
+            // updates this tick (`nostradamus_01`).
+            let mut f = crate::food::Food::new_potion(x, y, &mut self.rng);
+            // remaster: C33, made after its food pass: it first moves next
+            // tick.
+            if !self.rules.remaster {
+                f.update();
+            }
+            self.foods.push(f);
+        }
+        if let Some((mi, from)) = out.shoot_missile {
+            // Stanley's shot (`0x004e55d0`): the cooldown from a global
+            // `% 100`, GROW, and the missile's shoot-down timeline: from
+            // his widget centre-top, 1 tick per 16 px.
+            // remaster: C37, the board stream.
+            let r = if self.rules.remaster {
+                self.rng.next_range(100)
+            } else {
+                self.global_rng.next_range(100)
+            };
+            self.fish_pets[i].timer_23c = if r < 10 {
+                30
+            } else if r < 60 {
+                60
+            } else {
+                90
+            };
+            self.play(0x122, Sound::Grow);
+            let m = &mut self.missiles[mi];
+            let dx = from.0 - (m.widget_x + 40);
+            let dy = from.1 - (m.widget_y + 40);
+            let d2 = dx * dx + dy * dy;
+            m.shot_from = from;
+            m.shot_progress = 1;
+            m.shot_duration = ((d2 as f32).sqrt() * 0.0625) as i32;
+        }
+        if let Some((x, y, t)) = out.ball {
+            // `0x00544130`: onto `+0xdc` (after `+0xb4` in z-order, so it
+            // updates this tick), the alien's `+0x98` set; GROW gap 3.
+            // remaster: C37, the row comes from the board stream.
+            let ball = if self.rules.remaster {
+                crate::missile::Missile::new_ball(x, y, t, &mut self.rng).remastered()
+            } else {
+                crate::missile::Missile::new_ball(x, y, t, &mut self.global_rng)
+            };
+            self.missiles.push(ball);
+            self.play(0x122, Sound::Grow);
+        }
+        if let Some((px, py)) = out.fist {
+            self.glove_hits(i, px, py);
+        }
+        if let Some((x, y)) = out.bomb {
+            self.coins.push(Coin::new(x, y, crate::coin::kind::BOMB));
+            self.play(0x143, Sound::Unleash);
+        }
+        if self.fish_pets[i].is_prego() {
+            // Slot 81, id 3: the newborn (`AddGuppyAt`, pet-prego.md),
+            // then the birth sound (`0x005382c0`: BABY by default).
+            if let Some((x, y)) = out.birth {
+                self.add_guppy_at(x, y);
+                match self.prego_sound {
+                    PregoSound::Baby => self.play(0x108, Sound::Baby),
+                    PregoSound::Fart => self.play(0x120, Sound::Fart),
+                    PregoSound::Fart2 => self.play(0x121, Sound::Fart2),
+                }
+                born.push(self.guppies.len() - 1);
+            }
+            let n = self.guppies.len();
+            self.fish_pets[i].finish_prego_rules(out.birth.is_some(), n, self.rules.remaster);
+        }
+        true
+    }
+
+    /// The food pass (`+0xac`, list order): pellets fall, potions bank or
+    /// explode.
+    fn update_foods(&mut self) {
+        let mut potion_money = 0;
+        let mut i = 0;
+        while i < self.foods.len() {
+            match self.foods[i].update_with(self.rules.remaster) {
+                FoodStep::Keep => i += 1,
+                FoodStep::Remove => {
+                    self.foods.remove(i);
+                }
+                FoodStep::Bank => {
+                    potion_money += 1;
+                    self.foods.remove(i);
+                }
+                FoodStep::Explode => {
+                    let f = self.foods.remove(i);
+                    self.star_explosion(f.widget_x, f.widget_y);
+                }
+            }
+        }
+        self.money = (self.money + potion_money).min(9_999_999);
+    }
+
+    /// The dead-fish pass (`+0x98`): corpses sink; one Angie revived
+    /// (`DeadFish::Update` `0x004f64e0`) plays HEAL and comes back as a fish.
+    /// Returns the indices of the guppies revived.
+    fn update_dead_fish(&mut self) -> Vec<usize> {
+        // A corpse Angie revived (`DeadFish::Update` `0x004f64e0`): HEAL,
+        // remove it, and re-create the fish, which updates this tick.
+        let mut revived = Vec::new();
+        let remaster = self.rules.remaster;
+        self.dead_fish.retain_mut(|d| {
+            let keep = d.update_with(remaster);
+            if !keep && d.revive_due() {
+                revived.push((d.widget_x, d.widget_y, d.kind, d.facing_right));
+            }
+            keep
+        });
+        let mut reborn = Vec::new();
+        for (x, y, kind, right) in revived {
+            self.play(0x125, Sound::Heal);
+            if (0..=4).contains(&kind) {
+                // `0x00546fc0`: `Fish::Init` (6 draws), the stage and facing,
+                // then its shadow (1 draw).
+                let mut f = Fish::new(x, y, &mut self.rng);
+                f.stage = kind;
+                // remaster: C17, a revived guppy keeps the ctor's vx and
+                // facing (only classes 5-7 take the corpse's).
+                if !remaster {
+                    f.vx = if right { 1.0 } else { -1.0 };
+                    f.facing = f.vx;
+                }
+                f.announces = self.tutorial;
+                self.guppies.push(f);
+                self.shadow_draw();
+                reborn.push(self.guppies.len() - 1);
+            } else if kind == 6 {
+                // An Ultravore (remaster `_revive_fish`, tank4.md §3.4):
+                // the ctor (8 draws), vx ±1 by facing; + its shadow.
+                let mut f = Fish::new_ultravore(x, y, &mut self.rng);
+                f.vx = if right { 1.0 } else { -1.0 };
+                f.facing = f.vx;
+                self.ultravores.push(f);
+                self.shadow_draw();
+            } else if (10..=12).contains(&kind) {
+                // A Breeder of stage kind − 10 (tank4.md §2.5): fresh ctor
+                // (6 draws), no vx change; + its shadow.
+                let mut f = Fish::new_breeder(x, y, &mut self.rng);
+                f.stage = kind - 10;
+                self.breeders.push(f);
+                self.shadow_draw();
+            } else if remaster && kind == 5 {
+                // remaster: C17, a Carnivore (its ctor), vx ±1 by facing.
+                let mut f = Fish::new_carnivore(x, y, &mut self.rng);
+                f.vx = if right { 1.0 } else { -1.0 };
+                f.facing = f.vx;
+                self.carnivores.push(f);
+            } else if remaster && kind == 7 {
+                // remaster: C17, a Beetlemuncher (its ctor, 7 draws), vx ±1.
+                let mut f = Fish::new_beetlemuncher(x, y, &mut self.rng);
+                f.vx = if right { 1.0 } else { -1.0 };
+                f.facing = f.vx;
+                self.beetlemunchers.push(f);
+            } else if remaster && kind == 8 {
+                // remaster: C17, a Starcatcher from its ctor: x kept, y on
+                // the floor (starcatcher.md#re-creation).
+                let s = crate::starcatcher::Starcatcher::new(x, &mut self.rng);
+                self.starcatchers.push(s);
+            } else if remaster && kind == 9 {
+                // remaster: C17, a Guppycruncher from its ctor, as kind 8.
+                let g = crate::guppycruncher::Guppycruncher::new(x, &mut self.rng);
+                self.guppycrunchers.push(g);
+            }
+            // TODO(spec): other fish kinds under Deluxe rules.
+            // remaster: revived Ultravores/Breeders update in this tick's
+            // normal pass (their lists run after the revival).
+        }
+        reborn
+    }
+
+    /// The coin pass (`+0xa8`, list order); the value banked.
+    fn update_coins(&mut self) -> i32 {
+        let mut banked = 0;
+        let long_rest = self.tutorial;
+        let seymour = self
+            .fish_pets
+            .iter()
+            .any(|f| f.kind == crate::fish::FishKind::Seymour)
+            || self.seymour_left > 0;
+        // Coins in list order; a bomb (kind 0x11) can kill a fish and
+        // explode inside its update (pet-shrapnel.md#coinupdate-0x004f5050-kind-0x11-normal-game).
+        let mut i = 0;
+        while i < self.coins.len() {
+            let step = self.coins[i].update_with(long_rest, seymour);
+            match step {
+                CoinStep::Keep => {
+                    let c = &self.coins[i];
+                    if c.kind == crate::coin::kind::BOMB
+                        && !c.collected
+                        && c.age >= 31
+                        && let Some(victim) = self.bomb_victim(c.x + 36.0, c.y + 36.0)
+                    {
+                        self.bomb_kill(victim);
+                        let c = self.coins.remove(i);
+                        self.explode_bomb(&c);
+                        let s = self.rng.next_range(3) as i32 + 3;
+                        self.add_effect_shot(c.x as i32, c.y as i32, s);
+                        continue;
+                    }
+                    i += 1;
+                }
+                CoinStep::Remove => {
+                    self.coins.remove(i);
+                }
+                CoinStep::Explode => {
+                    let c = self.coins.remove(i);
+                    self.explode_bomb(&c);
+                }
+                CoinStep::Bank(v) => {
+                    banked += v;
+                    self.coins.remove(i);
+                }
+            }
+        }
+        banked
+    }
+
+    /// The pearl list (`+0xec`, after the coins); the value banked.
+    fn update_pearls(&mut self) -> i32 {
+        let mut banked = 0;
+        let long_rest = self.tutorial;
+        self.pearls.retain_mut(|c| match c.update(long_rest) {
+            CoinStep::Keep => true,
+            CoinStep::Remove => false,
+            CoinStep::Bank(v) => {
+                banked += v;
+                false
+            }
+            CoinStep::Explode => false,
+        });
+        banked
+    }
+
+    /// Blip's reticle (pet-blip.md, board draw `0x0053ffaa`): while the
+    /// countdown is 1..225 the alien will appear at y 280. The original
+    /// does this in its draw; the sim applies it once per tick.
+    fn blip_reticle(&mut self) {
+        if (1..=225).contains(&self.wave_countdown)
+            && self.tank != 5
+            && self
+                .fish_pets
+                .iter()
+                .any(|f| f.kind == crate::fish::FishKind::Blip)
+        {
+            self.wave_a.1 = 280;
+            if self.wave_kind == 11 {
+                self.wave_b.1 = 280;
+            }
+            if self.wave_countdown == 225 {
+                self.play(0x13c, Sound::Sonar);
+            }
+        }
+    }
+
+    /// No fish left → pause and raise the tutorial's second-chance dialog,
+    /// or game over. (Coins still on the board are banked first in the
+    /// original via `0x0053c2d0`; that only matters once coin values
+    /// on-screen are tracked separately.) remaster: C40, every fish kind
+    /// counts (`has_fish`), and the board checks at the end of its update.
+    /// TODO(spec): other fish kinds and pets count as fish (`0x005392a0`).
+    fn check_last_fish(&mut self) {
+        let none = if self.rules.remaster {
+            self.no_fish()
+        } else {
+            self.guppies.is_empty()
+                && self.carnivores.is_empty()
+                && self.starcatchers.is_empty()
+                && self.breeders.is_empty()
+                && self.ultravores.is_empty()
+        };
+        if none && self.dialog.is_none() {
+            self.paused = true;
+            self.dialog = Some(if self.tutorial {
+                Dialog::LastFishDied
+            } else {
+                Dialog::GameOver
+            });
+        }
+    }
+
+    /// Meryl's notes (`+0xe8`, `Coin::Update` kind 16): rise 1 px a tick;
+    /// gone after 100 ticks or above y 50.
+    fn update_notes(&mut self) {
+        self.notes.retain_mut(|n| {
+            n.floor_time += 1;
+            if n.floor_time > 100 || n.y < 50.0 {
+                return false;
+            }
+            n.y -= 1.0;
+            n.widget_y = n.y as i32;
+            true
+        });
     }
 
     /// One logic tick (28 ms).
@@ -2963,7 +4522,13 @@ impl Board {
             self.food_lockout -= 1;
         }
         if self.paused {
-            self.tick += 1;
+            // remaster: C40, `update_board` stops (no tick) once the game
+            // is over.
+            let over = self.rules.remaster
+                && matches!(self.dialog, Some(Dialog::GameOver | Dialog::LastFishDied));
+            if !over {
+                self.tick += 1;
+            }
             return;
         }
         if self.tank == 5 {
@@ -2974,9 +4539,15 @@ impl Board {
             self.update_virtual();
             return;
         }
+        // remaster: C03, the remaster's `update_board` order.
+        if self.rules.remaster {
+            self.update_remaster();
+            return;
+        }
         // Kind 7 transition roar is played inline (same tick as flip),
         // in the alien update loop when `became_normal` fires.
         self.level_ticks += 1;
+        self.auto_feed();
         // Level-tick-150 line (`Board::Update` @ `0x0054913b`, Adventure).
         if self.level_ticks == 150 {
             match (self.tank, self.level) {
@@ -3018,44 +4589,10 @@ impl Board {
         }
         // After the ambient check: `+0x2c4`, then the wave countdown.
         self.update_waves();
-        // Blip's reticle (pet-blip.md, board draw `0x0053ffaa`): while the
-        // countdown is 1..225 the alien will appear at y 280. The original
-        // does this in its draw; the sim applies it once per tick.
-        if (1..=225).contains(&self.wave_countdown)
-            && self.tank != 5
-            && self
-                .fish_pets
-                .iter()
-                .any(|f| f.kind == crate::fish::FishKind::Blip)
-        {
-            self.wave_a.1 = 280;
-            if self.wave_kind == 11 {
-                self.wave_b.1 = 280;
-            }
-            if self.wave_countdown == 225 {
-                self.play(0x13c, Sound::Sonar);
-            }
-        }
+        self.blip_reticle();
         // Board::Update (`0x00548e29`, right after the waves and before the
-        // objects update): no fish left → pause and raise the
-        // tutorial's second-chance dialog, or game over. (Coins still on the
-        // board are banked first in the original via `0x0053c2d0`; that only
-        // matters once coin values on-screen are tracked separately.)
-        // TODO(spec): other fish kinds and pets count as fish (`0x005392a0`).
-        if self.guppies.is_empty()
-            && self.carnivores.is_empty()
-            && self.starcatchers.is_empty()
-            && self.breeders.is_empty()
-            && self.ultravores.is_empty()
-            && self.dialog.is_none()
-        {
-            self.paused = true;
-            self.dialog = Some(if self.tutorial {
-                Dialog::LastFishDied
-            } else {
-                Dialog::GameOver
-            });
-        }
+        // objects update).
+        self.check_last_fish();
         // A dialog raised by Board::Update pauses the board before the
         // objects run this tick (they're separate widgets updated after).
         if self.paused {
@@ -3073,86 +4610,14 @@ impl Board {
             }
         }
         // Dead fish come right after shadows (cosmetic, no RNG).
-        // A corpse Angie revived (`DeadFish::Update` `0x004f64e0`): HEAL,
-        // remove it, and re-create the fish, which updates this tick.
-        let mut revived = Vec::new();
-        self.dead_fish.retain_mut(|d| {
-            let keep = d.update();
-            if !keep && d.revive_due() {
-                revived.push((d.widget_x, d.widget_y, d.kind, d.facing_right));
-            }
-            keep
-        });
-        let mut reborn = Vec::new();
-        for (x, y, kind, right) in revived {
-            self.play(0x125, Sound::Heal);
-            if (0..=4).contains(&kind) {
-                // `0x00546fc0`: `Fish::Init` (6 draws), the stage and facing,
-                // then its shadow (1 draw).
-                let mut f = Fish::new(x, y, &mut self.rng);
-                f.stage = kind;
-                f.vx = if right { 1.0 } else { -1.0 };
-                f.facing = f.vx;
-                f.announces = self.tutorial;
-                self.guppies.push(f);
-                self.rng.next_range(5);
-                reborn.push(self.guppies.len() - 1);
-            } else if kind == 6 {
-                // An Ultravore (remaster `_revive_fish`, tank4.md §3.4):
-                // the ctor (8 draws), vx ±1 by facing; + its shadow.
-                let mut f = Fish::new_ultravore(x, y, &mut self.rng);
-                f.vx = if right { 1.0 } else { -1.0 };
-                f.facing = f.vx;
-                self.ultravores.push(f);
-                self.rng.next_range(5);
-            } else if (10..=12).contains(&kind) {
-                // A Breeder of stage kind − 10 (tank4.md §2.5): fresh ctor
-                // (6 draws), no vx change; + its shadow.
-                let mut f = Fish::new_breeder(x, y, &mut self.rng);
-                f.stage = kind - 10;
-                self.breeders.push(f);
-                self.rng.next_range(5);
-            }
-            // TODO(spec): other fish kinds (not on tank 1).
-            // remaster: revived Ultravores/Breeders update in this tick's
-            // normal pass (their lists run after the revival).
-        }
-        self.revived = reborn;
-        // Meryl's notes (`+0xe8`, `Coin::Update` kind 16): rise 1 px a
-        // tick; gone after 100 ticks or above y 50.
-        self.notes.retain_mut(|n| {
-            n.floor_time += 1;
-            if n.floor_time > 100 || n.y < 50.0 {
-                return false;
-            }
-            n.y -= 1.0;
-            n.widget_y = n.y as i32;
-            true
-        });
+        self.revived = self.update_dead_fish();
+        self.update_notes();
         self.update_dead_aliens();
         // Warps sit between the coin sub-list and food in z-order.
         self.warps.retain_mut(Warp::update);
         self.update_starcatchers();
         self.update_guppycrunchers();
-        let mut potion_money = 0;
-        let mut i = 0;
-        while i < self.foods.len() {
-            match self.foods[i].update() {
-                FoodStep::Keep => i += 1,
-                FoodStep::Remove => {
-                    self.foods.remove(i);
-                }
-                FoodStep::Bank => {
-                    potion_money += 1;
-                    self.foods.remove(i);
-                }
-                FoodStep::Explode => {
-                    let f = self.foods.remove(i);
-                    self.star_explosion(f.widget_x, f.widget_y);
-                }
-            }
-        }
-        self.money = (self.money + potion_money).min(9_999_999);
+        self.update_foods();
         let env = FishEnv {
             paused: self.paused,
             // `0x004da780`: the alien lists only. Missiles still flying after
@@ -3195,6 +4660,7 @@ impl Board {
                 .map(|f| (f.widget_x, f.widget_y)),
             fed: false,
             babies: &mut Vec::new(),
+            remaster: self.rules.remaster,
         };
         // Guppies Angie revived this tick sit at the end of the widget
         // list: they update after the pets (with the newborns).
@@ -3255,6 +4721,7 @@ impl Board {
                 lure: None,
                 fed: false,
                 babies: &mut Vec::new(),
+                remaster: self.rules.remaster,
             };
             for f in &mut self.beetlemunchers {
                 f.update(env, &mut beetle_world);
@@ -3308,6 +4775,7 @@ impl Board {
                 lure,
                 fed: false,
                 babies: &mut babies,
+                remaster: self.rules.remaster,
             };
             for f in &mut self.ultravores {
                 f.update(env, &mut w);
@@ -3375,139 +4843,9 @@ impl Board {
         // Aliens (`+0xb8`, pass 1).
         let mut i = 0;
         while i < self.aliens.len() {
-            let mut out = AlienOut::default();
-            // Wadsworth's shelter hides small and medium guppies from every
-            // alien (`0x00500ff0`). Indices stay those of the full list.
-            // Guppies only: not Breeders (tank4.md §5).
-            let sheltered = |f: &Fish| {
-                self.shelter.is_some() && f.kind == crate::fish::FishKind::Guppy && f.stage < 2
-            };
-            // Starcatchers are prey too (types 5..10,
-            // alien-sylvester.md#31-nearest-prey-0x004e8b60); the alien only
-            // reads a prey's widget position, so they go in as stand-ins.
-            let stand_ins: Vec<Fish> = self
-                .starcatchers
-                .iter()
-                .map(|s| {
-                    let mut f = Fish::new(s.widget_x, s.widget_y, &mut MtRand::new(0));
-                    (f.widget_x, f.widget_y, f.stage) = (s.widget_x, s.widget_y, 5);
-                    f
-                })
-                .collect();
-            let prey: Vec<&Fish> = self
-                .guppies
-                .iter()
-                .chain(&self.carnivores)
-                .chain(&self.beetlemunchers)
-                .chain(&stand_ins)
-                .chain(&self.ultravores)
-                .chain(&self.breeders)
-                .collect();
-            let prey_mask: Vec<bool> = prey.iter().map(|f| sheltered(f)).collect();
-            // Replay-only: the original's address-order tie break
-            // (`ArtifactPlan::eat_choice`); `None` in play.
-            let prefer = self.artifacts.eat_choice;
-            let foods: Vec<crate::alien::FoodView> = self
-                .foods
-                .iter()
-                .map(|f| crate::alien::FoodView {
-                    widget_x: f.widget_x,
-                    widget_y: f.widget_y,
-                    delay: f.delay,
-                    kind: f.kind,
-                    level: f.level,
-                })
-                .collect();
-            self.aliens[i].update_with_food(
-                &prey,
-                &prey_mask,
-                prefer,
-                &foods,
-                &mut self.rng,
-                &mut out,
-            );
-            // Kind 7 inv→normal: clear the "Stop shooting!" message
-            // and play the transition roar.  The original's PlaySample
-            // fires inside Alien::Update, so the sound lands on the
-            // same tick as the flip (not deferred).
-            if out.became_normal {
-                self.message.timer = 0;
-                self.play(0x135, Sound::Roar3);
+            if self.update_alien_at(i) {
+                i += 1;
             }
-            if let Some(points) = out.volley {
-                let fired = if self.aliens[i].kind == 6 {
-                    self.fire_volley_k1(i, points)
-                } else {
-                    self.fire_volley(i, points)
-                };
-                self.aliens[i].finish_volley(fired, &mut self.rng);
-                out.died = self.aliens[i].health <= 0.0;
-            }
-            if let Some(fi) = out.ate_food {
-                // Gus ate a pellet: a star potion explodes first, then the
-                // slurp, then the pellet is removed (alien-kind4.md#32).
-                if self.foods[fi].level == 3 {
-                    self.play(0x11d, Sound::Explode);
-                    let (ix, iy) = (self.aliens[i].widget_x, self.aliens[i].widget_y);
-                    let n = self.rng.next_range(3) + 1;
-                    for _ in 0..n {
-                        let k = self.rng.next_range(3) as i32 + 3;
-                        let y = self.rng.next_range(40) as i32 + 10 + iy;
-                        let x = self.rng.next_range(40) as i32 + 10 + ix;
-                        self.add_effect_shot(x, y, k);
-                        let k = self.rng.next_range(3) as i32 + 3;
-                        let y = self.rng.next_range(20) as i32 + 20 + iy;
-                        let x = self.rng.next_range(20) as i32 + 20 + ix;
-                        self.add_effect_shot(x, y, k);
-                    }
-                }
-                if self.sample_ready(0x138, 3) {
-                    let s = Sound::slurp(self.rng.next_range(5));
-                    self.sounds.push(s.into());
-                }
-                self.foods.remove(fi);
-            }
-            if let Some(g) = out.ate {
-                let (ng, nc, nb) = (
-                    self.guppies.len(),
-                    self.carnivores.len(),
-                    self.beetlemunchers.len(),
-                );
-                let (ns, nu) = (stand_ins.len(), self.ultravores.len());
-                let victim = if g < ng {
-                    self.guppies.remove(g)
-                } else if g < ng + nc {
-                    let c = self.carnivores.remove(g - ng);
-                    self.carnivore_died();
-                    c
-                } else if g < ng + nc + nb {
-                    self.beetlemunchers.remove(g - ng - nc)
-                } else if g < ng + nc + nb + ns {
-                    // A Starcatcher eaten (slot 75 → remove(true): no
-                    // corpse; messages only if it was starving).
-                    let k = g - ng - nc - nb;
-                    let s = self.starcatchers.remove(k);
-                    if s.hunger <= 0 && (self.tank, self.level) == (2, 2) {
-                        self.starcatcher_died_messages();
-                    }
-                    stand_ins[k].clone()
-                } else if g < ng + nc + nb + ns + nu {
-                    self.ultravores.remove(g - ng - nc - nb - ns)
-                } else {
-                    self.breeders.remove(g - ng - nc - nb - ns - nu)
-                };
-                self.eat_gore(victim.widget_x, victim.widget_y);
-            }
-            if out.died {
-                // A corpse made during the object pass joins the end of the
-                // update list and updates this tick (`tank1-4_full_01`: life
-                // 124 on the kill tick when Itchy's stab finished the alien).
-                let n = self.dead_aliens.len();
-                self.kill_alien(i);
-                self.update_dead_aliens_from(n);
-                continue;
-            }
-            i += 1;
         }
         self.update_bilateruses();
         // Pets (`+0xb0`) update after aliens and before coins (z-order).
@@ -3534,236 +4872,9 @@ impl Board {
             if self.paused {
                 break;
             }
-            // Zorf's hungry check (`0x004e5b8e`): guppies, then breeders,
-            // with hunger below 300.
-            let hungry = self
-                .guppies
-                .iter()
-                .chain(&self.breeders)
-                .any(|g| g.hunger < 300);
-            let heads: Vec<(i32, i32)> = self.bilaterus.iter().filter_map(|b| b.head()).collect();
-            let hidden = self
-                .shop
-                .position
-                .iter()
-                .zip(&self.shop.revealed)
-                .any(|(p, &r)| p.is_some() && !r);
-            let balled: Vec<usize> = self.missiles.iter().filter_map(|m| m.target).collect();
-            let missile_views: Vec<crate::itchy::MissileView> = self
-                .missiles
-                .iter()
-                .enumerate()
-                .map(|(k, m)| crate::itchy::MissileView {
-                    index: k,
-                    kind: m.kind,
-                    launch: m.launch,
-                    shot: m.shot_progress >= 1,
-                    widget_x: m.widget_x,
-                    widget_y: m.widget_y,
-                    target: if m.kind == 0 {
-                        self.missile_target(m.id).map(|t| self.target_pos(t))
-                    } else {
-                        None
-                    },
-                })
-                .collect();
-            let ctx = crate::itchy::PetCtx {
-                aliens: &self.aliens,
-                hungry,
-                guppies: &self.guppies,
-                coins: &self.coins,
-                foods: &self.foods,
-                reveal_due: hidden && self.level_ticks > 200,
-                corpses: &self.dead_fish,
-                brinkley: self
-                    .fish_pets
-                    .iter()
-                    .any(|f| f.kind == crate::fish::FishKind::Brinkley),
-                balled: &balled,
-                missiles: &missile_views,
-                heads: &heads,
-            };
-            // The gate publishes the position from before his move.
-            let (pre_wx, pre_wy) = (self.fish_pets[i].widget_x, self.fish_pets[i].widget_y);
-            let out = self.fish_pets[i].update_fish_pet(ctx, &mut self.rng);
-            if out.revert {
-                // Slot 73 with 19: Presto is added at the end of `+0xb4`
-                // (he updates later in this pass) and this pet is removed.
-                self.presto_revert(i);
-                continue;
+            if self.update_fish_pet_at(i, &mut born) {
+                i += 1;
             }
-            if let Some((x, y, motion)) = out.food {
-                // Food made in the object pass updates in it (board.md).
-                let mut f = crate::food::Food::new_thrown(x, y, motion, &mut self.rng);
-                f.update();
-                self.foods.push(f);
-            }
-            match out.shelter {
-                Some(true) => self.shelter = Some((pre_wx, pre_wy)),
-                Some(false) => {
-                    // Release: two bubbles (global stream, not modelled).
-                    self.shelter = None;
-                }
-                None => {}
-            }
-            if let Some(on) = out.song {
-                self.song = on;
-                if on {
-                    let (wx, wy) = (self.fish_pets[i].widget_x, self.fish_pets[i].widget_y);
-                    self.notes.push(Coin::new(wx + 15, wy - 5, 16));
-                    self.play(0x137, Sound::Sing);
-                }
-            }
-            if let Some(a) = out.stabbed {
-                crate::itchy::stab(&mut self.aliens[a]);
-                // `0x00538340(11)`: PUNCH, throttled to one per 11 ticks.
-                self.play_throttled(0x130, 11, Sound::Punch);
-            }
-            if let Some((x, y)) = out.coin {
-                // Coins come after `+0xb4` in z-order: it updates this tick.
-                self.coins.push(Coin::new(x, y, crate::coin::kind::GOLD));
-            }
-            if let Some(a) = out.bite {
-                // Gash (`0x004fb5b0`): 3 HP (0.5 for kinds 4/5), PUNCH gap
-                // 9; at 0 the alien dies on the spot.
-                let dmg = if matches!(self.aliens[a].kind, 4 | 5) {
-                    0.5
-                } else {
-                    3.0
-                };
-                self.aliens[a].health -= dmg;
-                if self.aliens[a].health <= 0.0 {
-                    let n = self.dead_aliens.len();
-                    self.kill_alien(a);
-                    self.update_dead_aliens_from(n);
-                }
-                self.play_throttled(0x130, 9, Sound::Punch);
-            }
-            if let Some(k) = out.bite_head {
-                // Gash bites a Bilaterus's leading head (tank4.md §4.5):
-                // 3 HP, PUNCH gap 9.
-                let mut bo = crate::bilaterus::BilOut::default();
-                self.bilaterus[k].bite(&mut bo);
-                self.bilaterus_out(k, bo);
-                self.play_throttled(0x130, 9, Sound::Punch);
-            }
-            if let Some(g) = out.swallow {
-                // Gash swallows a guppy: removed, no corpse; the chomp
-                // sound draws `r % 3` unless throttled.
-                self.guppies.remove(g);
-                if self.sample_ready(0x113, 3) {
-                    let s = if self.rng.next_range(3) == 0 {
-                        Sound::Chomp2
-                    } else {
-                        Sound::Chomp
-                    };
-                    self.sounds.push(s.into());
-                }
-            }
-            if let Some(c) = out.revive
-                && self.dead_fish[c].turn == 100
-            {
-                // Angie (`0x004d5630`): the countdown starts.
-                self.dead_fish[c].turn = 10;
-            }
-            if out.reveal_shop {
-                // Blip (`0x004f7b01`): SONAR, then every slot revealed.
-                self.play(0x13c, Sound::Sonar);
-                for slot in Slot::ALL {
-                    self.shop.reveal(slot, true);
-                }
-            }
-            if let Some((ci, y)) = out.toss_coin {
-                // Nimbus: the coin is replaced by its rising kind.
-                let c = self.coins.remove(ci);
-                let kind = if c.kind <= 7 { c.kind + 7 } else { c.kind };
-                self.coins.push(Coin::new(c.widget_x, y, kind));
-            }
-            if let Some((fi, y)) = out.toss_food {
-                // Nimbus: the pellet is removed and dropped again, tossed
-                // (the normal drop path: limit check, 1 draw, DROPFOOD).
-                let f = self.foods.remove(fi);
-                self.add_tossed_food(f.widget_x, y, f.level);
-            }
-            if out.charged {
-                self.play(0x11a, Sound::Eel2);
-            }
-            if let Some(fi) = out.eat {
-                // Brinkley (`0x004fe740`, pet-brinkley.md#eat): slurp (one
-                // draw unless throttled), the pellet goes, every 3rd is a
-                // rising coin. Coins come after `+0xb4`: it updates this tick.
-                if self.sample_ready(0x138, 3) {
-                    let s = Sound::slurp(self.rng.next_range(5));
-                    self.sounds.push(s.into());
-                }
-                self.foods.remove(fi);
-                if let Some((x, y, kind)) = self.fish_pets[i].brinkley_ate(pre_wx, pre_wy) {
-                    self.coins.push(Coin::new(x, y, kind));
-                }
-            }
-            if let Some((x, y)) = out.potion {
-                // Straight onto `+0xac` (no AddFood limit or sound). Made in
-                // the object pass, it joins the end of the widget list and
-                // updates this tick (`nostradamus_01`).
-                let mut f = crate::food::Food::new_potion(x, y, &mut self.rng);
-                f.update();
-                self.foods.push(f);
-            }
-            if let Some((mi, from)) = out.shoot_missile {
-                // Stanley's shot (`0x004e55d0`): the cooldown from a global
-                // `% 100`, GROW, and the missile's shoot-down timeline: from
-                // his widget centre-top, 1 tick per 16 px.
-                let r = self.global_rng.next_range(100);
-                self.fish_pets[i].timer_23c = if r < 10 {
-                    30
-                } else if r < 60 {
-                    60
-                } else {
-                    90
-                };
-                self.play(0x122, Sound::Grow);
-                let m = &mut self.missiles[mi];
-                let dx = from.0 - (m.widget_x + 40);
-                let dy = from.1 - (m.widget_y + 40);
-                let d2 = dx * dx + dy * dy;
-                m.shot_from = from;
-                m.shot_progress = 1;
-                m.shot_duration = ((d2 as f32).sqrt() * 0.0625) as i32;
-            }
-            if let Some((x, y, t)) = out.ball {
-                // `0x00544130`: onto `+0xdc` (after `+0xb4` in z-order, so it
-                // updates this tick), the alien's `+0x98` set; GROW gap 3.
-                self.missiles.push(crate::missile::Missile::new_ball(
-                    x,
-                    y,
-                    t,
-                    &mut self.global_rng,
-                ));
-                self.play(0x122, Sound::Grow);
-            }
-            if let Some((px, py)) = out.fist {
-                self.glove_hits(i, px, py);
-            }
-            if let Some((x, y)) = out.bomb {
-                self.coins.push(Coin::new(x, y, crate::coin::kind::BOMB));
-                self.play(0x143, Sound::Unleash);
-            }
-            if self.fish_pets[i].is_prego() {
-                // Slot 81, id 3: the newborn (`AddGuppyAt`, pet-prego.md),
-                // then the birth sound (`0x005382c0`: BABY by default).
-                if let Some((x, y)) = out.birth {
-                    self.add_guppy_at(x, y);
-                    match self.prego_sound {
-                        PregoSound::Baby => self.play(0x108, Sound::Baby),
-                        PregoSound::Fart => self.play(0x120, Sound::Fart),
-                        PregoSound::Fart2 => self.play(0x121, Sound::Fart2),
-                    }
-                    born.push(self.guppies.len() - 1);
-                }
-                let n = self.guppies.len();
-                self.fish_pets[i].finish_prego(out.birth.is_some(), n);
-            }
-            i += 1;
         }
         self.update_missiles();
         // Revived guppies are the last ones before this tick's births.
@@ -3775,60 +4886,12 @@ impl Board {
             self.update_newborns(&late);
         }
         self.shots.retain_mut(Shot::update);
-        let mut banked = 0;
-        let long_rest = self.tutorial;
-        let seymour = self
-            .fish_pets
-            .iter()
-            .any(|f| f.kind == crate::fish::FishKind::Seymour);
-        // Coins in list order; a bomb (kind 0x11) can kill a fish and
-        // explode inside its update (pet-shrapnel.md#coinupdate-0x004f5050-kind-0x11-normal-game).
-        let mut i = 0;
-        while i < self.coins.len() {
-            let step = self.coins[i].update_with(long_rest, seymour);
-            match step {
-                CoinStep::Keep => {
-                    let c = &self.coins[i];
-                    if c.kind == crate::coin::kind::BOMB
-                        && !c.collected
-                        && c.age >= 31
-                        && let Some(victim) = self.bomb_victim(c.x + 36.0, c.y + 36.0)
-                    {
-                        self.bomb_kill(victim);
-                        let c = self.coins.remove(i);
-                        self.explode_bomb(&c);
-                        let s = self.rng.next_range(3) as i32 + 3;
-                        self.add_effect_shot(c.x as i32, c.y as i32, s);
-                        continue;
-                    }
-                    i += 1;
-                }
-                CoinStep::Remove => {
-                    self.coins.remove(i);
-                }
-                CoinStep::Explode => {
-                    let c = self.coins.remove(i);
-                    self.explode_bomb(&c);
-                }
-                CoinStep::Bank(v) => {
-                    banked += v;
-                    self.coins.remove(i);
-                }
-            }
-        }
+        let mut banked = self.update_coins();
         self.guppies.retain(|f| !f.dead);
         self.carnivores.retain(|f| !f.dead);
         self.ultravores.retain(|f| !f.dead);
         self.breeders.retain(|f| !f.dead);
-        self.pearls.retain_mut(|c| match c.update(long_rest) {
-            CoinStep::Keep => true,
-            CoinStep::Remove => false,
-            CoinStep::Bank(v) => {
-                banked += v;
-                false
-            }
-            CoinStep::Explode => false,
-        });
+        banked += self.update_pearls();
         // `0x0053c1e0`: add money, capped at 9,999,999.
         self.money = (self.money + banked).min(9_999_999);
         // The message widget updates after the board and its objects (it
@@ -3849,6 +4912,78 @@ mod tests {
         b.tutorial = true;
         b.add_random_guppy();
         b
+    }
+
+    /// A tank with $200, one full guppy far from (300, 100), and `cap` pellets
+    /// allowed; the button pressed at (300, 100) and held for 100 ticks, then
+    /// released for 40. Returns the auto-drops as (level tick, delay after
+    /// that tick's update), the pellets dropped in all, and the money.
+    fn hold_to_feed(cap: i32) -> (Vec<(i32, i32)>, usize, i32) {
+        let mut b = Board::new(MtRand::new(1), MtRand::new(2));
+        b.money = 200;
+        b.max_food = cap;
+        b.add_random_guppy();
+        let g = &mut b.guppies[0];
+        g.hunger = 5000;
+        (g.x, g.y, g.widget_x, g.widget_y) = (60.0, 300.0, 60, 300);
+        b.step(&[Input::Click { x: 300, y: 100 }]);
+        assert_eq!(b.foods.len(), 1, "the press drops one");
+        let mut drops = Vec::new();
+        for _ in 0..100 {
+            let n = b.foods.len();
+            b.step(&[Input::Hold { x: 300, y: 100 }]);
+            if b.foods.len() > n {
+                drops.push((b.level_ticks, b.foods.last().unwrap().delay));
+            }
+        }
+        let total = b.foods.len();
+        b.step(&[Input::HoldEnd]);
+        for _ in 0..40 {
+            b.step(&[]);
+        }
+        assert_eq!(b.foods.len(), total, "nothing after the release");
+        (drops, total, b.money)
+    }
+
+    /// T0530-T0533 (the remaster's expected drop ticks, edible delays and
+    /// cost; `docs/remaster-port/story-and-autofeed.md` §2).
+    #[test]
+    fn holding_the_button_auto_feeds_at_the_remasters_rate() {
+        assert_eq!(hold_to_feed(1), (vec![], 1, 195));
+        assert_eq!(hold_to_feed(3), (vec![(13, 19), (26, 19)], 3, 185));
+        let six: Vec<_> = (1..=5).map(|k| (10 * k, 19)).collect();
+        assert_eq!(hold_to_feed(6), (six, 6, 170));
+        let nine: Vec<_> = (2..=10).map(|k| (6 * k, 19)).collect();
+        assert_eq!(hold_to_feed(10), (nine, 10, 150));
+    }
+
+    /// T0534: held outside the tank, or with no money, nothing drops.
+    #[test]
+    fn auto_feed_needs_the_tank_and_money() {
+        let mut b = Board::new(MtRand::new(1), MtRand::new(2));
+        b.money = 200;
+        b.max_food = 5;
+        b.add_random_guppy();
+        b.guppies[0].hunger = 5000;
+        (b.guppies[0].widget_x, b.guppies[0].widget_y) = (60, 300);
+        b.step(&[Input::Click { x: 300, y: 100 }]);
+        for _ in 0..60 {
+            b.step(&[Input::Hold { x: 5, y: 5 }]);
+        }
+        assert_eq!(b.foods.len(), 1);
+        b.money = 3;
+        for _ in 0..60 {
+            b.step(&[Input::Hold { x: 300, y: 100 }]);
+        }
+        assert_eq!((b.foods.len(), b.money), (1, 3));
+        // A press that a coin or a shot takes doesn't arm it; replays that
+        // never send `Hold` never auto-feed.
+        b.money = 200;
+        b.step(&[Input::HoldEnd]);
+        for _ in 0..60 {
+            b.step(&[Input::Hold { x: 300, y: 100 }]);
+        }
+        assert_eq!(b.foods.len(), 1);
     }
 
     #[test]

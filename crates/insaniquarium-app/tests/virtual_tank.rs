@@ -1,7 +1,8 @@
 //! CPU rendering of the Virtual Tank's screens from the game data (skipped
 //! without it): the tank, the store with the shopkeeper speaking, a
-//! purchase dialog, the tank with bought fish and the feed bar, and the
-//! fish screen. Set `VT_RENDER_OUT=<dir>` to also write the frames there.
+//! purchase dialog, the "Name Your Fish" dialog, the tank with bought fish
+//! and the feed bar, the fish screen with Rename, the pets screen and Tank
+//! Setup. Set `VT_RENDER_OUT=<dir>` to also write the frames there.
 
 use insaniquarium_app::assets::GameImages;
 use insaniquarium_app::menus::{Layer, MenuArt};
@@ -118,7 +119,11 @@ fn renders_the_virtual_tank_screens() {
         .unwrap();
     }
 
-    let mut game = Game::menu(Profile::default());
+    let mut profile = Profile::default();
+    for id in [0, 2, 3, 4, 19] {
+        profile.pets[id] = true;
+    }
+    let mut game = Game::menu(profile);
     game.profile.shells = 200_000;
     game.virtual_tank = VirtualTank::new(12_345);
     game.open_virtual(MtRand::new(7), DAY);
@@ -140,13 +145,17 @@ fn renders_the_virtual_tank_screens() {
     for s in 0..8 {
         game.step_virtual(&[VtInput::StoreBuy(s)], DAY);
         if s == 0 {
-            shot.save(&game, "04_confirm", None);
+            let chars: Vec<VtInput> = "Bubbles".chars().map(VtInput::Char).collect();
+            game.step_virtual(&chars, DAY);
+            let named = shot.save(&game, "04_name_your_fish", None);
+            assert!(named.texts.iter().any(|t| t.z == 100.0), "name dialog");
         }
         game.step_virtual(&[VtInput::DialogOk], DAY);
     }
     shot.save(&game, "05_store_sold", None);
     let bought = game.virtual_tank.fish.len();
     assert!(bought >= 5, "bought {bought} fish");
+    assert_eq!(game.virtual_tank.fish[0].name, "Bubbles");
 
     // Back in the tank: pellets, the feed bar's foods, time to eat.
     game.step_virtual(&[VtInput::StoreBack], DAY);
@@ -158,13 +167,29 @@ fn renders_the_virtual_tank_screens() {
                 x: 150 + t % 300,
                 y: 200,
             });
-            for o in game.virtual_tank.feed_options() {
+            for o in game.virtual_tank.feed_bar_options() {
                 inputs.push(VtInput::Feed(o));
             }
         }
         game.step_virtual(&inputs, DAY);
     }
+    // A fresh feed-bar food of each special kind, drawn as it enters.
+    let specials: Vec<VtInput> = game
+        .virtual_tank
+        .feed_bar_options()
+        .into_iter()
+        .filter(|&o| o > 0)
+        .map(VtInput::Feed)
+        .collect();
+    assert!(!specials.is_empty(), "the bought fish eat special foods");
+    game.step_virtual(&specials, DAY);
     let tank = shot.save(&game, "06_tank_fish", None);
+    assert!(
+        tank.cels
+            .iter()
+            .any(|c| c.sheet == "IMAGE_FOOD" && c.size == Some((17, 17))),
+        "feed-bar foods"
+    );
     assert!(has_cel(&tank, "IMAGE_MENUBAR"));
     assert!(has_cel(&tank, "IMAGE_PETBTNU"), "feed bar options");
 
@@ -177,6 +202,52 @@ fn renders_the_virtual_tank_screens() {
     shot.save(&game, "08_sell", None);
     game.step_virtual(&[VtInput::DialogOk], DAY);
     assert_eq!(game.virtual_tank.fish.len(), bought - 1);
+    game.step_virtual(&[VtInput::FishSelect(0), VtInput::FishRename], DAY);
+    shot.save(&game, "09_rename", None);
+    game.step_virtual(&[VtInput::Char('!'), VtInput::Enter], DAY);
+    assert_eq!(game.virtual_tank.fish[0].name, "Bubbles!");
+    game.step_virtual(&[VtInput::FishReturn], DAY);
+
+    // Pets: three in, back to the tank.
+    game.step_virtual(&[VtInput::Bar(VtButton::Pets)], DAY);
+    assert_eq!(view(&game), VtView::Pets);
+    shot.save(&game, "10_pets_empty", None);
+    let (cx, cy) = vt_scene::pet_slot_centre(2);
+    let Screen::Virtual(v) = &game.screen else {
+        unreachable!()
+    };
+    let click = vt_scene::button_at(v, &game.virtual_tank, cx, cy);
+    assert_eq!(click, Some(VtInput::PetToggle(2)));
+    let (ux, uy) = vt_scene::pet_slot_centre(1);
+    let none = vt_scene::button_at(v, &game.virtual_tank, ux, uy);
+    assert_eq!(none, None, "an unearned pet isn't clickable");
+    game.step_virtual(
+        &[
+            VtInput::PetToggle(0),
+            VtInput::PetToggle(2),
+            VtInput::PetToggle(3),
+        ],
+        DAY,
+    );
+    let pets = shot.save(&game, "11_pets_chosen", Some((cx, cy)));
+    assert!(has_cel(&pets, "IMAGE_SCL_ITCHY"));
+    game.step_virtual(&[VtInput::PetsReturn], DAY);
+    for _ in 0..50 {
+        game.step_virtual(&[], DAY);
+    }
+    let tank = shot.save(&game, "12_tank_pets", None);
+    assert!(has_cel(&tank, "IMAGE_STINKY"));
+
+    // Tank Setup, pointing at the first checkbox.
+    game.step_virtual(&[VtInput::Bar(VtButton::Tank)], DAY);
+    assert_eq!(view(&game), VtView::Setup);
+    let spot = vt_scene::setup_spot_at(400, 159);
+    game.step_virtual(&[VtInput::SetupHover(spot), VtInput::SetupCheck(0)], DAY);
+    let setup = shot.save(&game, "13_setup", Some((400, 159)));
+    assert!(has_cel(&setup, "IMAGE_UNCHECKED") && has_cel(&setup, "IMAGE_CHECKED"));
+    assert!(!game.virtual_tank.settings.show_names);
+    game.step_virtual(&[VtInput::SetupReturn], DAY);
+    assert_eq!(view(&game), VtView::Tank);
 
     // Same state, same frame.
     let a = render(&shot.frame(&game, None), &shot.sheets);

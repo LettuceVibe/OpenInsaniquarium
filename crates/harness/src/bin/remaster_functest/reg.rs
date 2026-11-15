@@ -1,0 +1,445 @@
+//! Registry, runner, comparison and report for `remaster_functest`.
+
+use insaniquarium_sim::board::Rules;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// Why a test has no Rust counterpart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(dead_code)]
+pub enum Skip {
+    /// Content or behaviour only the remaster has (tank 6, its own UI/layout system,
+    /// Vietnamese, its legacy TankCore sim, its cheats, ...).
+    RemasterOnly,
+    /// The remaster (and Deluxe) have it, our port does not implement it yet.
+    NotInPort,
+    /// Exercises a remaster-internal helper whose behaviour has no separate counterpart
+    /// here; the behaviour itself is checked by the tests named in the note.
+    NoEquivalent,
+    /// Lives in our Bevy app (insaniquarium-app), not the sim this runner drives.
+    AppLevel,
+    /// Godot engine / widget plumbing with no gameplay meaning.
+    GodotOnly,
+    /// Our port deliberately differs (documented deviation or bug fix); note says where.
+    Deviation,
+}
+
+impl Skip {
+    fn name(self) -> &'static str {
+        match self {
+            Skip::RemasterOnly => "remaster-only",
+            Skip::NotInPort => "not-in-port",
+            Skip::NoEquivalent => "no-equivalent",
+            Skip::AppLevel => "app-level",
+            Skip::GodotOnly => "godot-only",
+            Skip::Deviation => "deviation",
+        }
+    }
+}
+
+pub type TestFn = Box<dyn Fn() -> Value>;
+
+pub enum Entry {
+    /// Compare the whole observation.
+    Run(TestFn),
+    /// Compare only the keys (recursively, for objects) the Rust observation has; the
+    /// remaster fields left out have no counterpart. Reported as PASS-PART when they match.
+    Partial(TestFn),
+    Skip(Skip, String),
+}
+
+#[derive(Default)]
+pub struct Reg {
+    pub tests: BTreeMap<u32, Entry>,
+}
+
+#[allow(dead_code)]
+impl Reg {
+    fn put(&mut self, n: u32, e: Entry) {
+        assert!(
+            self.tests.insert(n, e).is_none(),
+            "T{n:04} registered twice"
+        );
+    }
+    /// Test `n` (the catalogue number, T0001 = 1): `f` returns the observation.
+    pub fn run(&mut self, n: u32, f: impl Fn() -> Value + 'static) {
+        self.put(n, Entry::Run(Box::new(f)));
+    }
+    pub fn partial(&mut self, n: u32, f: impl Fn() -> Value + 'static) {
+        self.put(n, Entry::Partial(Box::new(f)));
+    }
+    pub fn skip(&mut self, n: u32, why: Skip, note: &str) {
+        self.put(n, Entry::Skip(why, note.to_string()));
+    }
+    /// Skip every test in `a..=b` with the same reason.
+    pub fn skip_range(&mut self, a: u32, b: u32, why: Skip, note: &str) {
+        for n in a..=b {
+            self.skip(n, why, note);
+        }
+    }
+}
+
+/// Same rounding as the remaster harness (`snappedf(v, 0.0001)`).
+/// The rules every remaster test board plays by: the remaster's, with the
+/// original's gameplay bugs kept (`classic`), as the remaster keeps them.
+pub const RULES: Rules = Rules {
+    classic: true,
+    remaster: true,
+};
+
+pub fn snap(v: f64) -> f64 {
+    (v / 0.0001).round() * 0.0001
+}
+
+fn num_eq(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x == y;
+    }
+    let (x, y) = (
+        a.as_f64().unwrap_or(f64::NAN),
+        b.as_f64().unwrap_or(f64::NAN),
+    );
+    (x - y).abs() <= 1.5e-4 + 1e-6 * x.abs().max(y.abs())
+}
+
+/// Differences between `exp` (remaster) and `got` (rust): up to `max` "path: want X, got Y".
+fn diff(exp: &Value, got: &Value, partial: bool, path: &str, out: &mut Vec<String>, max: usize) {
+    if out.len() >= max {
+        return;
+    }
+    let show = |v: &Value| {
+        let s = v.to_string();
+        if s.len() > 120 {
+            format!(
+                "{}…",
+                &s[..s.char_indices().nth(117).map_or(s.len(), |c| c.0)]
+            )
+        } else {
+            s
+        }
+    };
+    match (exp, got) {
+        (Value::Number(a), Value::Number(b)) => {
+            if !num_eq(a, b) {
+                out.push(format!("{path}: want {a}, got {b}"));
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            // A partial test still has to produce *something* for an object it reports:
+            // an empty object against a filled one is a difference, not "no counterpart".
+            if partial && b.is_empty() && !a.is_empty() {
+                out.push(format!(
+                    "{}: want {}, got {{}}",
+                    if path.is_empty() { "value" } else { path },
+                    show(exp)
+                ));
+                return;
+            }
+            let keys: Vec<&String> = if partial {
+                b.keys().collect()
+            } else {
+                a.keys()
+                    .chain(b.keys().filter(|k| !a.contains_key(*k)))
+                    .collect()
+            };
+            for k in keys {
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                match (a.get(k), b.get(k)) {
+                    (Some(x), Some(y)) => diff(x, y, partial, &p, out, max),
+                    (Some(x), None) => out.push(format!("{p}: want {}, missing", show(x))),
+                    (None, Some(y)) => out.push(format!("{p}: not in remaster, got {}", show(y))),
+                    (None, None) => {}
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                out.push(format!(
+                    "{path}: want {} items, got {} ({} vs {})",
+                    a.len(),
+                    b.len(),
+                    show(exp),
+                    show(got)
+                ));
+                return;
+            }
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                diff(x, y, partial, &format!("{path}[{i}]"), out, max);
+            }
+        }
+        _ => {
+            if exp != got {
+                out.push(format!(
+                    "{}: want {}, got {}",
+                    if path.is_empty() { "value" } else { path },
+                    show(exp),
+                    show(got)
+                ));
+            }
+        }
+    }
+}
+
+/// Round floats like the remaster does, so recorded values are comparable.
+fn norm(v: Value) -> Value {
+    match v {
+        Value::Number(n) if n.is_f64() => serde_json::Number::from_f64(snap(n.as_f64().unwrap()))
+            .map_or(Value::Null, Value::Number),
+        Value::Array(a) => Value::Array(a.into_iter().map(norm).collect()),
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, v)| (k, norm(v)))
+                .collect::<Map<_, _>>(),
+        ),
+        x => x,
+    }
+}
+
+pub struct Res {
+    pub n: u32,
+    pub status: &'static str,
+    pub reason: String,
+    pub diffs: Vec<String>,
+    pub obs: Value,
+}
+
+pub fn run(r: &Reg, catalog: &[Value], only: &[u32], module: Option<&str>) -> Vec<Res> {
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut out = Vec::new();
+    for t in catalog {
+        let n: u32 = t["id"].as_str().unwrap()[1..].parse().unwrap();
+        if !only.is_empty() && !only.contains(&n) {
+            continue;
+        }
+        if let Some(m) = module
+            && !t["module"].as_str().unwrap_or("").starts_with(m)
+        {
+            continue;
+        }
+        let golden = t["golden"].as_bool().unwrap_or(true) && t["status"] == "PASS";
+        let res = match r.tests.get(&n) {
+            None => Res {
+                n,
+                status: "TODO",
+                reason: String::new(),
+                diffs: vec![],
+                obs: Value::Null,
+            },
+            Some(Entry::Skip(why, note)) => Res {
+                n,
+                status: "SKIP",
+                reason: format!("{}: {note}", why.name()),
+                diffs: vec![],
+                obs: Value::Null,
+            },
+            Some(Entry::Run(f)) | Some(Entry::Partial(f)) => {
+                let partial = matches!(r.tests.get(&n), Some(Entry::Partial(_)));
+                match catch_unwind(AssertUnwindSafe(f)) {
+                    Err(e) => {
+                        let msg = e
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        Res {
+                            n,
+                            status: "PANIC",
+                            reason: msg,
+                            diffs: vec![],
+                            obs: Value::Null,
+                        }
+                    }
+                    Ok(v) => {
+                        let v = norm(v);
+                        if !golden {
+                            Res {
+                                n,
+                                status: "NO-REF",
+                                reason: format!(
+                                    "remaster result not a reference ({})",
+                                    t["status"].as_str().unwrap_or("")
+                                ),
+                                diffs: vec![],
+                                obs: v,
+                            }
+                        } else {
+                            let mut d = Vec::new();
+                            diff(&t["expected"], &v, partial, "", &mut d, 8);
+                            let status = match (d.is_empty(), partial) {
+                                (true, false) => "PASS",
+                                (true, true) => "PASS-PART",
+                                (false, _) => "DIFF",
+                            };
+                            Res {
+                                n,
+                                status,
+                                reason: String::new(),
+                                diffs: d,
+                                obs: v,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        out.push(res);
+    }
+    let _ = std::panic::take_hook();
+    out
+}
+
+pub fn write_jsonl(path: &std::path::Path, res: &[Res]) {
+    let mut s = String::new();
+    for r in res {
+        let v = serde_json::json!({"n": r.n, "status": r.status, "reason": r.reason, "diffs": r.diffs, "obs": r.obs});
+        s.push_str(&v.to_string());
+        s.push('\n');
+    }
+    std::fs::write(path, s).expect("write results");
+}
+
+const ORDER: [&str; 7] = [
+    "PASS",
+    "PASS-PART",
+    "DIFF",
+    "PANIC",
+    "NO-REF",
+    "SKIP",
+    "TODO",
+];
+
+fn counts<'a>(res: impl Iterator<Item = &'a Res>) -> BTreeMap<&'static str, usize> {
+    let mut c = BTreeMap::new();
+    for r in res {
+        *c.entry(r.status).or_insert(0) += 1;
+    }
+    c
+}
+
+fn fmt_counts(c: &BTreeMap<&str, usize>) -> String {
+    ORDER
+        .iter()
+        .filter_map(|k| c.get(k).map(|v| format!("{v} {k}")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn summary(catalog: &[Value], res: &[Res], list: bool) -> String {
+    let mut s = String::new();
+    let by_n: BTreeMap<u32, &Value> = catalog
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap()[1..].parse().unwrap(), t))
+        .collect();
+    let _ = writeln!(
+        s,
+        "{} tests: {}",
+        res.len(),
+        fmt_counts(&counts(res.iter()))
+    );
+    for r in res {
+        let show = list || matches!(r.status, "DIFF" | "PANIC");
+        if show {
+            let title = by_n[&r.n]["title"].as_str().unwrap_or("");
+            let _ = writeln!(
+                s,
+                "  T{:04} {:9} {}",
+                r.n,
+                r.status,
+                title.chars().take(100).collect::<String>()
+            );
+            for d in &r.diffs {
+                let _ = writeln!(s, "        {d}");
+            }
+            if !r.reason.is_empty() && r.status != "SKIP" {
+                let _ = writeln!(s, "        {}", r.reason);
+            }
+        }
+    }
+    s
+}
+
+pub fn report(catalog: &[Value], res: &[Res]) -> String {
+    let by_n: BTreeMap<u32, &Value> = catalog
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap()[1..].parse().unwrap(), t))
+        .collect();
+    let mut s = String::new();
+    let _ = writeln!(s, "# Remaster tests run against OpenInsaniquarium (Rust)\n");
+    let _ = writeln!(
+        s,
+        "Generated by `cargo run -p harness --bin remaster_functest --release`. Each numbered test (see TESTS.md) is either ported (its observation compared with the remaster's recorded result) or skipped with a reason.\n"
+    );
+    let _ = writeln!(
+        s,
+        "**{} tests: {}.**\n",
+        res.len(),
+        fmt_counts(&counts(res.iter()))
+    );
+    let _ = writeln!(
+        s,
+        "Status: `PASS` same observation; `PASS-PART` same on the fields our port has; `DIFF` differs (first differences listed); `PANIC` the Rust test panicked; `NO-REF` ran, but the remaster result is not a reference value; `SKIP` no Rust counterpart (reason given); `TODO` not ported yet.\n"
+    );
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for r in res.iter().filter(|r| r.status == "SKIP") {
+        *reasons
+            .entry(r.reason.split(':').next().unwrap_or("").to_string())
+            .or_insert(0) += 1;
+    }
+    let _ = writeln!(
+        s,
+        "Skip reasons: {}.\n",
+        reasons
+            .iter()
+            .map(|(k, v)| format!("{v} {k}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let _ = writeln!(
+        s,
+        "## By area\n\n| Module | Tests | Result |\n|---|---|---|"
+    );
+    let mut mods: BTreeMap<&str, Vec<&Res>> = BTreeMap::new();
+    for r in res {
+        mods.entry(by_n[&r.n]["module"].as_str().unwrap_or(""))
+            .or_default()
+            .push(r);
+    }
+    for (m, rs) in &mods {
+        let _ = writeln!(
+            s,
+            "| {m} | {} | {} |",
+            rs.len(),
+            fmt_counts(&counts(rs.iter().copied()))
+        );
+    }
+    let _ = writeln!(s, "\n## Every test\n");
+    let mut area = String::new();
+    for r in res {
+        let t = by_n[&r.n];
+        let a = t["area"].as_str().unwrap_or("").to_string();
+        if a != area {
+            let _ = writeln!(s, "\n### {a}\n");
+            area = a;
+        }
+        let extra = match r.status {
+            "DIFF" => format!(" — {}", r.diffs.join("; ")),
+            "SKIP" | "PANIC" | "NO-REF" => format!(" — {}", r.reason),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            s,
+            "- **T{:04}** {} — {}{}",
+            r.n,
+            r.status,
+            t["title"].as_str().unwrap_or(""),
+            extra.replace('\n', " ")
+        );
+    }
+    s
+}

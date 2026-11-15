@@ -13,6 +13,8 @@ thiserror = "2"
 bevy = { workspace = true, features = ["default_app", "default_platform", "2d", "audio", "wav", "png"] }
 # PNG in/out for frame comparison (already in the tree via sexy-core).
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The remaster's `data/story.json` (story text, `story.rs`).
+serde_json = "1"
 
 # The local UTC offset for the Virtual Tank's day (`vt_save.rs`).
 [target.'cfg(unix)'.dependencies]
@@ -20,7 +22,6 @@ libc = "0.2"
 
 [dev-dependencies]
 harness.workspace = true
-serde_json = "1"
 
 [features]
 # Faster incremental dev builds: `cargo run --features dev`

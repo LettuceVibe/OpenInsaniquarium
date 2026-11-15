@@ -7,6 +7,9 @@ use crate::coin::Coin;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Starcatcher {
+    /// remaster: C03, the board's insertion number (`Board::stamp_new`;
+    /// 0 until stamped, always 0 under Deluxe rules).
+    pub seq: u64,
     /// `+0x158`, `+0x160`, `+0x168`, `+0x170`
     pub x: f64,
     pub y: f64,
@@ -39,6 +42,9 @@ pub struct Starcatcher {
     pub shadow_y: i32,
     /// Virtual Tank: the owning `VtFish` record's id (0 = none).
     pub vt_id: u32,
+    /// remaster: C25, the hunger at the start of the last update (the
+    /// remaster's `rprev`; `None` before the first remaster update).
+    pub hunger_prev: Option<i32>,
 }
 
 /// What a Starcatcher's update asks the board to do.
@@ -63,13 +69,24 @@ impl Starcatcher {
     /// then the ctor's 4 (y, divisor, hunger, mode); y is overwritten.
     pub fn bought(rng: &mut MtRand) -> Self {
         let x = rng.next_range(520) as i32 + 20;
-        let _ctor_y = rng.next_range(5);
+        let mut s = Starcatcher::new(x, rng);
+        (s.y, s.widget_y) = (65.0, 65);
+        s
+    }
+
+    /// The ctor alone (`Penta` init, the remaster's `_make_penta(x, false)`):
+    /// y on the floor (`r % 5 + 360`), then the divisor, hunger and swim
+    /// mode draws. Used for a level-start or revived Starcatcher
+    /// (starcatcher.md#re-creation). `static`.
+    pub fn new(x: i32, rng: &mut MtRand) -> Self {
+        let y = rng.next_range(5) as i32 + 360;
         let divisor = [2.7, 2.5, 2.6][rng.next_range(3) as usize];
         let hunger = rng.next_range(200) as i32 + 900;
         let mode = rng.next_range(10) as i32;
         Starcatcher {
+            seq: 0,
             x: f64::from(x),
-            y: 65.0,
+            y: f64::from(y),
             vx: 0.0,
             vy: 0.0,
             divisor,
@@ -85,9 +102,10 @@ impl Starcatcher {
             cel: 0,
             eats: 0,
             widget_x: x,
-            widget_y: 65,
+            widget_y: y,
             shadow_y: 410,
             vt_id: 0,
+            hunger_prev: None,
         }
     }
 
@@ -123,6 +141,54 @@ impl Starcatcher {
         } else {
             false
         };
+        self.swim_and_move(busy, rng, false);
+        out
+    }
+
+    /// remaster: the remaster's `update_penta` (C14, C25). Differences from
+    /// [`Self::update`]: the hunger flash is worked out from the previous
+    /// update's hunger (`crate::fish::hunger_flash`); a starving one dies
+    /// at hunger < 1 and its update stops there (no re-roll draw); the
+    /// animation runs the slow cycle below |vx| 1 and the fast one at or
+    /// above (C14). `static`.
+    pub fn update_remaster(
+        &mut self,
+        has_aliens: bool,
+        coins: &[Coin],
+        rng: &mut MtRand,
+    ) -> StarOut {
+        let mut out = StarOut::default();
+        crate::fish::hunger_flash(
+            &mut self.hunger_prev,
+            self.hunger,
+            &mut self.fade,
+            &mut self.fade_to_hungry,
+        );
+        if !has_aliens {
+            self.hunger = (self.hunger - 1).max(-1000);
+        }
+        if self.hunger < 1 {
+            out.died = true;
+            out.died_at = (self.x, self.y, self.vx);
+            return out;
+        }
+        let busy = if self.hunger < 900 {
+            // The flash is not touched by a meal here (it shows next update).
+            let flash = (self.fade, self.fade_to_hungry);
+            let busy = self.chase(coins, &mut out);
+            (self.fade, self.fade_to_hungry) = flash;
+            busy
+        } else {
+            false
+        };
+        self.swim_and_move(busy, rng, true);
+        out
+    }
+
+    /// The update after the behaviour step: swim mode, re-roll, clamps,
+    /// splash, edges, gravity, animation and the move. `remaster`: the
+    /// remaster's animation (C14).
+    fn swim_and_move(&mut self, busy: bool, rng: &mut MtRand, remaster: bool) {
         if !busy {
             match self.mode {
                 0 | 5 | 6 => self.target_vx = 0.0,
@@ -183,7 +249,19 @@ impl Starcatcher {
             self.vy += 0.4;
         }
         // Animation (`0x004d8f10`).
-        if self.vx >= 1.0 {
+        if remaster {
+            // remaster: C14, fast swim (|vx| ≥ 1) steps a 40-phase cycle
+            // by direction, cel = phase / 4; slower always steps +1 of 20,
+            // cel = phase / 2 (NT `update_penta`).
+            if self.vx >= 1.0 || self.vx <= -1.0 {
+                let d = if self.vx > 0.0 { 1 } else { -1 };
+                self.anim = (self.anim + d + 40) % 40;
+                self.cel = self.anim / 4;
+            } else {
+                self.anim = (self.anim + 1) % 20;
+                self.cel = self.anim / 2;
+            }
+        } else if self.vx >= 1.0 {
             self.anim = (self.anim + 1) % 20;
             self.cel = self.anim / 2;
         } else if self.vx <= -1.0 {
@@ -201,7 +279,6 @@ impl Starcatcher {
         self.y += self.vy / self.divisor;
         self.widget_x = self.x as i32;
         self.widget_y = self.y as i32;
-        out
     }
 
     /// Star chase (`0x004eff50`): steer x every 5th tick at the nearest

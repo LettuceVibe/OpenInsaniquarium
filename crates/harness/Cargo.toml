@@ -14,5 +14,22 @@ zstd = "0.13"
 insaniquarium-sim.workspace = true
 sexy-core.workspace = true
 
+# `remaster_functest` test modules, one per area (all on by default). Build one area alone
+# with `--no-default-features --features ft10` so a half-written module elsewhere
+# doesn't break the build.
+[features]
+default = ["ft00", "ft10", "ft20", "ft30", "ft40", "ft50", "ft70", "ft80", "ft82", "ft85", "ft90"]
+ft00 = []
+ft10 = []
+ft20 = []
+ft30 = []
+ft40 = []
+ft50 = []
+ft70 = []
+ft80 = []
+ft82 = []
+ft85 = []
+ft90 = []
+
 [lints]
 workspace = true

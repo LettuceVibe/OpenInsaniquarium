@@ -57,6 +57,20 @@ pub struct PetScreen {
     pub fade: i32,
     /// Dialog 0x14 "Select More Pets?" is open.
     pub confirm_open: bool,
+    /// remaster: C51 the remaster's pet screen (`ui/pet_select.gd`) rather
+    /// than Deluxe's; the fields below are used only then.
+    pub remaster: bool,
+    /// remaster: the chosen pets in the order picked.
+    pub order: Vec<i32>,
+    /// remaster: the pet under the mouse (−1 = none).
+    pub hover: i32,
+    /// remaster: Continue was pressed short of pets; the next press starts.
+    pub warned: bool,
+    /// remaster: the prompt's first line reads "You can take more pets!".
+    pub warn_line1: bool,
+    /// remaster: the second line reads "Click here again to start anyway."
+    /// (it keeps that text once set, as the remaster's label does).
+    pub warn_line2: bool,
 }
 
 impl PetScreen {
@@ -74,7 +88,52 @@ impl PetScreen {
             max: profile.pet_slots.min(owned_count).min(4),
             fade: 0,
             confirm_open: false,
+            remaster: false,
+            order: Vec::new(),
+            hover: -1,
+            warned: false,
+            warn_line1: false,
+            warn_line2: false,
         }
+    }
+
+    /// remaster: C51 the remaster's pet screen (`PetSelect._ready`): the
+    /// limit is the profile's pet limit (not capped by the pets owned), and
+    /// earlier picks (`profile.picks`) that aren't owned or exceed the limit
+    /// are dropped. The game clears the picks before opening it.
+    pub fn new_remaster(profile: &Profile) -> Self {
+        let mut s = PetScreen::new(profile);
+        s.remaster = true;
+        s.max = profile.adventure_pet_limit();
+        s.order = profile
+            .picks
+            .iter()
+            .copied()
+            .filter(|&id| (0..PET_COUNT as i32).contains(&id) && s.owned[id as usize])
+            .take(s.max.max(0) as usize)
+            .collect();
+        for &id in &s.order {
+            s.chosen[id as usize] = true;
+        }
+        s.count = s.order.len() as i32;
+        s
+    }
+
+    /// The pet on the info card: Deluxe's shown pet; the remaster's hovered
+    /// pet, else the first picked, else the first owned (−1 = none).
+    pub fn card(&self) -> i32 {
+        if !self.remaster {
+            return self.shown;
+        }
+        if self.hover >= 0 {
+            return self.hover;
+        }
+        if let Some(&id) = self.order.first() {
+            return id;
+        }
+        (0..PET_COUNT as i32)
+            .find(|&id| self.owned[id as usize])
+            .unwrap_or(-1)
     }
 
     /// Inputs (mouse handlers run between ticks), then one Update.
@@ -96,7 +155,47 @@ impl PetScreen {
         PetOutcome::Stay
     }
 
+    /// remaster: C51 `PetSelect` input: no fade, no dialog; picks keep
+    /// their order; Continue short of `min(3, owned)` warns once.
+    fn input_remaster(&mut self, i: PetInput, profile: &mut Profile) -> PetOutcome {
+        let owned = |s: &Self, id: i32| (0..PET_COUNT as i32).contains(&id) && s.owned[id as usize];
+        match i {
+            PetInput::Enter(id) if owned(self, id) => self.hover = id,
+            PetInput::Leave(id) if self.hover == id => self.hover = -1,
+            PetInput::Toggle(id) if owned(self, id) => {
+                self.warned = false;
+                self.warn_line1 = false;
+                if let Some(at) = self.order.iter().position(|&p| p == id) {
+                    self.order.remove(at);
+                    self.chosen[id as usize] = false;
+                } else if (self.order.len() as i32) < self.max {
+                    self.order.push(id);
+                    self.chosen[id as usize] = true;
+                }
+                self.count = self.order.len() as i32;
+            }
+            PetInput::Continue => {
+                let owned_n = self.owned.iter().filter(|&&o| o).count() as i32;
+                if self.count < owned_n.min(ENOUGH) && !self.warned {
+                    self.warned = true;
+                    self.warn_line1 = true;
+                    self.warn_line2 = true;
+                    return PetOutcome::Stay;
+                }
+                profile.chosen = self.chosen;
+                profile.picks = self.order.clone();
+                return PetOutcome::StartLevel;
+            }
+            PetInput::Menu => return PetOutcome::Menu,
+            _ => {}
+        }
+        PetOutcome::Stay
+    }
+
     fn input(&mut self, i: PetInput, profile: &mut Profile) -> PetOutcome {
+        if self.remaster {
+            return self.input_remaster(i, profile);
+        }
         // The dialog is modal: only its buttons answer.
         if self.confirm_open {
             return match i {
@@ -153,11 +252,51 @@ impl PetScreen {
 
     /// The prompt's first line (`pet-screen.md#layout-and-drawing`).
     pub fn prompt(&self) -> Option<String> {
+        if self.remaster {
+            // remaster: C51 `PetSelect._refresh` / `_on_play`.
+            if self.warn_line1 {
+                return Some("You can take more pets!".into());
+            }
+            let owned = self.owned.iter().filter(|&&o| o).count() as i32;
+            if self.max - self.count <= 0 || owned <= self.count {
+                return None;
+            }
+        }
         match self.max - self.count {
             n if n > 1 => Some(format!("Choose {n} more pets")),
             1 => Some("Choose 1 more pet".into()),
             _ => None,
         }
+    }
+}
+
+impl PetScreen {
+    /// The prompt's second line, shown with the first: Deluxe's (drawn by
+    /// the app, `pet-screen.md`) or the remaster's (C51: "!" at the end;
+    /// the warning text once Continue warned).
+    pub fn prompt_line2(&self) -> Option<&'static str> {
+        if !self.remaster {
+            return self.prompt().map(|_| "to take to the next level");
+        }
+        let owned = self.owned.iter().filter(|&&o| o).count() as i32;
+        if self.max - self.count <= 0 || owned <= self.count {
+            return None;
+        }
+        Some(if self.warn_line2 {
+            "Click here again to start anyway."
+        } else {
+            "to take to the next level!"
+        })
+    }
+
+    /// Continue's rect (remaster: C51 (223, 250, 194, 30)).
+    pub fn continue_rect(&self) -> (i32, i32, i32, i32) {
+        if self.remaster { CONTINUE_REMASTER } else { CONTINUE }
+    }
+
+    /// Menu's rect (remaster: C51 31 px tall).
+    pub fn menu_rect(&self) -> (i32, i32, i32, i32) {
+        if self.remaster { MENU_REMASTER } else { MENU }
     }
 }
 
@@ -185,6 +324,9 @@ pub fn bubble_at(x: i32, y: i32) -> Option<i32> {
 /// Continue and Menu button rects.
 pub const CONTINUE: (i32, i32, i32, i32) = (225, 250, 186, 29);
 pub const MENU: (i32, i32, i32, i32) = (525, 4, 80, 29);
+/// remaster: C51 the remaster's Continue and Menu rects (`ui/pet_select.gd`).
+pub const CONTINUE_REMASTER: (i32, i32, i32, i32) = (223, 250, 194, 30);
+pub const MENU_REMASTER: (i32, i32, i32, i32) = (525, 4, 80, 31);
 
 #[cfg(test)]
 mod tests {
@@ -251,6 +393,26 @@ mod tests {
         assert_eq!(s.shown, 4);
         s.step(&[], &mut p);
         assert_eq!(s.shown, -1);
+    }
+
+    #[test]
+    fn remaster_picks_keep_their_order_and_warn_once() {
+        let mut p = five_pets();
+        let mut s = PetScreen::new_remaster(&p);
+        assert_eq!(s.max, 3);
+        for id in [3, 0, 4, 0, 1, 2] {
+            s.step(&[PetInput::Toggle(id)], &mut p);
+        }
+        assert_eq!(s.order, vec![3, 4, 1]);
+        s.step(&[PetInput::Toggle(4)], &mut p);
+        assert_eq!(s.step(&[PetInput::Continue], &mut p), PetOutcome::Stay);
+        assert_eq!(s.prompt().as_deref(), Some("You can take more pets!"));
+        assert_eq!(
+            s.step(&[PetInput::Continue], &mut p),
+            PetOutcome::StartLevel
+        );
+        assert_eq!(p.picks, vec![3, 1]);
+        assert_eq!(p.level_pets_for(true), vec![3, 1]);
     }
 
     #[test]

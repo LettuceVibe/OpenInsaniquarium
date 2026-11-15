@@ -21,8 +21,8 @@ pub enum LineKind {
     Body,
     /// 2: JungleFever12outline, gold.
     Accent,
-    /// 3: a cast member (the remaster draws the creature above its name;
-    /// here only the name).
+    /// 3: a cast member: its creature drawn above its name (a "?" for an
+    /// unbought store pet has none).
     Cast,
     /// 4: a credits role, JungleFever12outline, gold.
     Role,
@@ -31,7 +31,8 @@ pub enum LineKind {
 }
 
 impl LineKind {
-    /// Line height in px (`_line_h`; a cast line without its sprite is 60).
+    /// Line height in px (`_line_h`) of a line with no creature; a cast
+    /// line with one is `size + 36` ([`Ending::line_height`]).
     pub fn height(self) -> f32 {
         match self {
             LineKind::Heading => 38.0,
@@ -43,22 +44,62 @@ impl LineKind {
     }
 }
 
-const CAST: [&str; 34] = [
-    "Guppy",
-    "Carnivore",
-    "Starcatcher",
-    "Guppycruncher",
-    "Beetlemuncher",
-    "Breeder",
-    "Ultravore",
-    "Sylvester",
-    "Balrog",
-    "Gus",
-    "Destructor",
-    "Ulysses",
-    "Psychosquid",
-    "Bilaterus",
-    "Cyrax",
+/// The creature drawn on a cast line (C52: `ending_screen.gd` `CAST`): which
+/// art, its animation row, and the size it's drawn at (px, its width).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CastArt {
+    pub art: Art,
+    pub row: i32,
+    pub size: i32,
+}
+
+/// Cast-line art: fish and aliens by kind; pets by profile pet id
+/// (their pet-screen picture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Art {
+    /// Guppy (row 1 = small) and carnivore (row 4) share the swim sheet.
+    SmallSwim,
+    Starcatcher,
+    Guppycruncher,
+    Beetlemuncher,
+    Breeder,
+    Ultravore,
+    Sylvester,
+    Balrog,
+    Gus,
+    Destructor,
+    Ulysses,
+    Psychosquid,
+    Bilaterus,
+    Cyrax,
+    Pet(i32),
+}
+
+const fn art(art: Art, row: i32, size: i32) -> CastArt {
+    CastArt { art, row, size }
+}
+
+/// The cast: name and creature; the 19 pets (Stinky … Presto) follow at 60.
+const CAST: [(&str, CastArt); 15] = [
+    ("Guppy", art(Art::SmallSwim, 1, 64)),
+    ("Carnivore", art(Art::SmallSwim, 4, 64)),
+    ("Starcatcher", art(Art::Starcatcher, 0, 64)),
+    ("Guppycruncher", art(Art::Guppycruncher, 0, 64)),
+    ("Beetlemuncher", art(Art::Beetlemuncher, 0, 64)),
+    ("Breeder", art(Art::Breeder, 0, 64)),
+    ("Ultravore", art(Art::Ultravore, 0, 110)),
+    ("Sylvester", art(Art::Sylvester, 0, 90)),
+    ("Balrog", art(Art::Balrog, 0, 90)),
+    ("Gus", art(Art::Gus, 0, 90)),
+    ("Destructor", art(Art::Destructor, 0, 90)),
+    ("Ulysses", art(Art::Ulysses, 0, 90)),
+    ("Psychosquid", art(Art::Psychosquid, 0, 90)),
+    ("Bilaterus", art(Art::Bilaterus, 3, 64)),
+    ("Cyrax", art(Art::Cyrax, 0, 110)),
+];
+
+/// Pet cast names, pets 0–19 (the remaster's capitals from Seymour on).
+const CAST_PETS: [&str; 20] = [
     "Stinky",
     "Niko",
     "Itchy",
@@ -78,7 +119,11 @@ const CAST: [&str; 34] = [
     "AMP",
     "GASH",
     "ANGIE",
+    "PRESTO",
 ];
+
+/// Pet cast pictures are drawn at 60 px.
+const PET_SIZE: i32 = 60;
 
 const STORE_PETS: [&str; 4] = ["BRINKLEY", "NOSTRADAMUS", "STANLEY", "WALTER"];
 
@@ -116,16 +161,31 @@ pub struct Ending {
     /// Ticks since it opened.
     pub ticks: u32,
     pub lines: Vec<(String, LineKind)>,
+    /// Per line: the creature drawn on a cast line (None elsewhere, and for
+    /// an unbought store pet's "?").
+    pub art: Vec<Option<CastArt>>,
 }
 
 impl Ending {
     /// `store`: which store pets (Brinkley, Nostradamus, Stanley, Walter)
     /// are owned; the others show as "?".
     pub fn new(pets_lost: i32, store: [bool; 4]) -> Self {
+        let lines = lines(pets_lost, store);
+        let art = cast_art(&lines, store);
         Ending {
             pets_lost,
             ticks: 0,
-            lines: lines(pets_lost, store),
+            lines,
+            art,
+        }
+    }
+
+    /// Line `i`'s height (`_line_h`): a cast line with its creature is the
+    /// creature's size + 36 (C52), any other line its kind's height.
+    pub fn line_height(&self, i: usize) -> f32 {
+        match (self.lines[i].1, self.art.get(i).copied().flatten()) {
+            (LineKind::Cast, Some(a)) => (a.size + 36) as f32,
+            (k, _) => k.height(),
         }
     }
 
@@ -135,7 +195,7 @@ impl Ending {
     }
 
     pub fn total_height(&self) -> f32 {
-        self.lines.iter().map(|(_, k)| k.height()).sum()
+        (0..self.lines.len()).map(|i| self.line_height(i)).sum()
     }
 
     /// One tick; true once it's over (the last line passed y −20, or a
@@ -145,14 +205,16 @@ impl Ending {
         click || self.top() + self.total_height() < -20.0
     }
 
-    /// The lines on screen: (text, kind, top y).
-    pub fn visible(&self) -> Vec<(&str, LineKind, f32)> {
+    /// The lines on screen: (text, kind, top y, creature). A cast line's
+    /// name sits `size + 8` below its top when it has a creature, drawn
+    /// centred at `top + size / 2 + 2`.
+    pub fn visible(&self) -> Vec<(&str, LineKind, f32, Option<CastArt>)> {
         let mut y = self.top();
         let mut out = Vec::new();
-        for (t, k) in &self.lines {
-            let h = k.height();
+        for (i, (t, k)) in self.lines.iter().enumerate() {
+            let h = self.line_height(i);
             if y <= 490.0 && y + h >= -10.0 && !t.is_empty() {
-                out.push((t.as_str(), *k, y));
+                out.push((t.as_str(), *k, y, self.art.get(i).copied().flatten()));
             }
             y += h;
         }
@@ -231,10 +293,12 @@ pub fn lines(pets_lost: i32, store: [bool; 4]) -> Vec<(String, LineKind)> {
     add("", Body);
     add("I N S A N I Q U A R I U M", Heading);
     add("Cast", Accent);
-    for c in CAST {
+    for (c, _) in CAST {
         add(c, Cast);
     }
-    add("PRESTO", Cast);
+    for c in CAST_PETS {
+        add(c, Cast);
+    }
     for (i, p) in STORE_PETS.iter().enumerate() {
         add(if store[i] { p } else { "?" }, Cast);
     }
@@ -248,6 +312,24 @@ pub fn lines(pets_lost: i32, store: [bool; 4]) -> Vec<(String, LineKind)> {
     }
     add("", Body);
     v
+}
+
+/// The creature of each line of `lines` (C52): the cast in order, then the
+/// pets, then the bought store pets.
+fn cast_art(lines: &[(String, LineKind)], store: [bool; 4]) -> Vec<Option<CastArt>> {
+    let start = lines.iter().position(|(t, _)| t == "Cast").map_or(lines.len(), |i| i + 1);
+    let mut art = vec![None; lines.len()];
+    let pets = (0..20).map(|id| Some(art_pet(id)));
+    let store = (0..4).map(|k| store[k].then(|| art_pet(20 + k as i32)));
+    let cast = CAST.iter().map(|&(_, a)| Some(a)).chain(pets).chain(store);
+    for (slot, a) in art[start.min(lines.len())..].iter_mut().zip(cast) {
+        *slot = a;
+    }
+    art
+}
+
+const fn art_pet(id: i32) -> CastArt {
+    art(Art::Pet(id), 0, PET_SIZE)
 }
 
 #[cfg(test)]
@@ -264,6 +346,18 @@ mod tests {
         assert!(has(8, "Good job!"));
         assert!(!has(11, "Good job!"));
         assert!(has(11, "Thanks for playing!"));
+    }
+
+    #[test]
+    fn cast_lines_are_their_creature_plus_36() {
+        let e = Ending::new(11, [true, false, false, false]);
+        let at = |name: &str| e.lines.iter().position(|(t, _)| t == name).unwrap();
+        assert_eq!(e.line_height(at("Guppy")), 100.0);
+        assert_eq!(e.line_height(at("Ultravore")), 146.0);
+        assert_eq!(e.line_height(at("Sylvester")), 126.0);
+        assert_eq!(e.line_height(at("PRESTO")), 96.0);
+        assert_eq!(e.line_height(at("BRINKLEY")), 96.0);
+        assert_eq!(e.line_height(at("?")), 60.0);
     }
 
     #[test]

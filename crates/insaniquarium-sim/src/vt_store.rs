@@ -327,7 +327,7 @@ pub fn special_fish(r: &mut MtRand, id: i32) -> FishOffer {
         1 => {
             f.f110 = true;
             f.variant = true;
-            f.colors = vec![0x000000, 0x8DF6BE, 0x009FFA];
+            f.colors = vec![0x000000, 0x8DF5BE, 0x009FFA];
         }
         2 => f.f0 = 6,
         3 => {
@@ -623,8 +623,11 @@ pub fn not_enough(o: &Offer) -> String {
     )
 }
 
-/// "Confirm Purchase" (`ST confirm`); fish get a line of their own here
-/// (no "Name Your Fish" text entry yet).
+/// The "Name Your Fish" dialog's prompt line (`VV _name_new_fish`).
+pub const NAME_PROMPT: &str = "Please choose a name for your fish.";
+
+/// "Confirm Purchase" (`ST confirm`). Fish have no question: buying one
+/// opens "Name Your Fish" instead (remaster: C47, T2704).
 pub fn confirm(o: &Offer) -> String {
     match &o.kind {
         OfferKind::Backdrop(_) => "Would you like to\nbuy this backdrop?".into(),
@@ -635,11 +638,7 @@ pub fn confirm(o: &Offer) -> String {
         OfferKind::Upgrade(Upgrade::FoodUpgrade) => {
             "Would you like to\nupgrade your fish food?".into()
         }
-        OfferKind::Fish(_) => format!(
-            "Would you like to buy\n{} for {} shells?\n\nNote: All fish come with a one day\nmoney back guarantee.",
-            o.name(),
-            o.price
-        ),
+        OfferKind::Fish(_) => String::new(),
     }
 }
 

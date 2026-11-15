@@ -56,6 +56,9 @@ pub struct Shop {
     pub revealed: [bool; SLOTS],
     /// Pop-in countdown per slot (8 → 0, one per running tick).
     pub pop: [i32; SLOTS],
+    /// remaster: C21, every slot ever revealed, with a bay on this level or
+    /// not (the remaster's `unlocked` set). Deluxe rules never read it.
+    pub unlocked: [bool; SLOTS],
 }
 
 impl Shop {
@@ -67,6 +70,7 @@ impl Shop {
             price: [0; SLOTS],
             revealed: [false; SLOTS],
             pop: [0; SLOTS],
+            unlocked: [false; SLOTS],
         };
         if tank == 1 {
             let mut set = |slot: Slot, pos: usize, price: i32| {
@@ -184,12 +188,32 @@ impl Shop {
     }
 
     /// `RevealSlotButton` (`0x005409b0`): show the button if the slot is used.
+    /// The slot joins [`Self::unlocked`] either way.
     pub fn reveal(&mut self, slot: Slot, pop: bool) {
         let i = slot as usize;
+        self.unlocked[i] = true;
         if self.position[i].is_some() && !self.revealed[i] {
             self.revealed[i] = true;
             self.pop[i] = if pop { 8 } else { 0 };
         }
+    }
+
+    /// remaster: C05, `new_board` unlocks the guppy slot on every level
+    /// (shown at once where the level has a guppy bay).
+    pub fn unlock_at_creation(&mut self) {
+        self.reveal(Slot::Guppy, false);
+    }
+
+    /// Hide every button and forget every unlock (tests).
+    pub fn lock_all(&mut self) {
+        self.revealed = [false; SLOTS];
+        self.unlocked = [false; SLOTS];
+        self.pop = [0; SLOTS];
+    }
+
+    /// The unlocked slots in slot order (the remaster's `unlocked` keys).
+    pub fn unlocked_slots(&self) -> Vec<usize> {
+        (0..SLOTS).filter(|&i| self.unlocked[i]).collect()
     }
 
     /// The revealed slot whose button rect contains (`x`, `y`).

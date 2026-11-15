@@ -56,9 +56,20 @@ pub struct Missile {
     pub shot_from: (i32, i32),
     pub widget_x: i32,
     pub widget_y: i32,
+    /// remaster: the board's `rules.remaster` (C37, C39, C32): set with
+    /// [`Self::remastered`] when the board makes it.
+    pub remaster: bool,
 }
 
 impl Missile {
+    /// remaster: C37, a missile made under the remaster's rules: its first
+    /// cel is 0 (the row was drawn by the caller from the board stream).
+    pub fn remastered(mut self) -> Self {
+        self.remaster = true;
+        self.cel = 0;
+        self
+    }
+
     /// `Missle::Missle` (`0x004eae40`), kind 2: at rest, launch timer 15,
     /// divisor 0.4, 50 × 50; one **global** draw for the row.
     pub fn new_ball(x: i32, y: i32, target: usize, global: &mut sexy_core::rand::MtRand) -> Self {
@@ -81,6 +92,7 @@ impl Missile {
             shot_from: (0, 0),
             widget_x: x,
             widget_y: y,
+            remaster: false,
         }
     }
 
@@ -113,10 +125,17 @@ impl Missile {
             if self.shot_progress >= self.shot_duration {
                 return MissileStep::Explode;
             }
+            // remaster: C32, a shot-down missile stops where it is.
+            if self.remaster {
+                return MissileStep::Keep;
+            }
         }
         let Some((tx, ty)) = target else {
             return MissileStep::Explode;
         };
+        if self.remaster {
+            return self.update_homing_remaster(tx, ty, false);
+        }
         self.steer_missile(f64::from(tx), f64::from(ty));
         let (p, q) = (self.x + 40.0, self.y + 40.0);
         let (tx, ty) = (f64::from(tx), f64::from(ty));
@@ -151,6 +170,18 @@ impl Missile {
             if self.shot_progress >= self.shot_duration {
                 return MissileStep::Explode;
             }
+            // remaster: C32, a shot-down missile stops where it is.
+            if self.remaster {
+                return MissileStep::Keep;
+            }
+        }
+        if self.remaster {
+            // remaster: C39, the target must still hold the missile, batted
+            // or not (`_update_missile_core`).
+            let Some((tx, ty)) = target else {
+                return MissileStep::Explode;
+            };
+            return self.update_homing_remaster(tx, ty, true);
         }
         if !self.bounced {
             // Not yet redirected: steer and hit like kind 0.
@@ -184,6 +215,77 @@ impl Missile {
         self.widget_y = self.y as i32;
         self.cel = (self.cel + 1) % 5;
         MissileStep::Keep
+    }
+
+    /// remaster: C39, a kind-0/1 missile's flight (`_update_missile_core`
+    /// and `_animate_missile`), its target at (`tx`, `ty`): the launch
+    /// counter first; unbatted, it steers, then hits; a batted kind 1 flies
+    /// straight and leaves the tank (the board hits aliens and sweeps fish
+    /// before this); otherwise it is clamped and moves. The board draws the
+    /// smoke after a `Keep` of an unbatted one.
+    fn update_homing_remaster(&mut self, tx: i32, ty: i32, k1: bool) -> MissileStep {
+        if self.launch > 0 {
+            self.launch -= 1;
+        }
+        if k1 && self.bounced {
+            if self.x > 580.0 || self.x < -20.0 || self.y > 380.0 || self.y < 45.0 {
+                return MissileStep::Remove;
+            }
+            self.x += self.vx / self.divisor;
+            self.y += self.vy / self.divisor;
+            self.widget_x = self.x as i32;
+            self.widget_y = self.y as i32;
+            self.cel = (self.cel + 1) % 5;
+            return MissileStep::Keep;
+        }
+        if !self.bounced {
+            self.steer_missile(f64::from(tx), f64::from(ty));
+            let (p, q) = (self.x + 40.0, self.y + 40.0);
+            let (tx, ty) = (f64::from(tx), f64::from(ty));
+            if tx + 10.0 < p && p < tx + 70.0 && ty + 10.0 < q && q < ty + 70.0 {
+                return MissileStep::HitFish;
+            }
+        }
+        self.x = self.x.clamp(10.0, 550.0);
+        self.y = self.y.clamp(95.0, 370.0);
+        self.x += self.vx / self.divisor;
+        self.y += self.vy / self.divisor;
+        self.widget_x = self.x as i32;
+        self.widget_y = self.y as i32;
+        self.cel = if k1 {
+            (self.cel + 1) % 5
+        } else {
+            self.heading_cel()
+        };
+        MissileStep::Keep
+    }
+
+    /// remaster: C39, the remaster's `click_missile` for kind 1: a click in
+    /// its 60 × 60 box always lands; once launched it bats the ball away
+    /// from the click, `(click − centre) / −5` per axis, at least 1 either
+    /// way. Returns whether the click landed.
+    pub fn click_bat(&mut self, cx: i32, cy: i32) -> bool {
+        let (cx, cy) = (f64::from(cx), f64::from(cy));
+        if self.kind != 1
+            || !(self.x + 10.0 < cx && cx < self.x + 70.0 && self.y + 10.0 < cy && cy < self.y + 70.0)
+        {
+            return false;
+        }
+        if self.launch < 1 {
+            let at_least_1 = |v: f64| {
+                if (0.0..1.0).contains(&v) {
+                    1.0
+                } else if -1.0 < v && v <= 0.0 {
+                    -1.0
+                } else {
+                    v
+                }
+            };
+            self.vx = at_least_1((cx - self.x - 40.0) / -5.0);
+            self.vy = at_least_1((cy - self.y - 40.0) / -5.0);
+            self.bounced = true;
+        }
+        true
     }
 
     /// Kind-1 click redirect (`0x004d82a0`, kind-1 branch,
@@ -312,6 +414,9 @@ impl Missile {
     /// alien's widget position (`None` once bounced or when it's gone);
     /// `aliens` = any alien or Bilaterus is in.
     pub fn update(&mut self, target: Option<(i32, i32)>, aliens: bool) -> MissileStep {
+        if self.remaster {
+            return self.update_ball_remaster(target);
+        }
         let mut step = MissileStep::Keep;
         if !self.bounced
             && aliens
@@ -363,9 +468,67 @@ impl Missile {
         step
     }
 
+    /// remaster: C32, Stanley's ball (`_update_stanley_missile` and
+    /// `_animate_missile`). `target` is its alien's widget position, `None`
+    /// once that alien is gone (the ball goes silently). Unbounced, it
+    /// steers (inner y bands ±0.2 up to 0.6) and, on a hit, bounces without
+    /// moving that tick; then it moves (no gravity), and a bounced ball
+    /// leaves once outside the tank.
+    fn update_ball_remaster(&mut self, target: Option<(i32, i32)>) -> MissileStep {
+        let Some((tx, ty)) = target else {
+            return MissileStep::Remove;
+        };
+        let mut step = MissileStep::Keep;
+        let mut moved = true;
+        if !self.bounced {
+            // The remaster's inner y bands: ±0.2 up to 0.6.
+            self.steer_with(tx, ty, 0.2, 0.6);
+            let (cx, cy) = (self.x + 25.0, self.y + 25.0);
+            let (txf, tyf) = (f64::from(tx), f64::from(ty));
+            if txf + 20.0 < cx && cx < txf + 140.0 && tyf + 20.0 < cy && cy < tyf + 140.0 {
+                self.bounced = true;
+                self.divisor = 1.5;
+                self.vx = -self.vx;
+                self.vy = -self.vy;
+                step = MissileStep::Hit {
+                    target: self.target.unwrap_or(0),
+                    damage: 15,
+                };
+                moved = false;
+            }
+        }
+        if moved {
+            self.x += self.vx / self.divisor;
+            self.y += self.vy / self.divisor;
+            self.widget_x = self.x as i32;
+            self.widget_y = self.y as i32;
+            if self.bounced
+                && (self.x > 580.0 || self.x < -20.0 || self.y > 380.0 || self.y < 45.0)
+            {
+                return MissileStep::Remove;
+            }
+        }
+        let d = if self.bounced { 1 } else { 2 };
+        if self.vx < 0.0 {
+            self.spin = (self.spin + d) % 20;
+        } else {
+            self.spin -= d;
+            if self.spin < 0 {
+                self.spin += 20;
+            }
+        }
+        self.cel = self.spin / 2;
+        step
+    }
+
     /// `0x004ff4e0`, kind 2 without a Bilaterus: aim the ball's centre
     /// (x + 25) at the alien's centre (tx + 80).
     fn steer(&mut self, tx: i32, ty: i32) {
+        self.steer_with(tx, ty, 0.1, 0.2);
+    }
+
+    /// [`Self::steer`] with the inner y band's step and limit.
+    fn steer_with(&mut self, tx: i32, ty: i32, inner: f64, lim: f64) {
         let p = self.x + 25.0;
         let t = f64::from(tx);
         #[allow(clippy::float_cmp)]
@@ -412,11 +575,11 @@ impl Missile {
                 self.vy += 0.2;
             }
         } else if q < t + 80.0 {
-            if self.vy < 0.2 {
-                self.vy += 0.1;
+            if self.vy < lim {
+                self.vy += inner;
             }
-        } else if q != t + 80.0 && self.vy > -0.2 {
-            self.vy -= 0.1;
+        } else if q != t + 80.0 && self.vy > -lim {
+            self.vy -= inner;
         }
     }
 }

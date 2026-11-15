@@ -51,23 +51,24 @@ pub enum FoodStep {
 }
 
 impl Food {
-    /// `Food::Food` (`0x004ef840`) for a straight-falling pellet, followed
-    /// by `Board::AddFood`'s overrides (edible delay 0). One app-RNG draw.
-    pub fn new_pellet(x: i32, y: i32, level: i32, rng: &mut MtRand) -> Self {
+    /// `Food::Food` (`0x004ef840`) alone (the remaster's `new_food`): level
+    /// 0, edible after 20 ticks, thrown right (vx 3) for motion 2 and left
+    /// (vx −3) otherwise. One app-RNG draw. `static`.
+    pub fn new(x: i32, y: i32, motion: i32, rng: &mut MtRand) -> Self {
         let anim_speed = (rng.next_u31() & 1) as i32 + 3;
         Food {
             x: f64::from(x),
             y: f64::from(y),
-            vx: -3.0,
+            vx: if motion == 2 { 3.0 } else { -3.0 },
             vy: -2.0,
             anim: 0,
             anim_speed,
             fade: 0,
             carried: false,
-            level,
-            motion: 0,
+            level: 0,
+            motion,
             kind: 0,
-            delay: 0,
+            delay: 20,
             tossed: false,
             risen: false,
             widget_x: x,
@@ -75,12 +76,19 @@ impl Food {
         }
     }
 
+    /// `Food::Food` (`0x004ef840`) for a straight-falling pellet, followed
+    /// by `Board::AddFood`'s overrides (edible delay 0). One app-RNG draw.
+    pub fn new_pellet(x: i32, y: i32, level: i32, rng: &mut MtRand) -> Self {
+        let mut f = Food::new(x, y, 0, rng);
+        (f.level, f.delay) = (level, 0);
+        f
+    }
+
     /// Zorf's pellet (`AddFood(x, y, motion, 0, 0, −1)`, pet-zorf.md):
     /// level 1, thrown sideways (motion 1 left, 2 right). One app draw.
     pub fn new_thrown(x: i32, y: i32, motion: i32, rng: &mut MtRand) -> Self {
-        let mut f = Food::new_pellet(x, y, 1, rng);
-        f.motion = motion;
-        f.vx = if motion == 1 { -3.0 } else { 3.0 };
+        let mut f = Food::new(x, y, motion, rng);
+        (f.level, f.delay) = (1, 0);
         f
     }
 
@@ -115,6 +123,12 @@ impl Food {
 
     /// `Food::Update` (`0x004f8aa0`), basic pellet.
     pub fn update(&mut self) -> FoodStep {
+        self.update_with(false)
+    }
+
+    /// [`Self::update`]; `remaster`: a pellet that reaches the floor stays
+    /// where it is (y just past 410) instead of being put at 410 (C18).
+    pub fn update_with(&mut self, remaster: bool) -> FoodStep {
         if self.delay != 0 {
             self.delay -= 1;
         }
@@ -193,7 +207,9 @@ impl Food {
             if self.fade <= 0 {
                 self.fade = FADE_TICKS;
             }
-            self.y = FLOOR_Y;
+            if !remaster {
+                self.y = FLOOR_Y;
+            }
         }
         self.widget_x = self.x as i32;
         self.widget_y = self.y as i32;

@@ -36,6 +36,7 @@ fn rd_f64(b: &[u8], off: usize) -> f64 {
 /// A guppy from its raw object bytes (offsets: docs/re/objects/fish-guppy.md).
 pub fn fish_from_raw(b: &[u8]) -> Fish {
     Fish {
+        seq: 0,
         kind: match rd_i32(b, 0x8c) {
             5 => FishKind::Carnivore,
             // FishTypePet: the pet id (`+0x234`) says which.
@@ -95,6 +96,7 @@ pub fn fish_from_raw(b: &[u8]) -> Fish {
         timer_10c: rd_i32(b, 0x10c),
         timer_f8: rd_i32(b, 0xf8),
         fade: rd_i32(b, 0xa0),
+        hunger_prev: None,
         vy_damp_timer: rd_i32(b, 0x208),
         push_timer: rd_i32(b, 0x20c),
         push: rd_f64(b, 0x218),
@@ -239,6 +241,7 @@ pub fn dead_fish_from_raw(b: &[u8]) -> DeadFish {
 /// A pet from its raw bytes (offsets: docs/re/objects/pet-stinky.md).
 pub fn pet_from_raw(b: &[u8]) -> Pet {
     Pet {
+        seq: 0,
         id: rd_i32(b, 0x1c4),
         x: rd_f64(b, 0x158),
         y: rd_f64(b, 0x160),
@@ -256,6 +259,9 @@ pub fn pet_from_raw(b: &[u8]) -> Pet {
         counter_1a8: rd_i32(b, 0x1a8),
         countdown_1ac: rd_i32(b, 0x1ac),
         slow: b[0x1b0] != 0,
+        remaster: false,
+        tank5: false,
+        boss: false,
         presto: b.get(0x1c8).is_some_and(|&v| v != 0),
         shell: rd_i32(b, 0x1b4),
         pearl_taken: b[0x1c0] != 0,
@@ -299,6 +305,7 @@ pub fn alien_from_raw(b: &[u8]) -> Alien {
         has_submerged: b.get(0x19c).is_some_and(|&v| v != 0),
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
+        remaster: false,
     }
 }
 
@@ -691,12 +698,14 @@ pub fn missile_from_raw(b: &[u8]) -> insaniquarium_sim::missile::Missile {
         shot_from: (rd_i32(b, 0x1b0), rd_i32(b, 0x1b4)),
         widget_x: rd_i32(b, 0x30),
         widget_y: rd_i32(b, 0x34),
+        remaster: false,
     }
 }
 
 /// A Starcatcher from its raw bytes (starcatcher.md#fields).
 pub fn starcatcher_from_raw(b: &[u8]) -> insaniquarium_sim::starcatcher::Starcatcher {
     insaniquarium_sim::starcatcher::Starcatcher {
+        seq: 0,
         x: rd_f64(b, 0x158),
         y: rd_f64(b, 0x160),
         vx: rd_f64(b, 0x168),
@@ -717,6 +726,7 @@ pub fn starcatcher_from_raw(b: &[u8]) -> insaniquarium_sim::starcatcher::Starcat
         widget_y: rd_i32(b, 0x34),
         shadow_y: 410,
         vt_id: 0,
+        hunger_prev: None,
     }
 }
 

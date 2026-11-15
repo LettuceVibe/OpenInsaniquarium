@@ -1,6 +1,7 @@
 //! The Virtual Tank's screens (remaster port,
 //! `docs/remaster-port/virtual-tank.md` §5): the tank with its menubar and
-//! feed bar, the store and the fish screen. A child module of `scene`, so
+//! feed bar, the store, the fish screen (with Rename), the pets screen and
+//! Tank Setup, and the "Name Your Fish" dialog. A child module of `scene`, so
 //! it shares the cel helpers and the text caches.
 //!
 //! The layout constants here are also what the app hit-tests against
@@ -11,8 +12,10 @@
 
 use super::*;
 
+use insaniquarium_sim::profile::PET_COUNT;
 use insaniquarium_sim::virtual_screen::{
-    FISH_SLOTS, HINT, POPUP_TICKS, VirtualScreen, VtButton, VtDialog, VtInput, VtView,
+    FISH_SLOTS, HINT, POPUP_TICKS, PetCard, SETUP_CHECKS, SetupSpot, VirtualScreen, VtButton,
+    VtDialog, VtInput, VtView,
 };
 use insaniquarium_sim::virtual_tank::{Species, VirtualTank, VtFish, purchase_date};
 use insaniquarium_sim::vt_bio;
@@ -65,7 +68,9 @@ const SLOT_X: [i32; 4] = [68, 163, 469, 564];
 const SLOT_Y: [i32; 5] = [81, 164, 247, 331, 414];
 const FISH_CARD: Rect = (224, 51, 192, 334);
 pub const FISH_HIDE: Rect = (226, 390, 64, 28);
-/// remaster: Rename (290, 390, 72, 28) needs a text field; not ported.
+pub const FISH_RENAME: Rect = (290, 390, 72, 28);
+/// The Rename line edit (`VV _begin_rename`).
+const RENAME_EDIT: Rect = (232, 133, 180, 28);
 pub const FISH_SELL: Rect = (362, 390, 54, 28);
 pub const FISH_HIDE_ALL: Rect = (502, 6, 100, 28);
 pub const FISH_RETURN: Rect = (226, 431, 190, 28);
@@ -74,6 +79,118 @@ pub const FISH_RETURN: Rect = (226, 431, 190, 28);
 pub fn fish_slot_centre(i: usize) -> (i32, i32) {
     let col = i % 2 + if i >= 10 { 2 } else { 0 };
     (SLOT_X[col], SLOT_Y[(i % 10) / 2])
+}
+
+/// Pets screen (`VV _pet_slot`, `_pet_slot_of`, `_build_pets`): pets 0–19
+/// in the fish screen's four columns, five a column; 20–23 in two pairs
+/// under the card. (The remaster's tank-6 pets 24+ aren't ported.)
+pub fn pet_slot_centre(id: usize) -> (i32, i32) {
+    if id < 20 {
+        (SLOT_X[id / 5], SLOT_Y[id % 5])
+    } else {
+        ([266, 361][id % 2], SLOT_Y[3 + (id - 20) / 2])
+    }
+}
+
+const PET_CARD: Rect = (222, 52, 193, 192);
+pub const PETS_RETURN: Rect = (226, 246, 190, 30);
+
+/// The pet bubble under (x, y) (an 86-px square on its centre).
+pub fn pet_at(x: i32, y: i32) -> Option<i32> {
+    (0..PET_COUNT)
+        .find(|&i| {
+            let (cx, cy) = pet_slot_centre(i);
+            inside((cx - 43, cy - 43, 86, 86), (x, y))
+        })
+        .map(|i| i as i32)
+}
+
+/// Tank Setup (`VV _build_setup`, `_draw_setup`).
+const CHECK_Y: [i32; 5] = [159, 204, 249, 294, 344];
+pub const SETUP_SCREENSAVER: Rect = (78, 322, 180, 28);
+pub const SETUP_PREV: Rect = (72, 275, 64, 28);
+pub const SETUP_SELL: Rect = (136, 275, 66, 28);
+pub const SETUP_NEXT: Rect = (202, 275, 64, 28);
+pub const SETUP_RETURN: Rect = (224, 420, 180, 30);
+
+fn check_rect(i: usize) -> Rect {
+    (335, CHECK_Y[i] - 18, 280, 36)
+}
+
+/// What the pointer is over on Tank Setup (`VV _setup_help`'s order).
+pub fn setup_spot_at(x: i32, y: i32) -> Option<SetupSpot> {
+    let p = (x, y);
+    if let Some(i) = (0..5).find(|&i| inside(check_rect(i), p)) {
+        return Some(SetupSpot::Check(i));
+    }
+    [
+        (SETUP_SCREENSAVER, SetupSpot::Screensaver),
+        (SETUP_SELL, SetupSpot::Sell),
+        (SETUP_PREV, SetupSpot::Prev),
+        (SETUP_NEXT, SetupSpot::Next),
+    ]
+    .into_iter()
+    .find(|(r, _)| inside(*r, p))
+    .map(|(_, s)| s)
+}
+
+/// Pet names by profile id (short UI labels; `GD PET_NAMES`).
+const PET_NAMES: [&str; PET_COUNT] = [
+    "Stinky",
+    "Niko",
+    "Itchy",
+    "Prego",
+    "Zorf",
+    "Clyde",
+    "Vert",
+    "Rufus",
+    "Meryl",
+    "Wadsworth",
+    "Seymour",
+    "Shrapnel",
+    "Gumbo",
+    "Blip",
+    "Rhubarb",
+    "Nimbus",
+    "Amp",
+    "Gash",
+    "Angie",
+    "Presto",
+    "Brinkley",
+    "Nostradamus",
+    "Stanley",
+    "Walter",
+];
+
+/// A pet's `IMAGE_SCL_*` icon (10 cels across).
+pub(crate) fn pet_scl(id: i32) -> Option<&'static str> {
+    const SCL: [&str; PET_COUNT] = [
+        "IMAGE_SCL_STINKY",
+        "IMAGE_SCL_NIKO",
+        "IMAGE_SCL_ITCHY",
+        "IMAGE_SCL_PREGO",
+        "IMAGE_SCL_ZORF",
+        "IMAGE_SCL_CLYDE",
+        "IMAGE_SCL_VERT",
+        "IMAGE_SCL_RUFUS",
+        "IMAGE_SCL_MERYL",
+        "IMAGE_SCL_WADSWORTH",
+        "IMAGE_SCL_SEYMOUR",
+        "IMAGE_SCL_SHRAPNEL",
+        "IMAGE_SCL_GUMBO",
+        "IMAGE_SCL_BLIP",
+        "IMAGE_SCL_RHUBARB",
+        "IMAGE_SCL_NIMBUS",
+        "IMAGE_SCL_AMP",
+        "IMAGE_SCL_GASH",
+        "IMAGE_SCL_ANGIE",
+        "IMAGE_SCL_PRESTO",
+        "IMAGE_SCL_BRINKLEY",
+        "IMAGE_SCL_NOSTRADAMUS",
+        "IMAGE_SCL_STANLEY",
+        "IMAGE_SCL_WALTER",
+    ];
+    usize::try_from(id).ok().and_then(|i| SCL.get(i)).copied()
 }
 
 fn fish_slot_rect(i: usize) -> Rect {
@@ -103,7 +220,7 @@ pub fn button_at(v: &VirtualScreen, tank: &VirtualTank, x: i32, y: i32) -> Optio
                 if inside(FEED_CLOSE, p) {
                     return Some(VtInput::FeedClose);
                 }
-                let opts = tank.feed_options();
+                let opts = tank.feed_bar_options();
                 for (i, &o) in opts.iter().enumerate() {
                     if inside(feed_option_rect(opts.len(), i), p) {
                         return Some(VtInput::Feed(o));
@@ -126,6 +243,7 @@ pub fn button_at(v: &VirtualScreen, tank: &VirtualTank, x: i32, y: i32) -> Optio
             let has = !tank.fish.is_empty();
             [
                 (FISH_HIDE, VtInput::FishHide, has),
+                (FISH_RENAME, VtInput::FishRename, has),
                 (FISH_SELL, VtInput::FishSell, has),
                 (FISH_HIDE_ALL, VtInput::FishHideAll, true),
                 (FISH_RETURN, VtInput::FishReturn, true),
@@ -134,7 +252,37 @@ pub fn button_at(v: &VirtualScreen, tank: &VirtualTank, x: i32, y: i32) -> Optio
             .find(|(r, _, ok)| *ok && inside(*r, p))
             .map(|(_, i, _)| i)
         }
+        VtView::Pets => {
+            if inside(PETS_RETURN, p) {
+                return Some(VtInput::PetsReturn);
+            }
+            pet_at(x, y)
+                .filter(|&id| v.owns_pet(id))
+                .map(VtInput::PetToggle)
+        }
+        VtView::Setup => {
+            if let Some(i) = (0..5).find(|&i| inside(check_rect(i), p)) {
+                return SETUP_CHECKS[i]
+                    .enabled(tank)
+                    .then_some(VtInput::SetupCheck(i));
+            }
+            [
+                (SETUP_SCREENSAVER, VtInput::SetupScreensaver),
+                (SETUP_PREV, VtInput::SetupPrev),
+                (SETUP_SELL, VtInput::SetupSell),
+                (SETUP_NEXT, VtInput::SetupNext),
+                (SETUP_RETURN, VtInput::SetupReturn),
+            ]
+            .into_iter()
+            .find(|(r, _)| inside(*r, p))
+            .map(|(_, i)| i)
+        }
     }
+}
+
+/// The text edit's line with its caret.
+fn edit_line(text: &str) -> String {
+    format!("{text}_")
 }
 
 /// A dialog's header, body and button labels (`ST` texts, `VV 450–480`,
@@ -162,6 +310,12 @@ pub fn dialog_text(
             "Fishtank is Full".into(),
             vt_store::tank_full(tank.upgrades.bubbulator).into(),
             ok,
+        ),
+        VtDialog::NameFish(_) => (
+            "Name Your Fish".into(),
+            // The line edit is drawn as a text line with a caret.
+            format!("{}\n\n{}", vt_store::NAME_PROMPT, edit_line(&v.text)),
+            vec!["OK".into(), "CANCEL".into()],
         ),
         VtDialog::ConfirmBuy(s) => (
             "Confirm Purchase".into(),
@@ -301,6 +455,7 @@ fn overlay(
     tank: &VirtualTank,
     shells: i32,
     cursor: Option<(i32, i32)>,
+    help: &str,
 ) -> (Vec<Placed>, Vec<Label>) {
     let mut pics = Vec::new();
     let mut labels = Vec::new();
@@ -395,15 +550,16 @@ fn overlay(
                     }
                 }
             }
-            // "+N" after a pickup: rising 30 px/s (`VV` messages).
+            // "+N" after a pickup: rising 30 px/s, left-aligned on its
+            // baseline at the drop's top-left (`VV _draw_tank` 1277).
             for p in &v.popups {
                 let rise = p.age * 30 * 28 / 1000;
                 if p.age < POPUP_TICKS {
                     labels.push(label(
                         RoundFont::J12,
                         format!("+{}", p.shells),
-                        (p.x, p.y - rise),
-                        H::Centre,
+                        (p.x, p.y - 12 - rise),
+                        H::Left,
                         V::Top,
                         [255, 240, 120],
                         3.6,
@@ -543,6 +699,21 @@ fn overlay(
             ));
             let white = [255; 3];
             match tank.fish.get(v.selected) {
+                Some(f) if v.renaming => {
+                    // The Rename line edit over the card (`VV _begin_rename`).
+                    let (ex, ey, ew, eh) = RENAME_EDIT;
+                    pics.push((Pic::Fill([20, 20, 40], ew, eh), ex, ey, 0.9));
+                    labels.push(label(
+                        RoundFont::J12,
+                        edit_line(&v.text),
+                        (ex + 6, ey + eh / 2),
+                        H::Left,
+                        V::Mid,
+                        [255; 3],
+                        1.0,
+                    ));
+                    let _ = f;
+                }
                 Some(f) => {
                     labels.push(label(
                         RoundFont::J15,
@@ -633,6 +804,15 @@ fn overlay(
                 &mut pics,
                 &mut labels,
             );
+            button(
+                FISH_RENAME,
+                "Rename",
+                cursor,
+                has,
+                1.0,
+                &mut pics,
+                &mut labels,
+            );
             button(FISH_SELL, "Sell", cursor, has, 1.0, &mut pics, &mut labels);
             button(
                 FISH_HIDE_ALL,
@@ -653,8 +833,249 @@ fn overlay(
                 &mut labels,
             );
         }
+        VtView::Pets => pets_overlay(v, tank, cursor, &mut pics, &mut labels),
+        VtView::Setup => setup_overlay(v, tank, cursor, help, &mut pics, &mut labels),
     }
     (pics, labels)
+}
+
+/// The copper frame (`VV _draw_copper`): blue fill, `IMAGE_SCREENBACK`,
+/// the title strip and its title.
+fn copper(title: &str, pics: &mut Vec<Placed>, labels: &mut Vec<Label>) {
+    pics.push((Pic::Fill([10, 51, 128], 640, 480), 0, 0, -1.0));
+    pics.push((
+        Pic::Boxed {
+            image: "IMAGE_SCREENBACK",
+            cel: 0,
+            cels: 1,
+            w: 650,
+            h: 490,
+        },
+        -5,
+        -5,
+        -0.9,
+    ));
+    pics.push((
+        Pic::Boxed {
+            image: "IMAGE_SCREENTITLE",
+            cel: 0,
+            cels: 1,
+            w: 596,
+            h: 40,
+        },
+        22,
+        0,
+        -0.8,
+    ));
+    labels.push(label(
+        RoundFont::J15,
+        title,
+        (318, 18),
+        H::Centre,
+        V::Mid,
+        LABEL_GOLD,
+        -0.7,
+    ));
+}
+
+/// "Add/Remove Pets" (`VV _draw_pets`): the card and its texts.
+fn pets_overlay(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    cursor: Option<(i32, i32)>,
+    pics: &mut Vec<Placed>,
+    labels: &mut Vec<Label>,
+) {
+    copper("Add/Remove Pets", pics, labels);
+    let (cx, cy, cw, ch) = PET_CARD;
+    pics.push((
+        Pic::Boxed {
+            image: "IMAGE_FISHBOX",
+            cel: 0,
+            cels: 1,
+            w: cw,
+            h: ch,
+        },
+        cx,
+        cy,
+        -0.5,
+    ));
+    let white = [255; 3];
+    match v.pet_card(tank) {
+        PetCard::Pet(id) => {
+            labels.push(label(
+                RoundFont::J15,
+                PET_NAMES.get(id as usize).copied().unwrap_or(""),
+                (318, 168),
+                H::Centre,
+                V::Mid,
+                LABEL_GOLD,
+                1.0,
+            ));
+            // The pet screen's description, where the app has it.
+            let (_, lines) = pet_text(id);
+            for (k, l) in lines.iter().enumerate() {
+                labels.push(label(
+                    RoundFont::Tiny,
+                    *l,
+                    (318, 188 + 13 * k as i32),
+                    H::Centre,
+                    V::Top,
+                    white,
+                    1.0,
+                ));
+            }
+        }
+        PetCard::Choose(n) => {
+            let s = if n == 1 { "" } else { "s" };
+            for (t, y) in [
+                (format!("Choose {n} more pet{s}"), 84),
+                ("to display in your tank".to_string(), 100),
+            ] {
+                labels.push(label(
+                    RoundFont::J10,
+                    t,
+                    (318, y),
+                    H::Centre,
+                    V::Mid,
+                    white,
+                    1.0,
+                ));
+            }
+        }
+        PetCard::Full => labels.push(label(
+            RoundFont::J10,
+            "Your tank is full of pets.",
+            (318, 92),
+            H::Centre,
+            V::Mid,
+            white,
+            1.0,
+        )),
+    }
+    button(
+        PETS_RETURN,
+        "Return to Tank",
+        cursor,
+        true,
+        1.0,
+        pics,
+        labels,
+    );
+}
+
+/// "Tank Setup" (`VV _draw_setup`): help line, creases, the backdrop
+/// preview and its buttons, the screensaver line, the checkboxes.
+fn setup_overlay(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    cursor: Option<(i32, i32)>,
+    help: &str,
+    pics: &mut Vec<Placed>,
+    labels: &mut Vec<Label>,
+) {
+    let _ = v;
+    copper("Tank Setup", pics, labels);
+    // The help line, each paragraph wrapped to ~520 px, centred on y 68.
+    let lines: Vec<String> = help.split('\n').flat_map(|p| wrap_tiny(p, 84)).collect();
+    let n = lines.len() as i32;
+    for (k, l) in lines.into_iter().enumerate() {
+        let y = 68 + (2 * k as i32 - (n - 1)) * 15 / 2;
+        labels.push(label(
+            RoundFont::J10,
+            l,
+            (316, y),
+            H::Centre,
+            V::Mid,
+            [255, 255, 170],
+            1.0,
+        ));
+    }
+    let (dark, light) = ([128, 77, 13], [255, 209, 115]);
+    for y in [104, 402] {
+        pics.push((Pic::Fill(dark, 611, 2), 10, y, -0.4));
+        pics.push((Pic::Fill(light, 611, 1), 10, y + 2, -0.4));
+    }
+    pics.push((Pic::Fill(dark, 2, 298), 310, 104, -0.4));
+    pics.push((Pic::Fill(light, 1, 298), 312, 104, -0.4));
+    labels.push(label(
+        RoundFont::J12,
+        "Current Backdrop",
+        (168, 129),
+        H::Centre,
+        V::Mid,
+        [255; 3],
+        1.0,
+    ));
+    pics.push((Pic::Fill([219, 173, 56], 202, 128), 66, 141, -0.3));
+    pics.push((Pic::Fill([140, 97, 20], 196, 122), 69, 144, -0.29));
+    let on = if tank.settings.screensaver {
+        "The Screensaver is enabled"
+    } else {
+        "The Screensaver is disabled"
+    };
+    labels.push(label(
+        RoundFont::J10,
+        on,
+        (168, 368),
+        H::Centre,
+        V::Mid,
+        [255; 3],
+        1.0,
+    ));
+    for (i, c) in SETUP_CHECKS.into_iter().enumerate() {
+        let tint = if c.enabled(tank) {
+            [255; 3]
+        } else {
+            [178, 153, 128]
+        };
+        let text = c.label();
+        let y = CHECK_Y[i];
+        if text.len() > 26 {
+            // Two lines, split at the first space from the middle − 4.
+            let cut = text[text.len() / 2 - 4..]
+                .find(' ')
+                .map_or(text.len(), |k| k + text.len() / 2 - 4);
+            let (a, b) = text.split_at(cut);
+            labels.push(label(
+                RoundFont::J10,
+                a,
+                (383, y - 8),
+                H::Left,
+                V::Mid,
+                tint,
+                1.0,
+            ));
+            labels.push(label(
+                RoundFont::J10,
+                b.trim_start(),
+                (383, y + 8),
+                H::Left,
+                V::Mid,
+                tint,
+                1.0,
+            ));
+        } else {
+            labels.push(label(
+                RoundFont::J10,
+                text,
+                (383, y),
+                H::Left,
+                V::Mid,
+                tint,
+                1.0,
+            ));
+        }
+    }
+    for (r, t) in [
+        (SETUP_PREV, "Prev"),
+        (SETUP_SELL, "Sell"),
+        (SETUP_NEXT, "Next"),
+        (SETUP_SCREENSAVER, "Screensaver..."),
+        (SETUP_RETURN, "Return to Tank"),
+    ] {
+        button(r, t, cursor, true, 1.0, pics, labels);
+    }
 }
 
 /// Greedy word wrap at `chars` characters (the notes' 160 px column).
@@ -766,13 +1187,16 @@ pub(super) fn frame(
     fonts: &mut Fonts,
     images: &GameImages,
 ) -> Frame {
-    let (pics, labels) = overlay(v, tank, shells, cursor);
+    let help = fonts.vt_texts.help(v.setup_help()).to_string();
+    let (pics, labels) = overlay(v, tank, shells, cursor, &help);
     fonts.update_vt(&pics, &labels, images);
     let mut cels = Vec::new();
     match v.view {
         VtView::Tank => tank_cels_vt(v, tank, cursor, down, &mut cels),
         VtView::Store => store_cels(v, tank, &mut cels),
         VtView::Fish => fish_screen_cels(v, tank, cursor, &mut cels),
+        VtView::Pets => pets_screen_cels(v, tank, cursor, &mut cels),
+        VtView::Setup => setup_cels(tank, &mut cels),
     }
     Frame {
         cels,
@@ -1059,36 +1483,37 @@ fn tank_cels_vt(
             ));
         }
     }
-    // Feed-bar larvæ: the beetle row of `IMAGE_MONEY`.
-    let beetle = (b.level_ticks / 2) % 10;
-    for (i, l) in b.larvae.iter().enumerate() {
-        cels.push(Cel::new(
-            "IMAGE_MONEY",
-            beetle,
-            5,
-            l.widget_x,
-            l.widget_y,
+    // The displayed pets (spec §5.6), drawn as in Adventure.
+    for (i, p) in b.pets.iter().enumerate() {
+        pet_cels(p, 2.7 + i as f32 * 0.001, cels);
+    }
+    for (i, f) in b.fish_pets.iter().enumerate() {
+        let z = 2.75 + i as f32 * 0.001;
+        cels.push(match f.kind {
+            FishKind::Prego => prego_cel(f, z),
+            FishKind::Itchy => itchy_cel(f, false, z),
+            FishKind::Presto => presto_cel(f, z),
+            FishKind::Stanley => stanley_cel(f, false, z),
+            FishKind::Walter => walter_cel(f, z),
+            _ => fish_pet_cel(f, z),
+        });
+    }
+    // Feed-bar foods 1–7 (`VV _draw_tank` 1274–1275): `IMAGE_FOOD` column
+    // 0, row = the kind (the sheet has 5 rows; kinds 5–7 reuse the last),
+    // 17 px square centred on the food.
+    for (i, f) in v.foods.iter().enumerate() {
+        let mut c = Cel::new(
+            "IMAGE_FOOD",
+            0,
+            f.kind.clamp(0, 4),
+            f.x as i32 - 8,
+            f.y as i32 - 8,
             2.9 + i as f32 * 0.001,
-        ));
+        );
+        c.size = Some((17, 17));
+        cels.push(c);
     }
-    // Feed-bar stars (coins on the board).
-    for (i, c) in b.coins.iter().enumerate() {
-        let row = match c.kind {
-            1 | 8 => 0,
-            2 | 9 => 1,
-            3 | 10 => 2,
-            4 | 5 | 11 | 12 => 3,
-            _ => continue,
-        };
-        cels.push(Cel::new(
-            "IMAGE_MONEY",
-            c.cel,
-            row,
-            c.widget_x,
-            c.widget_y,
-            3.0 + i as f32 * 0.001,
-        ));
-    }
+    let beetle = (b.level_ticks / 2) % 10;
     // Drops: shells (`shells` cel (ms/60) % 20, row 0) and rising larvæ.
     let shell_cel = ((v.ticks * 28 / 60) % 20) as i32;
     for (i, d) in v.drops.iter().enumerate() {
@@ -1156,7 +1581,7 @@ fn tank_cels_vt(
         cels.push(icon);
     }
     if v.feed_bar {
-        let opts = tank.feed_options();
+        let opts = tank.feed_bar_options();
         for (i, &o) in opts.iter().enumerate() {
             let (x, y, w, _) = feed_option_rect(opts.len(), i);
             let (cx, cy) = (x + w / 2, y + 21);
@@ -1264,5 +1689,72 @@ fn fish_screen_cels(
     }
     if let Some(f) = tank.fish.get(v.selected) {
         icon_cels(f, (320, 125), 56, 1.0, 255, cels);
+    }
+}
+
+/// The pets screen's bubbles (`VV _draw_slot`): ring, `IMAGE_PETBUTTON`
+/// (0 not earned, 1 earned, 2 in the tank, 3 hovered), the pet's animated
+/// `IMAGE_SCL_*` icon and the reflection; the card's pet picture.
+fn pets_screen_cels(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    cursor: Option<(i32, i32)>,
+    cels: &mut Vec<Cel>,
+) {
+    let hovered = cursor.and_then(|(x, y)| pet_at(x, y));
+    let cel = ((v.ticks * 28 / 80) % 10) as i32;
+    for id in 0..PET_COUNT as i32 {
+        let (cx, cy) = pet_slot_centre(id as usize);
+        let owned = v.owns_pet(id);
+        let state = match (owned, tank.pets.contains(&id), hovered == Some(id)) {
+            (false, ..) => 0,
+            (true, true, _) => 2,
+            (true, false, true) => 3,
+            _ => 1,
+        };
+        cels.push(Cel::new("IMAGE_PETBUTTONRING", 0, 0, cx - 45, cy - 41, 0.9));
+        cels.push(Cel::new(
+            "IMAGE_PETBUTTON",
+            state,
+            0,
+            cx - 45,
+            cy - 41,
+            0.91,
+        ));
+        if owned && let Some(sheet) = pet_scl(id) {
+            let mut c = Cel::new(sheet, cel, 0, cx - 29, cy - 30, 0.92);
+            c.size = Some((58, 58));
+            cels.push(c);
+            cels.push(Cel::new("IMAGE_PETBUTTONREFLECT", 0, 0, cx - 45, cy - 41, 0.95).additive());
+        }
+    }
+    if let PetCard::Pet(id) = v.pet_card(tank)
+        && let Some(sheet) = pet_scl(id)
+    {
+        let mut c = Cel::new(sheet, cel, 0, 318 - 35, 125 - 35, 1.0);
+        c.size = Some((70, 70));
+        cels.push(c);
+    }
+}
+
+/// Tank Setup's pictures: the selected backdrop's preview and the
+/// checkboxes (`IMAGE_CHECKED` / `IMAGE_UNCHECKED`, 46×45, centred at
+/// (352, y)).
+fn setup_cels(tank: &VirtualTank, cels: &mut Vec<Cel>) {
+    let (aq, _) = vt_backdrop_images(tank.selected_backdrop);
+    let mut c = Cel::new(aq, 0, 0, 76, 150, 0.5);
+    c.size = Some((184, 110));
+    cels.push(c);
+    for (i, c) in SETUP_CHECKS.into_iter().enumerate() {
+        let img = if c.get(tank) {
+            "IMAGE_CHECKED"
+        } else {
+            "IMAGE_UNCHECKED"
+        };
+        let mut cel = Cel::new(img, 0, 0, 352 - 23, CHECK_Y[i] - 22, 1.0);
+        if !c.enabled(tank) {
+            cel = cel.alpha(140);
+        }
+        cels.push(cel);
     }
 }

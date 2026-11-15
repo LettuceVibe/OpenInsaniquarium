@@ -17,6 +17,9 @@ pub mod kind {
     pub const BEETLE: i32 = 6;
     /// Shrapnel's bomb (pet-shrapnel.md#the-bomb-coin-kind-0x11).
     pub const BOMB: i32 = 0x11;
+    /// remaster: C22, the Guppycruncher's Beetle as the remaster has it, a
+    /// coin of kind 20 ($150) that floats up (Deluxe's is a `Larva`).
+    pub const BUG: i32 = 20;
 }
 
 /// The rising speed of a tossed coin or pellet at height `y`
@@ -119,6 +122,13 @@ impl Coin {
         }
     }
 
+    /// remaster: C22, a Guppycruncher's Beetle (kind 20, rising at 1.0).
+    pub fn new_bug(x: i32, y: i32) -> Self {
+        let mut c = Coin::new(x, y, kind::BUG);
+        c.vy = 1.0;
+        c
+    }
+
     /// Niko's pearl (`AddCoin(x, y, 15, owner, vy 1.0)`).
     pub fn new_pearl(x: i32, y: i32) -> Self {
         let mut c = Coin::new(x, y, kind::PEARL);
@@ -137,6 +147,8 @@ impl Coin {
             7 | 14 => 2000,
             0x11 => 150,
             0xf => 250,
+            // remaster: C22, the Beetle (only made under the remaster's rules).
+            kind::BUG => 150,
             _ => 0,
         }
     }
@@ -170,6 +182,20 @@ impl Coin {
     /// pet-seymour.md): slower fall (0.8), 200-tick rest, half-speed spin.
     /// A bomb (kind 0x11) explodes instead of fading: [`CoinStep::Explode`].
     pub fn update_with(&mut self, long_rest: bool, seymour: bool) -> CoinStep {
+        if self.kind == kind::BUG && !self.collected {
+            // remaster: C22, a Beetle floats up at its vy and is gone above
+            // y 64 (NT `update_coin`, kind 20); no spin, no age.
+            self.y -= self.vy;
+            if self.y < 64.0 {
+                return CoinStep::Remove;
+            }
+            if self.x > 530.0 {
+                self.x = 530.0;
+            }
+            self.widget_x = self.x as i32;
+            self.widget_y = self.y as i32;
+            return CoinStep::Keep;
+        }
         self.anim += 1;
         self.age += 1;
         if self.anim > 79 {

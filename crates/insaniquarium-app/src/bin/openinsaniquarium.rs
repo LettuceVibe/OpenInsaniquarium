@@ -1,13 +1,17 @@
 //! OpenInsaniquarium: the game. Starts at the main menu; Adventure runs
 //! `insaniquarium-sim` at the original's 28 ms tick and draws its state
-//! (progress is saved in `<config dir>/openinsaniquarium/profile.txt`).
+//! (players and their progress are saved under `<config dir>/openinsaniquarium/`,
+//! `players_store.rs`).
 //!
 //! Usage: `cargo run --bin openinsaniquarium -- --data <install> [--level N] [--seed N] [--no-music] [--finish]`
 //! `[--hd-pack <dir>] [--wide] [--music original|remaster]` (HD art pack, `hd.rs`;
-//! 16:9 widescreen margins; how songs loop).
+//! 16:9 widescreen margins; how songs loop). `--rules deluxe|remaster` picks
+//! the gameplay rules (default `remaster`, `docs/remaster-port/remaster-rules.md`);
+//! `--difficulty normal|original` the remaster's difficulty (default: `normal` under
+//! the remaster's rules, `original` under Deluxe's; `remaster-rules-shop.md`).
 //! Either can also come from `INSANIQUARIUM_HD_PACK` / `INSANIQUARIUM_WIDE=1`. F11: fullscreen.
 //! The Options dialog's settings persist in `<config dir>/openinsaniquarium/settings.txt`,
-//! the Virtual Tank in `virtual-tank.txt` beside it (`vt_save.rs`).
+//! each player's Virtual Tank in `players/<id>/virtual-tank.txt` (`vt_save.rs`).
 //! Dev: `--virtual` opens the Virtual Tank at start; `--shells N` sets the
 //! profile's shells (they aren't saved yet).
 //! (`--finish` puts the last egg piece up for sale, to reach the hatch screen.)
@@ -35,22 +39,30 @@ use insaniquarium_app::assets::{ALIEN_SONG, GameImages, TANK1_SONG, load_sound_b
 use insaniquarium_app::hd::{self, HdPack};
 use insaniquarium_app::menus::{self, Btn, Layer, MenuArt};
 use insaniquarium_app::render::{View, render_view};
-use insaniquarium_app::save;
+use insaniquarium_app::players_store::Store;
 use insaniquarium_app::scene::{self, Fonts, HATCH_CONTINUE};
 use insaniquarium_app::settings::Settings;
 use insaniquarium_app::vt_save;
 use insaniquarium_app::song::Song;
+use insaniquarium_app::story::{REMASTER_PROJECT_ENV, StoryArt};
 use insaniquarium_sim::Board;
-use insaniquarium_sim::board::Input;
+use insaniquarium_sim::board::{Input, Rules};
 use insaniquarium_sim::bonus::BonusInput;
+use insaniquarium_sim::difficulty::Difficulty;
 use insaniquarium_sim::game::{
-    Game, HatchInput, MenuButton, MenuInput, MenuOut, Options, OptionsInput, Screen,
+    Game, HatchInput, MenuButton, MenuInput, MenuOut, Options, OptionsInput, PlayerEvent,
+    SaveEvent, Screen,
 };
+use insaniquarium_sim::players::{Roster, UserInput};
 use insaniquarium_sim::pet_screen::{self, PetInput};
 use insaniquarium_sim::profile::Profile;
+use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::window::WindowCloseRequested;
 use insaniquarium_sim::shop::Slot;
 use insaniquarium_sim::sound::{Played, Sound};
-use insaniquarium_sim::virtual_screen::{VtInput, VtView};
+use insaniquarium_sim::story::StoryInput;
+use insaniquarium_sim::virtual_screen::{VtDialog, VtInput, VtView};
 use sexy_core::image::Rgba;
 use sexy_core::music::Openmpt;
 use sexy_core::rand::MtRand;
@@ -81,6 +93,12 @@ fn main() {
         std::fs::read_to_string(data.join("properties/resources.xml")).expect("read resources.xml");
     let manifest = Manifest::parse(&src).expect("parse resources.xml");
     let images = GameImages::load(&data, &manifest).expect("load images");
+    // Story Time's text and pictures, from the install or the remaster's
+    // decrypted project (`story.rs`); missing content just isn't drawn.
+    let remaster_project = arg("--remaster-project")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(REMASTER_PROJECT_ENV).map(PathBuf::from));
+    let story_art = StoryArt::load(&data, &manifest, remaster_project.as_deref());
     // Presentation-only options: an HD art pack and widescreen margins.
     let hd_dir = arg("--hd-pack")
         .map(PathBuf::from)
@@ -162,15 +180,17 @@ fn main() {
     let app_rng = MtRand::new(global.next_u31());
     // `--level N` starts at 1-N as if the earlier tank-1 levels were won;
     // 6 means all of tank 1 (five pets, so the pet screen comes first).
-    // Without a dev flag, progress loads from (and saves to) `save::file()`.
+    // Without a dev flag, the players load from (and save to) the config
+    // folder (`players_store.rs`); dev starts play a session-only player.
     let dev_start = arg("--level").is_some()
         || arg("--start").is_some()
         || args.iter().any(|a| a == "--finish" || a == "--no-save");
-    let save_path = if dev_start { None } else { save::file() };
+    let store = if dev_start { None } else { Store::default_dir() };
+    let roster = store.as_ref().map(Store::load);
     let level: i32 = arg("--level").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let mut profile = save_path
-        .as_deref()
-        .and_then(save::load_from)
+    let mut profile = roster
+        .as_ref()
+        .map(|r| r.active_player().profile.clone())
         .unwrap_or_default();
     for l in 1..level.clamp(1, 6) {
         profile.finish_level(1, l);
@@ -196,19 +216,46 @@ fn main() {
             }
         }
     }
+    // `--rules deluxe|remaster`: which game's rules the boards play by.
+    // The default is the remaster's (`docs/remaster-port/remaster-rules.md`).
+    let rules = match arg("--rules").map(String::as_str) {
+        Some("deluxe") => Rules::default(),
+        None | Some("remaster") => Rules::REMASTER,
+        Some(other) => {
+            eprintln!("--rules {other}: expected deluxe or remaster");
+            std::process::exit(2);
+        }
+    };
+    // `--difficulty normal|original`: the remaster's difficulty (alien
+    // health, egg prices). The default follows the rules: the remaster's
+    // Normal under its rules, the original's values under Deluxe's.
+    let difficulty = match arg("--difficulty").map(String::as_str) {
+        None => Difficulty::for_rules(rules),
+        Some("normal") => Difficulty::Normal,
+        Some("original") => Difficulty::Original,
+        Some(other) => {
+            eprintln!("--difficulty {other}: expected normal or original");
+            std::process::exit(2);
+        }
+    };
     // The main menu first; `--level N` / `--finish` (dev) go straight in.
     let direct =
         arg("--level").is_some() || start.is_some() || args.iter().any(|a| a == "--finish");
+    // The flow plays by the remaster's rules (`Game::rules`,
+    // docs/remaster-port/remaster-rules-screens.md).
     let mut game = if direct {
-        Game::new(profile, app_rng, global.clone())
+        Game::new_with(rules, profile, app_rng, global.clone())
     } else {
-        if args.iter().any(|a| a == "--menu") {
+        let mut g = if args.iter().any(|a| a == "--menu") {
             // Dev: skip the title screen.
             Game::menu(profile)
         } else {
             Game::title(profile)
-        }
+        };
+        g.rules = rules;
+        g
     };
+    game.set_difficulty(difficulty);
     if args.iter().any(|a| a == "--finish") {
         // Dev shortcut: the last egg piece is up and affordable (buy it to
         // reach the hatch screen).
@@ -219,11 +266,18 @@ fn main() {
         }
     }
 
+    if let Some(r) = roster {
+        game.set_roster(r);
+    }
     // The Virtual Tank. Its shells are the profile's, saved by `autosave`.
     if let Some(n) = arg("--shells").and_then(|s| s.parse().ok()) {
         game.profile.shells = n;
     }
-    let vt_path = vt_save::file();
+    // Each player has their own tank; dev starts use the old shared file.
+    let vt_path = match &store {
+        Some(s) => Some(s.vt_file(game.roster.active_player().id)),
+        None => vt_save::file(),
+    };
     game.virtual_tank = vt_save::load(vt_path.as_deref(), global.next_u31());
     if args.iter().any(|a| a == "--virtual") {
         let rng = MtRand::new(global.next_u31());
@@ -285,7 +339,11 @@ fn main() {
             vt_inputs: Vec::new(),
             vt_path,
             vt_save_wait: 0,
+            held_at: None,
+            story_inputs: Vec::new(),
+            notice_button: None,
             global,
+            store,
         })
         .insert_resource(Menus({
             let mut m = MenuArt::load(&data);
@@ -310,13 +368,16 @@ fn main() {
             path: settings_path,
             dragging: None,
         })
-        .insert_resource(SaveFile(save_path))
         .insert_resource(SoundBytes(sounds))
         .insert_resource(songs)
         .insert_resource(Hud(Fonts::load(&data)))
+        .insert_resource(Story(story_art))
         .add_systems(Startup, setup)
-        .add_systems(Update, (focus, fullscreen, fit, mouse, apply_settings, draw, title).chain())
-        .add_systems(FixedUpdate, (step, autosave, play_sounds, play_music).chain())
+        .add_systems(
+            Update,
+            (focus, fullscreen, vt_keys, fit, mouse, keys, apply_settings, draw, title).chain(),
+        )
+        .add_systems(FixedUpdate, (step, autosave, player_files, play_sounds, play_music).chain())
         .run();
 }
 
@@ -342,13 +403,25 @@ struct Sim {
     /// are throttled to one a second while in the tank).
     vt_path: Option<PathBuf>,
     vt_save_wait: u32,
+    /// Where the left button is held over the tank (sent as `Input::Hold`
+    /// every tick: the sim times hold-to-auto-feed).
+    held_at: Option<(i32, i32)>,
+    story_inputs: Vec<StoryInput>,
+    /// The notice dialog's button released this frame.
+    notice_button: Option<usize>,
     /// The app's global stream; Adventure from the menu seeds a level's
     /// streams from it (the sim never reads the clock).
     global: MtRand,
+    /// Where the players are saved (`None`: dev starts save nothing).
+    store: Option<Store>,
 }
 
 #[derive(Resource)]
 struct Menus(MenuArt);
+
+/// The story screen's art and text (`story.rs`).
+#[derive(Resource)]
+struct Story(StoryArt);
 
 impl Sim {
     /// The tank, when it's the current screen.
@@ -393,8 +466,11 @@ fn margin_backdrop(game: &Game) -> Option<&'static str> {
         Screen::Menu(_) | Screen::PreviewEnd => Some("IMAGE_SELECTORSCREEN"),
         Screen::Title { .. } => None,
         Screen::Tank(_) | Screen::BonusRound(_) => None,
-        // The ending crawl's blue fills the 640×480 frame only.
-        Screen::Ending(_) => None,
+        // The ending crawl's blue fills the 640×480 frame only; so does
+        // the story screen's.
+        Screen::Ending(_) | Screen::Story(_) => None,
+        // remaster: the blank screen behind the final battle's dialogs.
+        Screen::Notice(_) => None,
         Screen::Virtual(_) => Some(
             scene::vt_scene::vt_backdrop_images(game.virtual_tank.selected_backdrop).0,
         ),
@@ -402,24 +478,73 @@ fn margin_backdrop(game: &Game) -> Option<&'static str> {
     }
 }
 
-/// Where Adventure progress is saved (`None`: dev starts don't touch it).
-#[derive(Resource)]
-struct SaveFile(Option<PathBuf>);
-
-/// Save the profile whenever it changes (a level won, a bonus bought,
-/// pets chosen), so leaving or quitting at any point keeps progress.
-fn autosave(sim: Res<Sim>, file: Res<SaveFile>, mut saved: Local<Option<Profile>>) {
-    let Some(path) = file.0.as_deref() else { return };
-    let p = &sim.game.profile;
+/// Save the players whenever they change (a level won, a bonus bought,
+/// pets chosen, a player added, renamed or given shells), so leaving or
+/// quitting at any point keeps progress.
+fn autosave(sim: Res<Sim>, mut saved: Local<Option<Roster>>) {
+    let Some(store) = &sim.store else { return };
+    let now = sim.game.roster_synced();
     match saved.as_ref() {
-        None => *saved = Some(p.clone()),
-        Some(s) if s == p => {}
-        Some(_) => {
-            if let Err(e) = save::save_to(p, path) {
-                eprintln!("couldn't save progress to {}: {e}", path.display());
+        None => *saved = Some(now),
+        Some(s) if *s == now => {}
+        Some(s) => {
+            if let Err(e) = store.save_changes(Some(s), &now) {
+                eprintln!("couldn't save the players to {}: {e}", store.dir.display());
             }
-            *saved = Some(p.clone());
+            *saved = Some(now);
         }
+    }
+}
+
+/// Carry out the sim's level-save requests and roster changes on disk:
+/// write or delete the active player's level in progress, remove a deleted
+/// player's folder, and on a switch save the old player's Virtual Tank and
+/// load the new one's.
+fn player_files(mut sim: ResMut<Sim>) {
+    let sim = &mut *sim;
+    let saves = std::mem::take(&mut sim.game.save_events);
+    let players = std::mem::take(&mut sim.game.player_events);
+    let Some(store) = sim.store.clone() else { return };
+    let id = sim.game.roster.active_player().id;
+    for e in saves {
+        let r = match e {
+            SaveEvent::Write(s) => store.write_level(id, &s),
+            SaveEvent::Delete => store.delete_level(id),
+        };
+        if let Err(e) = r {
+            eprintln!("couldn't update the saved level: {e}");
+        }
+    }
+    for e in players {
+        match e {
+            PlayerEvent::Deleted(gone) => {
+                if let Err(e) = store.delete_player(gone) {
+                    eprintln!("couldn't remove player {gone}'s files: {e}");
+                }
+            }
+            PlayerEvent::Switched { from, to } => {
+                if sim.game.vt_dirty
+                    && let Err(e) =
+                        vt_save::save_atomic(&store.vt_file(from), &sim.game.virtual_tank.to_text())
+                {
+                    eprintln!("couldn't save the virtual tank: {e}");
+                }
+                sim.game.vt_dirty = false;
+                let path = store.vt_file(to);
+                sim.game.virtual_tank = vt_save::load(Some(&path), sim.global.next_u31());
+                sim.vt_path = Some(path);
+            }
+        }
+    }
+}
+
+/// Save the running level now (window closed or focus lost; remaster
+/// `_notification`).
+fn save_level_now(sim: &Sim) {
+    if let (Some(store), Some(save)) = (&sim.store, sim.game.level_save())
+        && let Err(e) = store.write_level(sim.game.roster.active_player().id, &save)
+    {
+        eprintln!("couldn't save the level: {e}");
     }
 }
 
@@ -430,6 +555,38 @@ struct Prefs {
     s: Settings,
     path: Option<PathBuf>,
     dragging: Option<usize>,
+}
+
+/// Typing in the Virtual Tank's name fields ("Name Your Fish", Rename):
+/// key presses become text inputs for the next tick, in order. Escape
+/// cancels (the dialog's Cancel / leaves the edit).
+fn vt_keys(
+    mut keys: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    mut sim: ResMut<Sim>,
+) {
+    use bevy::input::ButtonState;
+    use bevy::input::keyboard::Key;
+    let typing = match &sim.game.screen {
+        Screen::Virtual(v) => v.renaming || matches!(v.dialog, Some(VtDialog::NameFish(_))),
+        _ => false,
+    };
+    for k in keys.read() {
+        if !typing || k.state != ButtonState::Pressed {
+            continue;
+        }
+        let input = match &k.logical_key {
+            Key::Enter => Some(VtInput::Enter),
+            Key::Backspace => Some(VtInput::Backspace),
+            Key::Escape => Some(VtInput::DialogCancel),
+            _ => None,
+        };
+        if let Some(i) = input {
+            sim.vt_inputs.push(i);
+        } else if let Some(t) = &k.text {
+            let chars: Vec<VtInput> = t.chars().map(VtInput::Char).collect();
+            sim.vt_inputs.extend(chars);
+        }
+    }
 }
 
 /// F11 toggles borderless fullscreen (the Options checkbox follows).
@@ -731,7 +888,11 @@ fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &Aut
     for i in std::mem::take(&mut sim.options_inputs) {
         sim.game.options_input(i);
     }
-    let inputs = std::mem::take(&mut sim.pending);
+    let mut inputs = std::mem::take(&mut sim.pending);
+    // Every tick the button stays down, the sim hears where (auto-feed).
+    if let Some((x, y)) = sim.held_at {
+        inputs.push(Input::Hold { x, y });
+    }
     let hatch_inputs = std::mem::take(&mut sim.hatch_inputs);
     sim.hatch_sound = false;
     match sim.game.screen {
@@ -758,6 +919,16 @@ fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &Aut
             }
             sim.game.step_pets(&inputs);
         }
+        Screen::Story(_) => {
+            let inputs = std::mem::take(&mut sim.story_inputs);
+            sim.game.step_story(&inputs);
+        }
+        Screen::Notice(_) => {
+            let button = sim.notice_button.take();
+            let rng = MtRand::new(sim.global.next_u31());
+            let global = sim.global.clone();
+            sim.game.step_notice(button, rng, global);
+        }
         Screen::Ending(_) => {
             let click = std::mem::take(&mut sim.menu_inputs).contains(&MenuInput::Click);
             sim.game.step_ending(click);
@@ -772,7 +943,10 @@ fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &Aut
                 MenuOut::StartAdventure => {
                     let rng = MtRand::new(sim.global.next_u31());
                     let global = sim.global.clone();
-                    sim.game.start_adventure(rng, global);
+                    // The player's level in progress, if any, is offered.
+                    let id = sim.game.roster.active_player().id;
+                    let save = sim.store.as_ref().and_then(|s| s.read_level(id));
+                    sim.game.start_adventure_with_save(save, rng, global);
                 }
                 MenuOut::StartVirtual => {
                     let rng = MtRand::new(sim.global.next_u31());
@@ -880,11 +1054,47 @@ fn play_music(
 
 /// Focus loss pauses the tank ("Game Paused", dialog 0x12); regaining
 /// focus doesn't resume it (framework/dialog.md#game-paused-dialog-0x12).
-fn focus(mut events: MessageReader<WindowFocused>, mut sim: ResMut<Sim>) {
+/// It also saves a running level at once, as does closing the window
+/// (remaster port, `players.md` §2).
+fn focus(
+    mut events: MessageReader<WindowFocused>,
+    mut close: MessageReader<WindowCloseRequested>,
+    mut sim: ResMut<Sim>,
+) {
     for e in events.read() {
-        if !e.focused && sim.game.options.is_none() {
-            sim.pending.push(Input::SetPaused(true));
+        if !e.focused {
+            save_level_now(&sim);
+            if sim.game.options.is_none() {
+                sim.pending.push(Input::SetPaused(true));
+            }
         }
+    }
+    if close.read().count() > 0 {
+        save_level_now(&sim);
+    }
+}
+
+/// Typing into the player dialogs' name and amount fields.
+fn keys(mut events: MessageReader<KeyboardInput>, mut sim: ResMut<Sim>) {
+    let open = matches!(&sim.game.screen, Screen::Menu(m) if m.users.is_some());
+    for e in events.read() {
+        if !open || e.state != ButtonState::Pressed {
+            continue;
+        }
+        let input = match &e.logical_key {
+            Key::Character(c) => {
+                for ch in c.chars() {
+                    sim.menu_inputs.push(MenuInput::User(UserInput::Char(ch)));
+                }
+                continue;
+            }
+            Key::Space => UserInput::Char(' '),
+            Key::Backspace => UserInput::Backspace,
+            Key::Enter => UserInput::Enter,
+            Key::Escape => UserInput::Escape,
+            _ => continue,
+        };
+        sim.menu_inputs.push(MenuInput::User(input));
     }
 }
 
@@ -899,9 +1109,15 @@ fn mouse(
     mut sim: ResMut<Sim>,
     mut prefs: ResMut<Prefs>,
     layout: Res<Layout>,
+    story: Res<Story>,
 ) {
     if !buttons.pressed(MouseButton::Left) {
         prefs.dragging = None;
+        // The button is up (wherever it was released): auto-feed stops.
+        sim.held_at = None;
+        if sim.board().is_some_and(|b| b.feed_hold.is_some()) {
+            sim.pending.push(Input::HoldEnd);
+        }
     }
     let Ok(w) = window.single() else { return };
     let (k, ox, oy) = canvas_fit(&layout, w);
@@ -936,17 +1152,13 @@ fn mouse(
                         None
                     }
                 }
+                // SAVE YOUR GAME? (remaster): Save / Don't save / Cancel.
                 Options::LeaveConfirm => menus
                     .0
-                    .two_button_screen_rects(&src.0, menus::LEAVE_BODY)
-                    .and_then(|[leave, cancel]| {
-                        if on(leave) {
-                            Some(OptionsInput::Leave)
-                        } else if on(cancel) {
-                            Some(OptionsInput::Cancel)
-                        } else {
-                            None
-                        }
+                    .three_button_screen_rects(&src.0, menus::SAVE_BODY)
+                    .and_then(|r| r.iter().position(|&r| on(r)))
+                    .map(|k| {
+                        [OptionsInput::Leave, OptionsInput::DontSave, OptionsInput::Cancel][k]
                     }),
             };
             sim.options_inputs.extend(input);
@@ -956,6 +1168,60 @@ fn mouse(
     // Buttons act on release over them (ButtonWidget).
     match &sim.game.screen {
         Screen::Menu(m) => {
+            if let Some(d) = &m.users {
+                // Player dialogs: rows take presses, buttons releases.
+                let input = match menus::users_show(d, &sim.game.roster) {
+                    menus::UsersShow::Panel(v) => {
+                        let row = menus::users_row_at(&v, (x, y)).filter(|_| pressed);
+                        let button = users_buttons(&v)
+                            .iter()
+                            .position(|&r| on(r))
+                            .filter(|_| released);
+                        row.map(UserInput::Row).or(button.map(UserInput::Button))
+                    }
+                    menus::UsersShow::Simple { body, labels, .. } => menus
+                        .0
+                        .vt_dialog_rects(&src.0, &body, labels.len())
+                        .iter()
+                        .position(|&r| on(r))
+                        .filter(|_| released)
+                        .map(UserInput::Button),
+                };
+                sim.menu_inputs.extend(input.map(MenuInput::User));
+                return;
+            }
+            if m.continue_offer.is_some() {
+                if released {
+                    let k = menus
+                        .0
+                        .three_button_screen_rects(&src.0, menus::CONTINUE_BODY)
+                        .and_then(|r| r.iter().position(|&r| on(r)));
+                    sim.menu_inputs.extend(k.map(MenuInput::Continue));
+                }
+                return;
+            }
+            if let Some(d) = m.store {
+                // BONUS PET STORE: Buy / Close, or Close.
+                if released {
+                    let (_, body, labels) = menus::store_text(d, &sim.game.profile);
+                    let k = menus
+                        .0
+                        .vt_dialog_rects(&src.0, &body, labels.len())
+                        .iter()
+                        .position(|&r| on(r));
+                    let input = match (labels.len(), k) {
+                        (2, Some(0)) => Some(MenuInput::StoreBuy),
+                        (_, Some(_)) => Some(MenuInput::StoreClose),
+                        _ => None,
+                    };
+                    sim.menu_inputs.extend(input);
+                }
+                return;
+            }
+            if released && !m.quit_confirm && on(menus::SWITCH_USER_RECT) {
+                sim.menu_inputs.push(MenuInput::SwitchUser);
+                return;
+            }
             if released {
                 let input = if m.quit_confirm {
                     menus
@@ -970,6 +1236,8 @@ fn mouse(
                                 None
                             }
                         })
+                } else if sim.game.rules.remaster && on(menus::STORE_LABEL_RECT) {
+                    Some(MenuInput::Press(MenuButton::Store))
                 } else {
                     match menus::menu_widget_at((x, y)) {
                         Some(menus::MenuWidget::Adventure) => {
@@ -1010,6 +1278,18 @@ fn mouse(
                         inputs.push(VtInput::StoreHover(h));
                     }
                 }
+                if v.view == VtView::Pets {
+                    let h = scene::vt_scene::pet_at(x, y).filter(|&id| v.owns_pet(id));
+                    if h != v.pet_hover {
+                        inputs.push(VtInput::PetHover(h));
+                    }
+                }
+                if v.view == VtView::Setup {
+                    let h = scene::vt_scene::setup_spot_at(x, y);
+                    if h != v.setup_hover {
+                        inputs.push(VtInput::SetupHover(h));
+                    }
+                }
                 let button = scene::vt_scene::button_at(v, tank, x, y);
                 if released && let Some(b) = button {
                     inputs.push(b);
@@ -1021,6 +1301,30 @@ fn mouse(
                 }
             }
             sim.vt_inputs.extend(inputs);
+            return;
+        }
+        Screen::Notice(n) => {
+            if released {
+                let (_, body, labels) = menus::notice_text(*n);
+                sim.notice_button = menus
+                    .0
+                    .vt_dialog_rects(&src.0, &body, labels.len())
+                    .iter()
+                    .position(|&r| on(r));
+            }
+            return;
+        }
+        Screen::Story(s) => {
+            // Its buttons act on a left press (remaster `_gui_input`).
+            if pressed {
+                let input = match story.0.button_at(s, (x, y)) {
+                    Some(0) => Some(StoryInput::Close),
+                    Some(1) => Some(StoryInput::Back),
+                    Some(_) => Some(StoryInput::Next),
+                    None => None,
+                };
+                sim.story_inputs.extend(input);
+            }
             return;
         }
         Screen::PreviewEnd | Screen::Title { .. } | Screen::Ending(_) => {
@@ -1035,6 +1339,9 @@ fn mouse(
         }
         _ => {}
     }
+    // Hold-to-auto-feed: the sim decides when a held button drops food;
+    // the app reports where it is held and when it goes up.
+    sim.held_at = (sim.board().is_some() && cursor.down).then_some((x, y));
     if let Some(b) = sim.board()
         && b.focus_paused
         && b.dialog.is_none()
@@ -1066,6 +1373,7 @@ fn mouse(
         // moves between bubbles, clicks act on release, the confirm
         // dialog's Yes/No take any click on their halves.
         let confirm = p.screen.confirm_open;
+        let (continue_rect, menu_rect) = (p.screen.continue_rect(), p.screen.menu_rect());
         let under = pet_screen::bubble_at(x, y).filter(|_| !confirm);
         let released = buttons.just_released(MouseButton::Left);
         let inside = |(bx, by, bw, bh): (i32, i32, i32, i32)| {
@@ -1093,9 +1401,9 @@ fn mouse(
                 }
             } else if let Some(id) = under {
                 inputs.push(PetInput::Toggle(id));
-            } else if inside(pet_screen::CONTINUE) {
+            } else if inside(continue_rect) {
                 inputs.push(PetInput::Continue);
-            } else if inside(pet_screen::MENU) {
+            } else if inside(menu_rect) {
                 inputs.push(PetInput::Menu);
             }
         }
@@ -1228,11 +1536,81 @@ fn menu_layers(
                     (w, Btn::of(r, c, cursor.down))
                 })
             };
-            let hot = hot.filter(|_| sim.game.options.is_none());
+            let dialog = m.users.is_some() || m.continue_offer.is_some() || m.store.is_some();
+            let hot = hot.filter(|_| sim.game.options.is_none() && !dialog);
             layers.push(Layer::Menu {
                 hot,
                 shells: sim.game.profile.shells,
             });
+            // The welcome sits in the bubble when no mode's hint does.
+            let hint = matches!(
+                hot,
+                Some((
+                    menus::MenuWidget::Adventure
+                        | menus::MenuWidget::TimeTrial
+                        | menus::MenuWidget::Challenge
+                        | menus::MenuWidget::VirtualTank,
+                    _
+                ))
+            );
+            if !hint {
+                let free = sim.game.options.is_none() && !dialog && !m.quit_confirm;
+                layers.push(Layer::Welcome {
+                    name: sim.game.roster.active_name().to_string(),
+                    link: if free {
+                        Btn::of(menus::SWITCH_USER_RECT, c, cursor.down)
+                    } else {
+                        Btn::Up
+                    },
+                });
+            }
+            if let Some(d) = &m.users {
+                layers.push(match menus::users_show(d, &sim.game.roster) {
+                    menus::UsersShow::Panel(mut v) => {
+                        v.hot = users_buttons(&v).iter().enumerate().find_map(|(k, &r)| {
+                            match Btn::of(r, c, cursor.down) {
+                                Btn::Up => None,
+                                b => Some((k, b)),
+                            }
+                        });
+                        Layer::Users(v)
+                    }
+                    menus::UsersShow::Simple {
+                        header,
+                        body,
+                        labels,
+                    } => {
+                        let rects = menus.vt_dialog_rects(img, &body, labels.len());
+                        let hot = rects.iter().enumerate().find_map(|(k, &r)| {
+                            match Btn::of(r, c, cursor.down) {
+                                Btn::Up => None,
+                                b => Some((k, b)),
+                            }
+                        });
+                        Layer::VtDialog {
+                            header,
+                            body,
+                            labels,
+                            hot,
+                        }
+                    }
+                });
+            }
+            if m.continue_offer.is_some() {
+                let r = menus.three_button_screen_rects(img, menus::CONTINUE_BODY);
+                layers.push(three_layer(
+                    menus::CONTINUE_HEADER,
+                    menus::CONTINUE_BODY,
+                    menus::CONTINUE_LABELS,
+                    r,
+                    c,
+                    cursor.down,
+                ));
+            }
+            if let Some(d) = m.store {
+                let (header, body, labels) = menus::store_text(d, &sim.game.profile);
+                layers.push(dialog_layer(menus, img, header, body, labels, cursor));
+            }
             if sim.game.options == Some(Options::FromMenu) {
                 layers.push(options_layer(cursor, settings, true));
             }
@@ -1242,6 +1620,10 @@ fn menu_layers(
             }
         }
         Screen::PreviewEnd => layers.push(Layer::PreviewEnd),
+        Screen::Notice(n) => {
+            let (header, body, labels) = menus::notice_text(*n);
+            layers.push(dialog_layer(menus, img, header, body, labels, cursor));
+        }
         Screen::Virtual(v) => {
             if let Some(d) = &v.dialog {
                 let (header, body, labels) =
@@ -1270,8 +1652,15 @@ fn menu_layers(
                     hot: None,
                     view: settings.view(false),
                 });
-                let r = menus.two_button_screen_rects(img, menus::LEAVE_BODY);
-                layers.push(Layer::Leave { hot: hot2(r) });
+                let r = menus.three_button_screen_rects(img, menus::SAVE_BODY);
+                layers.push(three_layer(
+                    menus::SAVE_HEADER,
+                    menus::SAVE_BODY,
+                    menus::SAVE_LABELS,
+                    r,
+                    c,
+                    cursor.down,
+                ));
             }
             None if b.focus_paused && b.dialog.is_none() => {
                 let r = menus.one_button_screen_rect(img, menus::PAUSED_BODY);
@@ -1305,6 +1694,82 @@ fn menu_layers(
         .collect()
 }
 
+/// A dialog with N buttons laid out as the Virtual Tank's, its hovered button.
+fn dialog_layer(
+    menus: &MenuArt,
+    img: &GameImages,
+    header: String,
+    body: String,
+    labels: Vec<String>,
+    cursor: &Cursor,
+) -> Layer {
+    let rects = menus.vt_dialog_rects(img, &body, labels.len());
+    let hot = rects
+        .iter()
+        .enumerate()
+        .find_map(|(k, &r)| match Btn::of(r, cursor.pos, cursor.down) {
+            Btn::Up => None,
+            b => Some((k, b)),
+        });
+    Layer::VtDialog {
+        header,
+        body,
+        labels,
+        hot,
+    }
+}
+
+/// The story screen (`story.rs`).
+fn story_layers(
+    game: &Game,
+    cursor: &Cursor,
+    story: &mut StoryArt,
+    img: &GameImages,
+) -> Vec<scene::Text> {
+    let text = |image: Rgba, (x, y): (i32, i32), z: f32| scene::Text {
+        image: Arc::new(image),
+        x: x as f32,
+        y: y as f32,
+        z,
+        colour: [255; 3],
+    };
+    match &game.screen {
+        Screen::Story(s) => {
+            let hover = cursor.pos.and_then(|p| story.button_at(s, p));
+            vec![text(story.render(s, img, hover), (0, 0), 0.0)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A player dialog's button rects.
+fn users_buttons(v: &menus::UsersView) -> Vec<menus::Rect> {
+    menus::users_layout(v.kind).buttons.iter().map(|b| b.0).collect()
+}
+
+/// A three-button dialog layer with its hovered button.
+fn three_layer(
+    header: &str,
+    body: &str,
+    labels: [&str; 3],
+    rects: Option<[menus::Rect; 3]>,
+    c: Option<(i32, i32)>,
+    down: bool,
+) -> Layer {
+    let hot = rects.and_then(|r| {
+        (0..3).find_map(|k| match Btn::of(r[k], c, down) {
+            Btn::Up => None,
+            b => Some((k, b)),
+        })
+    });
+    Layer::ThreeButton {
+        header: header.into(),
+        body: body.into(),
+        labels: labels.map(String::from),
+        hot,
+    }
+}
+
 /// The Options dialog layer with its hovered button and the settings.
 fn options_layer(cursor: &Cursor, settings: &Settings, from_menu: bool) -> Layer {
     let r = menus::options_screen_rects(from_menu);
@@ -1332,11 +1797,15 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     mut last: Local<Option<Vec<u8>>>,
     mermaid: Res<Mermaid>,
+    mut story: ResMut<Story>,
 ) {
     let mut frame = scene::frame(&sim.game, cursor.pos, cursor.down, &mut hud.0, &src.0);
     if matches!(sim.game.screen, Screen::Menu(_)) {
         frame.cels.extend(mermaid.cels());
     }
+    frame
+        .texts
+        .extend(story_layers(&sim.game, &cursor, &mut story.0, &src.0));
     frame
         .texts
         .extend(menu_layers(&sim, &cursor, &prefs.s, &mut menus.0, &src.0));

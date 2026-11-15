@@ -114,6 +114,36 @@ pub fn show_chain(
     show(msg, hints, text, flash, id);
 }
 
+/// A one-time chain: each later line shows once the one before it was
+/// shown, the latest first, then the first line (remaster `hint_chain`;
+/// Deluxe makes the same `ShowMessage` calls, food.md level 3). Every call
+/// is one-time, so the message ends up on the next unshown line.
+pub fn show_chain_desc(msg: &mut Message, hints: &mut [bool; HINTS], chain: &[(i32, &str)]) {
+    for k in (1..chain.len()).rev() {
+        if hints[chain[k - 1].0 as usize] {
+            show(msg, hints, chain[k].1, false, chain[k].0);
+        }
+    }
+    if let Some(&(id, text)) = chain.first() {
+        show(msg, hints, text, false, id);
+    }
+}
+
+/// The 2-1/2-2 star-potion death chain (ids 0x1e..0x21, food.md level 3).
+pub const POTION_DIED: [(i32, &str); 4] = [
+    (0x1e, "Warning! Use star potions carefully!"),
+    (0x1f, "Hint: Only certain fish can handle star potions!"),
+    (0x20, "Hint: Star potions are for big guppies only!"),
+    (0x21, "Hint: Feed star potions to BIG guppies!"),
+];
+
+/// remaster: C19, the 3-1 Guppycruncher death chain (ids 37..39).
+pub const CRUNCHER_DIED: [(i32, &str); 3] = [
+    (37, "Warning! Your guppycruncher has died!"),
+    (38, "Guppycrunchers and carnivores share the same diet!"),
+    (39, "Try luring small guppies down to your guppycrunchers!"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +164,15 @@ mod tests {
             }
             assert_eq!(m.id, id);
         }
+        let mut h2 = [false; HINTS];
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            m.text.clear();
+            show_chain_desc(&mut m, &mut h2, &POTION_DIED);
+            seen.push(m.text.clone());
+        }
+        let want: Vec<&str> = POTION_DIED.iter().map(|c| c.1).chain([""]).collect();
+        assert_eq!(seen, want);
         show(&mut m, &mut h, "free", true, -1);
         assert_eq!((m.timer, m.id), (500, -1));
         m.timer = 5 * 32 + 27;

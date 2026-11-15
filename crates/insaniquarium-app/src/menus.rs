@@ -117,6 +117,124 @@ pub enum Layer {
         labels: Vec<String>,
         hot: Option<(usize, Btn)>,
     },
+    /// The speech bubble's welcome with the player's name and the "If this
+    /// is not you, click here." link (remaster main menu; Deluxe draws the
+    /// same, `game-selector.md#drawing`).
+    Welcome { name: String, link: Btn },
+    /// A standard dialog with three buttons side by side (CONTINUE GAME?,
+    /// SAVE YOUR GAME?; remaster).
+    ThreeButton {
+        header: String,
+        body: String,
+        labels: [String; 3],
+        hot: Option<(usize, Btn)>,
+    },
+    /// The player dialogs ("WHO ARE YOU?", name prompts, TRANSFER SHELLS).
+    Users(UsersView),
+}
+
+/// The player dialogs' kinds, for their layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UsersKind {
+    List,
+    Prompt,
+    Transfer,
+}
+
+/// What a player dialog shows (built from `players::UserDialog`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UsersView {
+    pub kind: UsersKind,
+    pub title: String,
+    /// The prompt's question.
+    pub text: String,
+    /// List rows (all of them) and the selected one.
+    pub rows: Vec<String>,
+    pub selected: Option<usize>,
+    /// The text field's contents.
+    pub field: String,
+    /// Buttons that are drawn greyed (Rename/Delete on the create row).
+    pub dim: Vec<usize>,
+    pub hot: Option<(usize, Btn)>,
+}
+
+/// Where a player dialog's parts are, in screen pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsersLayout {
+    pub dialog: Rect,
+    pub list: Option<Rect>,
+    pub field: Option<Rect>,
+    pub buttons: Vec<(Rect, &'static str)>,
+}
+
+/// List row height (remaster `ProfileDialog._List`).
+pub const ROW_H: i32 = 16;
+
+/// The bubble's "If this is not you, click here." (remaster main menu).
+pub const SWITCH_USER_RECT: Rect = (55, 82, 230, 18);
+
+/// Layout of a player dialog, centred on the screen. Sizes and positions
+/// follow the remaster's `ProfileDialog`.
+pub fn users_layout(kind: UsersKind) -> UsersLayout {
+    let (w, h) = match kind {
+        UsersKind::List => (380, 315),
+        UsersKind::Prompt => (360, 220),
+        UsersKind::Transfer => (380, 305),
+    };
+    let (x, y) = ((W as i32 - w) / 2, (H as i32 - h) / 2);
+    let at = |(rx, ry, rw, rh): Rect| (x + rx, y + ry, rw, rh);
+    match kind {
+        UsersKind::List => UsersLayout {
+            dialog: (x, y, w, h),
+            list: Some(at((36, 61, 308, 130))),
+            field: None,
+            buttons: vec![
+                (at((27, 208, 160, 28)), "Rename"),
+                (at((193, 208, 160, 28)), "Delete"),
+                (at((27, 240, 160, 28)), "OK"),
+                (at((193, 240, 160, 28)), "Cancel"),
+                (at((27, 272, 326, 28)), "Transfer Shells"),
+            ],
+        },
+        UsersKind::Prompt => UsersLayout {
+            dialog: (x, y, w, h),
+            list: None,
+            field: Some(at((60, 108, 240, 30))),
+            buttons: vec![
+                (at((36, h - 36 - BTN_H, 140, BTN_H)), "OK"),
+                (at((184, h - 36 - BTN_H, 140, BTN_H)), "Cancel"),
+            ],
+        },
+        UsersKind::Transfer => UsersLayout {
+            dialog: (x, y, w, h),
+            list: Some(at((36, 74, 308, 128))),
+            field: Some(at((198, 212, 146, 26))),
+            buttons: vec![
+                (at((27, 252, 160, 28)), "OK"),
+                (at((193, 252, 160, 28)), "Cancel"),
+            ],
+        },
+    }
+}
+
+fn fill(out: &mut Rgba, (x, y, w, h): Rect, c: [u8; 3]) {
+    for j in y.max(0)..(y + h).min(out.height as i32) {
+        for i in x.max(0)..(x + w).min(out.width as i32) {
+            out.pixels[(j as u32 * out.width + i as u32) as usize] = [c[0], c[1], c[2], 255];
+        }
+    }
+}
+
+/// Darken a rect to 60% (a greyed button).
+fn dim(out: &mut Rgba, (x, y, w, h): Rect) {
+    for j in y.max(0)..(y + h).min(out.height as i32) {
+        for i in x.max(0)..(x + w).min(out.width as i32) {
+            let p = &mut out.pixels[(j as u32 * out.width + i as u32) as usize];
+            for v in &mut p[..3] {
+                *v = (*v as u32 * 6 / 10) as u8;
+            }
+        }
+    }
 }
 
 /// Fonts and images for the menus, and rendered layers by state.
@@ -127,6 +245,10 @@ pub struct MenuArt {
     f10: Option<ImageFont>,
     f12: Option<ImageFont>,
     hint: Option<ImageFont>,
+    /// The welcome's player name (`FONT_BLAMBOTPRO15`) and the player
+    /// list's rows (`FONT_CONTINUUMBOLD12`, remaster).
+    name: Option<ImageFont>,
+    rows: Option<ImageFont>,
     cache: HashMap<Layer, (Arc<Rgba>, (i32, i32))>,
     /// The app draws `IMAGE_SELECTORSCREEN` (HD / widescreen) under the
     /// menu itself, so the menu layers start transparent.
@@ -176,6 +298,8 @@ impl MenuArt {
             f10: f("data/JungleFever10outline.txt"),
             f12: f("data/JungleFever12outline.txt"),
             hint: f("data/BlambotPro8.txt"),
+            name: f("data/BlambotPro15.txt"),
+            rows: f("data/ContinuumBold12.txt"),
             cache: HashMap::new(),
             backdrop_below: false,
         }
@@ -247,8 +371,27 @@ impl MenuArt {
                 };
                 (im, (DIALOG_X, DIALOG_Y))
             }
+            Layer::Welcome { name, link } => (self.render_welcome(img, name, *link)?, (0, 0)),
+            Layer::ThreeButton {
+                header,
+                body,
+                labels,
+                hot,
+            } => {
+                let l = [labels[0].as_str(), labels[1].as_str(), labels[2].as_str()];
+                let (im, _) = self.three_button_dialog(img, header, body, l, *hot)?;
+                (im, (THREE_X, DIALOG_Y))
+            }
+            Layer::Users(v) => {
+                let d = users_layout(v.kind).dialog;
+                (self.render_users(img, v)?, (d.0, d.1))
+            }
         };
         let v = (Arc::new(v.0), v.1);
+        if self.cache.len() > 256 {
+            // Typed names make new layers every key; keep the cache small.
+            self.cache.clear();
+        }
         self.cache.insert(l.clone(), v.clone());
         Some(v)
     }
@@ -699,6 +842,289 @@ pub fn custom_cursor(img: &GameImages, (x, y): (i32, i32)) -> Option<crate::scen
         z: 1000.0,
         colour: [255; 3],
     })
+}
+
+/// Three-button dialogs are wider than the standard 348 (room for "Restart
+/// Level"; the remaster's are 380–400).
+const THREE_W: i32 = 480;
+const THREE_X: i32 = (W as i32 - THREE_W) / 2;
+
+fn three_button_rects(h: i32) -> [Rect; 3] {
+    let (left, _, right, bottom) = INSETS;
+    let inner = THREE_W - left - right;
+    let bw = (inner - 16) / 3;
+    let by = h - bottom - BTN_H;
+    [0, 1, 2].map(|k| (left + k * (bw + 8), by, bw, BTN_H))
+}
+
+impl MenuArt {
+    fn three_button_dialog(
+        &self,
+        img: &GameImages,
+        header: &str,
+        body: &str,
+        labels: [&str; 3],
+        hot: Option<(usize, Btn)>,
+    ) -> Option<(Rgba, [Rect; 3])> {
+        let h = self.dialog_height(img, body, 13)?;
+        let mut out = self.panel(img, THREE_W, h, header, body)?;
+        let rects = three_button_rects(h);
+        for (k, r) in rects.iter().enumerate() {
+            let s = hot.filter(|h| h.0 == k).map_or(Btn::Up, |h| h.1);
+            self.button(img, &mut out, *r, labels[k], s)?;
+        }
+        Some((out, rects))
+    }
+
+    /// Screen rects of a three-button dialog's buttons.
+    pub fn three_button_screen_rects(&self, img: &GameImages, body: &str) -> Option<[Rect; 3]> {
+        let h = self.dialog_height(img, body, 13)?;
+        Some(three_button_rects(h).map(|(x, y, w, hh)| (x + THREE_X, y + DIALOG_Y, w, hh)))
+    }
+
+    /// The bubble with "WELCOME BACK", the name and the switch link.
+    fn render_welcome(&self, img: &GameImages, name: &str, link: Btn) -> Option<Rgba> {
+        let (nf, hint) = (self.name.as_ref().or(self.f15.as_ref())?, self.hint.as_ref()?);
+        let mut out = Rgba::new_transparent(W, H);
+        let clip = (0, 0, W as i32, H as i32);
+        for (id, at) in [("IMAGE_SELECTORSPEECHBUBBLE", (45, 20)), ("IMAGE_WELCOMEBACK", (58, 33))] {
+            if let Some(i) = img.get(id) {
+                out.blit(i, (0, 0, i.width as i32, i.height as i32), at, [255; 3], clip);
+            }
+        }
+        let t = format!("{name}!");
+        let (rx, ry, rw, rh) = (45, 58, 250, 26);
+        let x = rx + (rw - nf.width(t.as_bytes())) / 2;
+        let y = ry + (rh - nf.line_spacing()) / 2 + nf.ascent();
+        nf.draw(&mut out, t.as_bytes(), x, y, [8, 0, 120]);
+        let l = b"If this is not you, click here.";
+        let (lx, ly, lw, lh) = SWITCH_USER_RECT;
+        let colour = if link == Btn::Up { [8, 18, 120] } else { [102, 0, 153] };
+        let y = ly + (lh - hint.line_spacing()) / 2 + hint.ascent();
+        hint.draw(&mut out, l, lx + (lw - hint.width(l)) / 2, y, colour);
+        Some(out)
+    }
+
+    /// A player dialog: the panel and title, then its list, prompt text,
+    /// field and buttons.
+    fn render_users(&self, img: &GameImages, v: &UsersView) -> Option<Rgba> {
+        let (f10, f12) = (self.f10.as_ref()?, self.f12.as_ref()?);
+        let rows_font = self.rows.as_ref().unwrap_or(f12);
+        let lay = users_layout(v.kind);
+        let (dx, dy, w, h) = lay.dialog;
+        let local = |(x, y, rw, rh): Rect| (x - dx, y - dy, rw, rh);
+        let mut out = self.panel(img, w, h, &v.title, "")?;
+        let white = [255; 3];
+        if !v.text.is_empty() {
+            let mut y = 58 + f10.ascent();
+            for l in f10.wrap(&v.text, w - 60) {
+                f10.draw(&mut out, l.as_bytes(), (w - f10.width(l.as_bytes())) / 2, y, white);
+                y += f10.line_spacing();
+            }
+        }
+        if v.kind == UsersKind::Transfer {
+            let t = b"Transfer Shells to User";
+            f10.draw(&mut out, t, (w - f10.width(t)) / 2, 50 + f10.ascent(), white);
+            let a = b"Transfer Amount";
+            let fr = local(lay.field?);
+            f10.draw(&mut out, a, 40, fr.1 + (fr.3 - f10.line_spacing()) / 2 + f10.ascent(), white);
+        }
+        if let Some(r) = lay.list.map(local) {
+            let bg = if v.kind == UsersKind::Transfer { [51, 38, 23] } else { [0, 0, 0] };
+            fill(&mut out, r, bg);
+            let first = insaniquarium_sim::players::list_first(v.selected, v.rows.len());
+            let shown = (r.3 / ROW_H) as usize;
+            for (k, row) in v.rows.iter().enumerate().skip(first).take(shown) {
+                let ry = r.1 + (k - first) as i32 * ROW_H;
+                let sel = v.selected == Some(k);
+                if sel {
+                    fill(&mut out, (r.0, ry, r.2, ROW_H), [199, 18, 18]);
+                }
+                let c = if sel { [255, 217, 51] } else { [235, 235, 235] };
+                let tx = r.0 + (r.2 - rows_font.width(row.as_bytes())) / 2;
+                let ty = ry + (ROW_H - rows_font.line_spacing()) / 2 + rows_font.ascent();
+                rows_font.draw(&mut out, row.as_bytes(), tx, ty, c);
+            }
+        }
+        if let Some(r) = lay.field.map(local) {
+            fill(&mut out, r, [255, 255, 255]);
+            fill(&mut out, (r.0 + 1, r.1 + 1, r.2 - 2, r.3 - 2), [16, 16, 16]);
+            let t = format!("{}_", v.field);
+            let ty = r.1 + (r.3 - f12.line_spacing()) / 2 + f12.ascent();
+            f12.draw(&mut out, t.as_bytes(), r.0 + 6, ty, white);
+        }
+        for (k, (r, label)) in lay.buttons.iter().enumerate() {
+            let s = v.hot.filter(|h| h.0 == k && !v.dim.contains(&k)).map_or(Btn::Up, |h| h.1);
+            self.button(img, &mut out, local(*r), label, s)?;
+            if v.dim.contains(&k) {
+                dim(&mut out, local(*r));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// How a player dialog is drawn: its own panel, or a standard dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsersShow {
+    Panel(UsersView),
+    Simple {
+        header: String,
+        body: String,
+        labels: Vec<String>,
+    },
+}
+
+/// What the player dialog `d` shows for `roster` (texts: Deluxe's and the
+/// remaster's, which agree).
+pub fn users_show(
+    d: &insaniquarium_sim::players::UserDialog,
+    roster: &insaniquarium_sim::players::Roster,
+) -> UsersShow {
+    use insaniquarium_sim::players::{Prompt, UserDialog};
+    let view = |kind, title: &str| UsersView {
+        kind,
+        title: title.into(),
+        text: String::new(),
+        rows: Vec::new(),
+        selected: None,
+        field: String::new(),
+        dim: Vec::new(),
+        hot: None,
+    };
+    match d {
+        UserDialog::List { selected } => UsersShow::Panel(UsersView {
+            rows: std::iter::once("(Create a New User)".to_string())
+                .chain(roster.players.iter().map(|p| p.name.to_uppercase()))
+                .collect(),
+            selected: Some(*selected),
+            dim: if *selected == 0 { vec![0, 1] } else { Vec::new() },
+            ..view(UsersKind::List, "WHO ARE YOU?")
+        }),
+        UserDialog::Prompt { kind, text } => {
+            let (title, ask) = match kind {
+                Prompt::NewUser { .. } => {
+                    ("(Create a New User)".to_string(), "Please enter your name.".to_string())
+                }
+                Prompt::Rename(i) => (
+                    "Rename".to_string(),
+                    format!("Please enter a new name for '{}'.", roster.players[*i].name),
+                ),
+            };
+            UsersShow::Panel(UsersView {
+                text: ask,
+                field: text.clone(),
+                ..view(UsersKind::Prompt, &title)
+            })
+        }
+        UserDialog::Transfer {
+            targets,
+            selected,
+            amount,
+        } => UsersShow::Panel(UsersView {
+            rows: targets
+                .iter()
+                .map(|&i| roster.players[i].name.to_uppercase())
+                .collect(),
+            selected: *selected,
+            field: amount.clone(),
+            ..view(UsersKind::Transfer, "TRANSFER SHELLS")
+        }),
+        UserDialog::ConfirmDelete(i) => UsersShow::Simple {
+            header: "Are You Sure?".into(),
+            body: format!(
+                "This will permanently remove '{}' from the player roster!",
+                roster.players[*i].name
+            ),
+            labels: vec!["Yes".into(), "No".into()],
+        },
+        UserDialog::NotAllowed => UsersShow::Simple {
+            header: "Not Allowed".into(),
+            body: "You need to beat the first tank before you can transfer shells.".into(),
+            labels: vec!["OK".into()],
+        },
+    }
+}
+
+/// The list row under `p` in a player dialog with `rows` rows.
+pub fn users_row_at(v: &UsersView, p: (i32, i32)) -> Option<usize> {
+    let r = users_layout(v.kind).list?;
+    if !inside(r, p) {
+        return None;
+    }
+    let first = insaniquarium_sim::players::list_first(v.selected, v.rows.len());
+    let k = first + ((p.1 - r.1) / ROW_H) as usize;
+    (k < v.rows.len()).then_some(k)
+}
+
+pub const CONTINUE_HEADER: &str = "CONTINUE GAME?";
+pub const CONTINUE_BODY: &str = "Do you want to continue your current game or restart the level?";
+pub const CONTINUE_LABELS: [&str; 3] = ["Continue", "Restart Level", "Cancel"];
+pub const SAVE_HEADER: &str = "SAVE YOUR GAME?";
+pub const SAVE_BODY: &str =
+    "Do you want to save your progress in this level before returning to the main menu?";
+pub const SAVE_LABELS: [&str; 3] = ["Save", "Don't save", "Cancel"];
+
+/// remaster: C50 the final battle's dialogs over a blank screen (header,
+/// body, button labels; `main.gd _finish_boss`).
+pub fn notice_text(n: insaniquarium_sim::game::Notice) -> (String, String, Vec<String>) {
+    use insaniquarium_sim::game::Notice;
+    match n {
+        Notice::Congratulations { saved, total } => (
+            "CONGRATULATIONS!".into(),
+            format!(
+                "You saved {saved} of {total} pets and earned 5000 shells.\nPresto the Tadpole is now unlocked."
+            ),
+            vec!["Main menu".into()],
+        ),
+        Notice::PetsDevoured { hp_left } => (
+            "THE PETS WERE DEVOURED!".into(),
+            format!("Cyrax had {hp_left} hit points left."),
+            vec!["Try again".into(), "Main menu".into()],
+        ),
+    }
+}
+
+/// remaster: C49 the main menu's "N SHELLS" label opens the store.
+pub const STORE_LABEL_RECT: Rect = (357, 326, 217, 20);
+
+/// remaster: C49 the BONUS PET STORE dialog (`main.gd _show_store`).
+pub fn store_text(
+    d: insaniquarium_sim::game::StoreDialog,
+    p: &insaniquarium_sim::profile::Profile,
+) -> (String, String, Vec<String>) {
+    use insaniquarium_sim::bonus::{Offer, bonus_price};
+    use insaniquarium_sim::game::StoreDialog;
+    let header = "BONUS PET STORE".to_string();
+    match d {
+        StoreDialog::Offer => {
+            let n = p.bonus_purchases;
+            let name = match Offer::for_purchase(n) {
+                Offer::Pet(20) => "Brinkley",
+                Offer::Pet(21) => "Nostradamus",
+                Offer::Pet(22) => "Stanley",
+                Offer::Pet(_) => "Walter",
+                Offer::Upgrade(4) => "4 Pet Limit",
+                Offer::Upgrade(_) => "7 Pet Virtual Tank Limit",
+                Offer::None => "",
+            };
+            (
+                header,
+                format!(
+                    "{name}\nPrice: {} shells\nYou have: {} shells",
+                    bonus_price(n),
+                    p.shells
+                ),
+                vec!["Buy".into(), "Close".into()],
+            )
+        }
+        StoreDialog::NotEnough => (header, "Not enough shells.".into(), vec!["Close".into()]),
+        StoreDialog::SoldOut => (
+            header,
+            "You have bought everything the store offers.".into(),
+            vec!["Close".into()],
+        ),
+    }
 }
 
 pub const LEAVE_BODY: &str = "Do you want to return to the\nmain menu?\n\nYour game will be saved.";

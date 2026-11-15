@@ -1,0 +1,272 @@
+//! Remaster modules t_80a..d: the in-game adventure screen (`native_view`): level setup
+//! per mode, ticking, input, board events → sounds, game over / win, bonus rounds, shop
+//! buttons and drawing. Our counterparts: `Board` (input, events, sounds), `Game` (screens,
+//! music); drawing lives in insaniquarium-app.
+//!
+//! The remaster view is made with seed 7 (`h_80_view.gd`); boards here use the same seed
+//! with the convention of `remaster_parity.rs` (`seed`, `seed ^ 0x5eed`). The remaster's
+//! board tick (`board["tick"]`) is our `level_ticks` (ours `tick` also runs while paused).
+
+mod draw;
+mod events;
+mod input;
+mod setup;
+
+use crate::reg::Reg;
+use insaniquarium_sim::Board;
+use insaniquarium_sim::difficulty::Difficulty;
+use insaniquarium_sim::fish::FishKind;
+use insaniquarium_sim::game::{Game, Screen};
+use insaniquarium_sim::music::{ALIEN, MAIN, MusicState, Track};
+use insaniquarium_sim::profile::Profile;
+use insaniquarium_sim::shop::{SLOTS, Slot};
+use insaniquarium_sim::sound::Sound;
+use serde_json::{Map, Value, json};
+use sexy_core::rand::MtRand;
+
+pub fn register(r: &mut Reg) {
+    setup::register(r);
+    input::register(r);
+    events::register(r);
+    draw::register(r);
+}
+
+/// The remaster test view's seed.
+const SEED: u32 = 7;
+
+fn rngs() -> (MtRand, MtRand) {
+    (MtRand::new(SEED), MtRand::new(SEED ^ 0x5eed))
+}
+
+/// An Adventure board at `tank`-`level` with `pets`, classic rules, at the
+/// view's difficulty (the remaster's menu default "Normal", C06).
+fn board_pets(tank: i32, level: i32, pets: &[i32]) -> Board {
+    let (a, b) = rngs();
+    let mut b = Board::start_level_with(crate::reg::RULES, a, b, tank, level, pets);
+    b.rules = crate::reg::RULES;
+    b.set_difficulty(Difficulty::Normal);
+    b
+}
+
+fn board(tank: i32, level: i32) -> Board {
+    board_pets(tank, level, &[])
+}
+
+/// A game opened at `tank`-`level` with a fresh profile (no pets), as the remaster's
+/// view starts a level (with its music). Level 6 is the tank's bonus round.
+fn game(tank: i32, level: i32) -> Game {
+    let mut p = Profile::default();
+    p.tank = tank;
+    p.level = level;
+    let (a, b) = rngs();
+    let mut g = Game::new_with(crate::reg::RULES, p, a, b);
+    if let Screen::Tank(b) = &mut g.screen {
+        b.rules = crate::reg::RULES;
+    }
+    g.set_difficulty(Difficulty::Normal);
+    g
+}
+
+fn gb(g: &Game) -> &Board {
+    g.board().expect("tank screen")
+}
+
+fn gb_mut(g: &mut Game) -> &mut Board {
+    match &mut g.screen {
+        Screen::Tank(b) => b,
+        _ => panic!("not on the tank screen"),
+    }
+}
+
+/// The remaster's `Audio` name for one of our samples (the same sound file).
+fn snd(s: Sound) -> &'static str {
+    match s {
+        Sound::DropFood => "drop",
+        Sound::Slurp => "slurp",
+        Sound::Slurp2 => "slurp2",
+        Sound::Slurp3 => "slurp3",
+        Sound::Points => "points",
+        Sound::Points2 => "points2",
+        Sound::Points3 => "points3",
+        Sound::Points4 => "points4",
+        Sound::Splash => "splash",
+        Sound::Splash2 => "splash2",
+        Sound::Splash3 => "splash3",
+        Sound::Buy => "buy",
+        Sound::Grow => "grew",
+        Sound::Die => "starved",
+        Sound::Buzzer => "buzz",
+        Sound::Awooga => "warning",
+        Sound::Roar => "roar",
+        Sound::Roar2 => "roar2",
+        Sound::Roar3 => "roar3",
+        Sound::Zap => "zap",
+        Sound::Zzam => "zzam",
+        Sound::Ricochet => "ricochet",
+        Sound::Hit => "hit",
+        Sound::Chomp => "eat",
+        Sound::Chomp2 => "eaten",
+        Sound::Explode => "explosion",
+        Sound::Explosion1 => "explosion1",
+        Sound::Diamond => "diamond",
+        Sound::Hatch => "won",
+        Sound::Bubbles => "bubbles",
+        Sound::NikoOpen => "nikoopen",
+        Sound::NikoClose => "nikoclose",
+        Sound::Pearl => "pearl",
+        Sound::Punch => "punch130",
+        Sound::Baby => "baby",
+        Sound::Fart => "fart",
+        Sound::Fart2 => "fart2",
+        Sound::Sing => "sing",
+        Sound::Unleash => "unleash",
+        Sound::Sonar => "sonar",
+        Sound::Heal => "revive",
+        Sound::Eel1 => "eel1",
+        Sound::Eel2 => "eel2",
+        Sound::Eel3 => "eel3",
+        Sound::TapGlass => "tapglass",
+        Sound::Treasure => "chest",
+        Sound::BonusCollect => "bonuscollect",
+        Sound::Sfx => "punch",
+        Sound::Guffaw => "guffaw",
+        Sound::Missle => "missile",
+        Sound::Interfer => "interfer",
+        Sound::Rattle => "rattle",
+        Sound::SplashBig => "splashbig",
+        Sound::EvilLaff => "evillaff",
+        Sound::Explosion4 => "explosion4",
+    }
+}
+
+/// This step's sounds, as remaster names.
+fn sounds(b: &Board) -> Vec<&'static str> {
+    b.sounds.iter().map(|p| snd(p.sound)).collect()
+}
+
+/// The remaster music name of what is playing: the alien song while it isn't fading out,
+/// else the main track, named by its start order (`audio_manager.gd` MUSIC table).
+fn music_name(m: &MusicState) -> String {
+    let on = |t: &Track| t.playing && (t.volume > 0.0 || t.fade > 0.0);
+    let a = &m.tracks[ALIEN as usize];
+    if on(a) && a.fade >= 0.0 {
+        return if a.order == 0 {
+            "alien_intro".into()
+        } else {
+            "alien".into()
+        };
+    }
+    let t = &m.tracks[MAIN as usize];
+    if !on(t) {
+        return String::new();
+    }
+    match t.order {
+        0 => "world1".into(),
+        12 => "world2".into(),
+        25 => "world3".into(),
+        37 => "world4".into(),
+        45 => "menu".into(),
+        49 => "vtank".into(),
+        58 => "bonus".into(),
+        o => format!("insaniq2_o{o}"),
+    }
+}
+
+/// Fish counts by the remaster's kind names (only kinds present).
+fn kinds(b: &Board) -> Value {
+    let mut m = Map::new();
+    for (k, n) in [
+        ("fish", b.guppies.len()),
+        ("oscar", b.carnivores.len()),
+        ("breeder", b.breeders.len()),
+        ("ultra", b.ultravores.len()),
+        ("grubber", b.guppycrunchers.len()),
+        ("gekko", b.beetlemunchers.len()),
+        ("penta", b.starcatchers.len()),
+    ] {
+        if n > 0 {
+            m.insert(k.into(), json!(n));
+        }
+    }
+    Value::Object(m)
+}
+
+/// The shop bar as shown: {slot: "$price"} for revealed buttons.
+fn hud(b: &Board) -> Value {
+    let mut m = Map::new();
+    for s in Slot::ALL {
+        let i = s as usize;
+        if b.shop.revealed[i] && b.shop.position[i].is_some() {
+            m.insert(i.to_string(), json!(format!("${}", b.shop.price[i])));
+        }
+    }
+    Value::Object(m)
+}
+
+/// Slots the level's bar uses.
+/// The tank's shop bays (the remaster's `_buttons`, one per `BAY_ITEM[tank]` entry,
+/// whatever the level): the slots the tank's bar lays out on its last level, where none
+/// is unmapped. A level's unmapped and hidden slots are `hud`'s business.
+fn slots(b: &Board) -> Vec<usize> {
+    let bar = insaniquarium_sim::shop::Shop::adventure(b.tank, 5);
+    (0..SLOTS).filter(|&i| bar.position[i].is_some()).collect()
+}
+
+/// Reveal every used slot and set the money (`unlock_all` in the remaster tests).
+fn unlock_all(b: &mut Board, money: i32) {
+    for s in Slot::ALL {
+        b.shop.reveal(s, false);
+    }
+    b.money = money;
+}
+
+/// The message line's text while it shows (the remaster's `hint_text`).
+fn hint(b: &Board) -> String {
+    if b.message.visible() {
+        b.message.text.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// The pet id of a swimming pet.
+fn fish_pet_id(k: FishKind) -> Option<i32> {
+    Some(match k {
+        FishKind::Itchy => 2,
+        FishKind::Prego => 3,
+        FishKind::Zorf => 4,
+        FishKind::Vert => 6,
+        FishKind::Meryl => 8,
+        FishKind::Wadsworth => 9,
+        FishKind::Seymour => 10,
+        FishKind::Shrapnel => 11,
+        FishKind::Gumbo => 12,
+        FishKind::Blip => 13,
+        FishKind::Nimbus => 15,
+        FishKind::Amp => 16,
+        FishKind::Gash => 17,
+        FishKind::Angie => 18,
+        FishKind::Presto => 19,
+        FishKind::Brinkley => 20,
+        FishKind::Nostradamus => 21,
+        FishKind::Stanley => 22,
+        FishKind::Walter => 23,
+        _ => return None,
+    })
+}
+
+/// Every pet in the tank (floor and swimming), by id.
+fn pet_ids(b: &Board) -> Vec<i32> {
+    let mut v: Vec<i32> = b
+        .pets
+        .iter()
+        .map(|p| p.id)
+        .chain(b.fish_pets.iter().filter_map(|f| fish_pet_id(f.kind)))
+        .collect();
+    v.sort();
+    v
+}
+
+fn pet_count(b: &Board) -> usize {
+    b.pets.len() + b.fish_pets.len()
+}

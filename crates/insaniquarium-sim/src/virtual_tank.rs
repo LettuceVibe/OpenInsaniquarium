@@ -36,6 +36,32 @@ pub const MAX_PELLETS: usize = 6;
 /// at 0 (spec §8.17). Not applied: shells belong to the Adventure profile.
 pub const REMASTER_START_SHELLS: i32 = 200;
 
+/// Pets on display without / with the bonus store's "7 Pet Virtual Tank
+/// Limit" (`VV PET_TANK_LIMIT`, `_pet_limit`; spec §5.6).
+pub const PET_LIMIT: usize = 3;
+pub const PET_LIMIT_BONUS: usize = 7;
+/// Longest fish name, in characters (the name line edits' `max_length`).
+pub const NAME_MAX: usize = 32;
+
+/// The pet display limit for a profile with `bonus_purchases` bonus-store
+/// purchases: the 6th item is the 7-pet limit (`PR BONUS_STORE`,
+/// `bonus-screen.md`).
+pub fn pet_limit(bonus_purchases: i32) -> usize {
+    if bonus_purchases >= 6 {
+        PET_LIMIT_BONUS
+    } else {
+        PET_LIMIT
+    }
+}
+
+/// A typed fish name as it is kept (`VV _name_new_fish`, `_begin_rename`):
+/// trimmed of surrounding whitespace; `None` when nothing is left (the
+/// name doesn't change).
+pub fn clean_name(typed: &str) -> Option<String> {
+    let t = typed.trim();
+    (!t.is_empty()).then(|| t.chars().take(NAME_MAX).collect())
+}
+
 /// Mood labels 0..5 (`VM 22`); mood 6 picks from [`MOOD_TOP`].
 pub const MOOD_LABELS: [&str; 6] = [
     "Horribly Depressed",
@@ -138,17 +164,17 @@ impl Species {
         Species::ALL.into_iter().find(|s| s.key() == k)
     }
 
-    /// Default name. remaster: the remaster calls the Guppycruncher and
-    /// Beetlemuncher "Grubber" and "Gekko" (their class names); these are
-    /// the Adventure shop's names.
+    /// Default name (`VM FISH_NAMES`). remaster: the remaster names the
+    /// Guppycruncher and Beetlemuncher "Grubber" and "Gekko" (their class
+    /// names), not the Adventure shop's names; followed (spec §3.9).
     pub fn name(self) -> &'static str {
         match self {
             Species::Guppy => "Guppy",
             Species::Carnivore => "Carnivore",
             Species::Ultravore => "Ultravore",
-            Species::Beetlemuncher => "Beetlemuncher",
+            Species::Beetlemuncher => "Gekko",
             Species::Starcatcher => "Starcatcher",
-            Species::Guppycruncher => "Guppycruncher",
+            Species::Guppycruncher => "Grubber",
             Species::Breeder => "Breeder",
             Species::SylvesterFish => "Sylvester Fish",
             Species::BallFish => "Ball Fish",
@@ -158,21 +184,44 @@ impl Species {
 
     /// The feed-bar option this species eats (`VM CLASS_OPTION`, spec
     /// §3.2): −1 = click pellets. Options 4–7 (the virtual-only species'
-    /// foods) aren't ported (phase 6); those species eat pellets here.
+    /// foods) are reported as the remaster does, but the feed bar only
+    /// offers the ported ones ([`VirtualTank::feed_bar_options`]); those
+    /// species eat pellets here.
     pub fn food_option(self) -> i32 {
         match self {
-            Species::Carnivore | Species::Guppycruncher => 0,
+            Species::Carnivore | Species::Guppycruncher | Species::BiFish => 0,
             Species::Starcatcher => 1,
             Species::Beetlemuncher => 2,
             Species::Ultravore => 3,
+            Species::SylvesterFish => 4,
+            Species::BallFish => 7,
             _ => -1,
         }
     }
 
-    /// Grows through stages 0..2 by meals. remaster: only guppies grow in
-    /// the remaster; Breeders grow too here, so they can give birth.
+    /// Grows through stages 0..2 by meals: only guppies (`VM feed`).
+    /// remaster: C44 — Breeders used to grow here too.
     pub fn grows(self) -> bool {
-        matches!(self, Species::Guppy | Species::Breeder)
+        matches!(self, Species::Guppy)
+    }
+
+    /// Half the board body's size: the record's centre is its body's
+    /// top-left plus this (`VV 1155`; the Ultravore's body is 160 px).
+    pub fn half_size(self) -> i32 {
+        if self == Species::Ultravore { 80 } else { 40 }
+    }
+}
+
+/// A special diet (`f0`) → its feed-bar option (`VM SPECIAL_DIET_OPTION`).
+pub fn diet_option(f0: i32) -> Option<i32> {
+    match f0 {
+        1000 => Some(0),
+        1005 => Some(3),
+        1006 => Some(4),
+        5 => Some(5),
+        3 => Some(6),
+        4 => Some(7),
+        _ => None,
     }
 }
 
@@ -270,7 +319,8 @@ pub struct VirtualTank {
     pub upgrades: Upgrades,
     pub settings: VtSettings,
     pub fish: Vec<VtFish>,
-    /// Displayed pet ids (phase 5; stored only).
+    /// Displayed pet ids (profile pet order), in the order they were put
+    /// in (spec §5.6).
     pub pets: Vec<i32>,
     pub owned_backdrops: Vec<i32>,
     pub selected_backdrop: i32,
@@ -300,6 +350,74 @@ pub struct DropEvent {
     pub shells: i32,
     /// A Guppycruncher's rising larva instead of a falling shell.
     pub larva: bool,
+}
+
+/// A draw `0..n` for the shell-drop baselines: the port's [`MtRand`], or
+/// [`GodotRng`] where a remaster test seeds Godot's generator.
+pub trait DropRng {
+    fn below(&mut self, n: u32) -> u32;
+}
+
+impl DropRng for MtRand {
+    fn below(&mut self, n: u32) -> u32 {
+        self.next_range(n)
+    }
+}
+
+/// Godot 4's `RandomNumberGenerator` (PCG32, `RandomPCG`), which the
+/// remaster's Virtual Tank draws from (remaster: C45): `seed`, `randi` and
+/// `randf`. The remaster seeds its VT stream with `randomize()`
+/// (unseeded), so no seed reproduces a remaster session; the screen's
+/// `vt_rng` (shell-drop baselines, feed-bar x) is one of these, seeded from
+/// the screen's [`MtRand`], and seeded remaster tests set it (T2548, T3494).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GodotRng {
+    state: u64,
+    inc: u64,
+}
+
+impl GodotRng {
+    /// `PCG_DEFAULT_INC_64`, the stream Godot's `RandomPCG` uses.
+    const INC: u64 = 1_442_695_040_888_963_407;
+    const MUL: u64 = 6_364_136_223_846_793_005;
+
+    /// `rng.seed = seed` (`pcg32_srandom_r(seed, INC)`).
+    pub fn new(seed: u64) -> Self {
+        let mut r = GodotRng {
+            state: 0,
+            inc: (Self::INC << 1) | 1,
+        };
+        r.randi();
+        r.state = r.state.wrapping_add(seed);
+        r.randi();
+        r
+    }
+
+    /// `randi()`: the next 32-bit output (`pcg32_random_r`).
+    pub fn randi(&mut self) -> u32 {
+        let old = self.state;
+        self.state = old.wrapping_mul(Self::MUL).wrapping_add(self.inc);
+        let x = (((old >> 18) ^ old) >> 27) as u32;
+        x.rotate_right((old >> 59) as u32)
+    }
+
+    /// `randf()`: Godot 4's `RandomPCG::randf`, in `[0, 1]`. One draw picks
+    /// the exponent (its leading zeros), a second the mantissa (top and
+    /// bottom bits forced to 1), as an `f32`.
+    pub fn randf(&mut self) -> f32 {
+        let proto = self.randi();
+        if proto == 0 {
+            return 0.0;
+        }
+        let m = (self.randi() | 0x8000_0001) as f32;
+        m * 2f32.powi(-32 - proto.leading_zeros() as i32)
+    }
+}
+
+impl DropRng for GodotRng {
+    fn below(&mut self, n: u32) -> u32 {
+        self.randi() % n
+    }
 }
 
 /// Whole days since the Unix epoch in local time (`VM day_number`):
@@ -344,9 +462,11 @@ pub fn mood_label(mood: i32, variant: i32) -> &'static str {
 }
 
 /// `VM drop_interval`: ticks between shell drops for a baseline and mood.
+/// The mood is capped at 6 but not raised to 0: a negative mood makes the
+/// interval longer (remaster: C44, T2491).
 pub fn drop_interval(baseline: i32, mood: i32) -> i32 {
     let b = baseline.clamp(DROP_BASE_MIN, DROP_BASE_MIN + 199);
-    (b - mood.clamp(0, MOOD_MAX) * DROP_MOOD_STEP).max(DROP_INTERVAL_FLOOR)
+    (b - mood.min(MOOD_MAX) * DROP_MOOD_STEP).max(DROP_INTERVAL_FLOOR)
 }
 
 impl VtFish {
@@ -417,9 +537,9 @@ impl VtFish {
                 _ => 1,
             },
             Species::Guppy => [0, 2, 5, 10, 20][s.clamp(0, 4) as usize],
-            // The Guppycruncher's drop is a larva worth 7 (tick_drops).
-            Species::Guppycruncher => 7,
-            Species::Starcatcher | Species::Breeder => 0,
+            // The Guppycruncher's drop is a larva worth 7 (tick_drops), not
+            // a shell (remaster: C44, T2520).
+            Species::Guppycruncher | Species::Starcatcher | Species::Breeder => 0,
         }
     }
 
@@ -443,6 +563,17 @@ impl VtFish {
 
     pub fn mood_label(&self) -> &'static str {
         mood_label(self.mood, self.mood_variant)
+    }
+
+    /// `VM food_option`: a special diet overrides the species' option.
+    pub fn food_option(&self) -> i32 {
+        diet_option(self.f0).unwrap_or_else(|| self.species.food_option())
+    }
+
+    /// The remaster's record position: the body's centre (`VV 1155`).
+    pub fn centre(&self) -> (i32, i32) {
+        let h = self.species.half_size();
+        (self.x + h, self.y + h)
     }
 }
 
@@ -635,6 +766,36 @@ impl VirtualTank {
         true
     }
 
+    /// `VM toggle_pet`: take pet `id` out of the tank if it is displayed,
+    /// else put it in when fewer than `limit` are. Whether anything changed.
+    pub fn toggle_pet(&mut self, id: i32, limit: usize) -> bool {
+        if let Some(i) = self.pets.iter().position(|&p| p == id) {
+            self.pets.remove(i);
+            return true;
+        }
+        if self.pets.len() >= limit {
+            return false;
+        }
+        self.pets.push(id);
+        true
+    }
+
+    /// Tank Setup's Prev / Next (`VV _build_setup`): the owned backdrop
+    /// before / after the selected one, wrapping. (An unowned selection
+    /// counts as index −1, as the remaster's `find`.)
+    pub fn cycle_backdrop(&mut self, step: i32) {
+        let n = self.owned_backdrops.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let idx = self
+            .owned_backdrops
+            .iter()
+            .position(|&b| b == self.selected_backdrop)
+            .map_or(-1, |i| i as i32);
+        self.selected_backdrop = self.owned_backdrops[(idx + step).rem_euclid(n) as usize];
+    }
+
     /// `VM sell_backdrop`: ids < 6, owned, and not the last one.
     pub fn sell_backdrop(&mut self, id: i32, shells: &mut i32) -> bool {
         if !(0..6).contains(&id)
@@ -654,23 +815,26 @@ impl VirtualTank {
     /// The shell-drop half of `VM step` (`move = false`), once per tick
     /// while the tank is shown: each fish's counter, and a drop when it
     /// reaches the interval for its mood. One draw for each new baseline.
-    pub fn tick_drops(&mut self, rng: &mut MtRand) -> Vec<DropEvent> {
+    pub fn tick_drops(&mut self, rng: &mut impl DropRng) -> Vec<DropEvent> {
         let mut out = Vec::new();
         if !self.settings.allow_shell_drops {
             return out;
         }
         for f in &mut self.fish {
             if f.drop_baseline == 0 {
-                f.drop_baseline = DROP_BASE_MIN + rng.next_range(200) as i32;
+                f.drop_baseline = DROP_BASE_MIN + rng.below(200) as i32;
             }
             f.drop_counter += 1;
             if f.drop_counter >= drop_interval(f.drop_baseline, f.mood) {
                 f.drop_counter = 0;
-                f.drop_baseline = DROP_BASE_MIN + rng.next_range(200) as i32;
+                f.drop_baseline = DROP_BASE_MIN + rng.below(200) as i32;
+                // Offsets are from the body's centre, as the remaster's
+                // records hold it (remaster: C46).
+                let (cx, cy) = f.centre();
                 if f.species == Species::Guppycruncher {
                     out.push(DropEvent {
-                        x: f.x + 4,
-                        y: f.y - 10,
+                        x: cx + 4,
+                        y: cy - 10,
                         shells: 7,
                         larva: true,
                     });
@@ -683,8 +847,8 @@ impl VirtualTank {
                             (5, 10)
                         };
                         out.push(DropEvent {
-                            x: f.x + dx,
-                            y: f.y + dy,
+                            x: cx + dx,
+                            y: cy + dy,
                             shells: v,
                             larva: false,
                         });
@@ -696,16 +860,24 @@ impl VirtualTank {
     }
 
     /// The feed-bar options for the fish in the tank, distinct and sorted
-    /// (`VM feed_options`): only the ported ones, 0..=3.
+    /// (`VM feed_options`), 0..=7.
     pub fn feed_options(&self) -> Vec<i32> {
         let mut v: Vec<i32> = self
             .fish
             .iter()
-            .map(|f| f.species.food_option())
+            .map(VtFish::food_option)
             .filter(|&o| o >= 0)
             .collect();
         v.sort_unstable();
         v.dedup();
+        v
+    }
+
+    /// The options the feed bar offers: [`Self::feed_options`] without
+    /// 4–7, whose foods aren't built (spec §3.2, phase 6).
+    pub fn feed_bar_options(&self) -> Vec<i32> {
+        let mut v = self.feed_options();
+        v.retain(|&o| o <= 3);
         v
     }
 
@@ -1069,7 +1241,7 @@ mod tests {
         assert_eq!(s.feed(100, 0), Some(0));
         assert_eq!(s.feed(100, 0), Some(0));
         assert_eq!(s.feed(100, 0), Some(5));
-        assert_eq!(s.stage, 0, "only guppies and Breeders grow");
+        assert_eq!(s.stage, 0, "only guppies grow");
     }
 
     #[test]
@@ -1079,7 +1251,8 @@ mod tests {
         assert_eq!(drop_interval(4400, 3), 4400 - 1620);
         assert_eq!(drop_interval(4320, 6), 1080);
         assert_eq!(drop_interval(9999, 6), 4519 - 3240, "baseline clamped");
-        assert_eq!(drop_interval(0, 9), 1080, "mood clamped");
+        assert_eq!(drop_interval(0, 9), 1080, "mood capped at 6");
+        assert_eq!(drop_interval(4320, -1), 4860, "negative mood not raised");
         // A mood-6 carnivore drops 5 shells every 1080..1279 ticks.
         let (mut t, id) = tank_with(Species::Carnivore);
         t.fish_mut(id).unwrap().mood = 6;
@@ -1222,5 +1395,12 @@ mod tests {
         assert_eq!(junk.fish[0].name, "Guppy");
         assert_eq!((junk.next_id, junk.store_seed), (5, 77));
         assert_eq!(junk.owned_backdrops, vec![0]);
+    }
+
+    #[test]
+    fn godot_rng_matches_godot() {
+        // The remaster's T2548: seeds 1..3, first `randi() % 200`.
+        let first: Vec<u32> = (1..=3).map(|s| GodotRng::new(s).randi() % 200).collect();
+        assert_eq!(first, [97, 50, 44]);
     }
 }

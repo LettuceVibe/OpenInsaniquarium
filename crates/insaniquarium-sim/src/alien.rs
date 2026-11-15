@@ -62,6 +62,8 @@ pub struct Alien {
     pub has_submerged: bool,
     pub widget_x: i32,
     pub widget_y: i32,
+    /// remaster: the board's `rules.remaster`, set before each update (C36).
+    pub remaster: bool,
 }
 
 /// What an alien tick asks the board to do.
@@ -148,6 +150,7 @@ impl Alien {
             has_submerged: false,
             widget_x: x,
             widget_y: y,
+            remaster: false,
         };
         // Kinds 5 and 6 walk the floor at y 280 (alien-kind5.md#constructor).
         if matches!(kind, 5 | 6) {
@@ -302,6 +305,18 @@ impl Alien {
         if self.eat_delay > 0 {
             self.eat_delay -= 1;
         }
+        self.fire_step(guppies, hidden, out);
+        self.widget_x = self.x as i32;
+        self.widget_y = self.y as i32;
+        if out.volley.is_none() {
+            self.animate();
+        }
+        out.died = self.health <= 0.0;
+    }
+
+    /// The shot counter and volley request of kinds 5 and 6 (the part of
+    /// `update` after the move). The board fires the volley.
+    pub fn fire_step(&mut self, guppies: &[&Fish], hidden: &[bool], out: &mut AlienOut) {
         // Firing (alien-kind5.md#32, alien-kind6.md#32): while prey exists
         // the timer runs; past the interval a volley (the board picks the
         // targets), then a new interval `rand(50) + 150`.
@@ -346,12 +361,6 @@ impl Alien {
                 ]);
             }
         }
-        self.widget_x = self.x as i32;
-        self.widget_y = self.y as i32;
-        if out.volley.is_none() {
-            self.animate();
-        }
-        out.died = self.health <= 0.0;
     }
 
     /// Gus's chase (alien-kind4.md#30..#32): food first (list order, a
@@ -464,7 +473,8 @@ impl Alien {
             out.ate = self.eat_test(guppies, hidden, prefer);
             // The "ate" hook (`0x004d45a0`), kind 4: the gulp and 15 HP,
             // inside this update (before its timers and death check).
-            if out.ate.is_some() {
+            // remaster: C36, the remaster's Gus loses nothing.
+            if out.ate.is_some() && !self.remaster {
                 self.cooldown = 10;
                 self.health -= 15.0;
             }
@@ -600,8 +610,9 @@ impl Alien {
             let dy = cy - (g.widget_y + h);
             if g.is_ultravore() {
                 dx.abs() < 70 && dy.abs() < 85
-            } else if self.kind == 20 {
-                // remaster: a mini's box is ±30 × ±30.
+            } else if self.kind == 20 && g.kind == crate::fish::FishKind::Itchy {
+                // remaster: a mini's box is ±30 × ±30 for a pet (the final
+                // battle's stand-ins); a fish's is the common one (C36).
                 dx.abs() < 30 && dy.abs() < 30
             } else {
                 dx.abs() < 45 && dy.abs() < 65
@@ -980,6 +991,12 @@ impl DeadAlien {
     /// The non-RNG part of `DeadAlien::Update` (`0x004f6050`), after the
     /// debris bursts: fade, drift and sink.
     pub fn drift(&mut self) {
+        self.drift_with(false);
+    }
+
+    /// [`Self::drift`]; `floor_after`: remaster: C36, a wreck (kinds 5/6)
+    /// is put back on the floor after the move, not before it.
+    pub fn drift_with(&mut self, floor_after: bool) {
         if self.life < 105 {
             self.fade -= 0.02;
             if self.fade < 0.0 {
@@ -1004,11 +1021,15 @@ impl DeadAlien {
         }
         // Kinds 5/6 lie on the floor: y ≤ 280 before the move
         // (alien-kind5.md#44).
-        if matches!(self.kind, 5 | 6) && self.y > 280.0 {
+        let floor = matches!(self.kind, 5 | 6);
+        if floor && !floor_after && self.y > 280.0 {
             self.y = 280.0;
         }
         self.x += self.vx;
         self.y += self.vy;
+        if floor && floor_after && self.y > 280.0 {
+            self.y = 280.0;
+        }
         self.widget_x = self.x as i32;
         self.widget_y = self.y as i32;
     }

@@ -16,8 +16,10 @@
 //!   beetle coins, chests) go to a scratch list and vanish (§3.5: "don't
 //!   port the twin diamonds").
 //! - No prey among owned fish: carnivores and Guppycrunchers hunt feeder
-//!   guppies only, Ultravores feeder carnivores only (§3.9: "the port must
-//!   make VT fish uneatable by fish").
+//!   guppies only (§3.9: "the port must make VT fish uneatable by fish").
+//!   The other feed-bar foods (options 1–7) are not board objects: they
+//!   are `VirtualScreen::foods`, eaten by steering the records (§3.3), so
+//!   the board's stars, larvæ and feeder carnivores stay empty.
 //! - No waves, no game over, no messages, no growth by Adventure rules
 //!   (VT growth comes from meals, `virtual_tank.rs`).
 
@@ -26,19 +28,11 @@ use crate::alien::Shot;
 use crate::coin::CoinStep;
 use crate::fish::{Fish, FishEnv, World};
 use crate::food::FoodStep;
-use crate::larva::Larva;
 
 /// Hunger floor that keeps VT fish alive (`VV 1132`).
 const MIN_HUNGER: i32 = 5;
 /// Feeder hunger: well fed, so they never chase pellets (`VV 1136–1139`).
 const FEEDER_HUNGER: i32 = 900;
-/// Where feed-bar larvæ come to rest (top-left y); the Beetlemuncher's
-/// bite box reaches it from its floor (`fish.rs` `bite_larva`).
-/// remaster: the remaster feeds a falling "beetle" food; this port drops a
-/// Larva the Beetlemuncher's own AI hunts.
-pub const LARVA_REST_Y: f64 = 330.0;
-/// Fall speed of a feed-bar larva (px/tick), as a coin's.
-const LARVA_FALL: f64 = 1.5;
 
 impl Board {
     /// `Board::Update` in Virtual Tank mode, after the clock and pause
@@ -78,13 +72,6 @@ impl Board {
                 }
             }
         }
-        // Feed-bar larvæ sink to their resting height.
-        for l in &mut self.larvae {
-            if l.y < LARVA_REST_Y {
-                l.y = (l.y + LARVA_FALL).min(LARVA_REST_Y);
-                l.widget_y = l.y as i32;
-            }
-        }
         let hunger_before: Vec<(u32, i32)> = self.owned_hunger();
         let env = FishEnv::default();
         let mut scratch_coins = Vec::new();
@@ -121,13 +108,14 @@ impl Board {
                     lure: None,
                     fed: false,
                     babies: $babies,
+                    remaster: self.rules.remaster,
                 }
             };
         }
         // Owned guppies and the feeders: pellets only.
         {
             let mut w = world!(&[], &mut Vec::new(), &[], &mut Vec::new(), &mut Vec::new());
-            for f in self.guppies.iter_mut().chain(&mut self.feeders) {
+            for f in &mut self.guppies {
                 update_keeping_stage(f, env, &mut w);
             }
         }
@@ -146,7 +134,14 @@ impl Board {
             }
         }
         remove_indices(&mut self.feeders, eaten);
-        // Beetlemunchers eat the feed-bar larvæ.
+        {
+            let mut w = world!(&[], &mut Vec::new(), &[], &mut Vec::new(), &mut Vec::new());
+            for f in &mut self.feeders {
+                update_keeping_stage(f, env, &mut w);
+            }
+        }
+        // Beetlemunchers (no larvæ on this board: their food is a
+        // `VirtualScreen` food).
         let mut larvae_eaten = Vec::new();
         {
             let mut w = world!(
@@ -161,7 +156,7 @@ impl Board {
             }
         }
         remove_indices(&mut self.larvae, larvae_eaten);
-        // Ultravores hunt feeder carnivores only; Breeders eat pellets and
+        // Ultravores hunt feeder carnivores only (none here); Breeders eat pellets and
         // their babies become feeder guppies.
         let mut ultra_eaten = Vec::new();
         let mut babies = Vec::new();
@@ -187,6 +182,7 @@ impl Board {
             }
         }
         remove_indices(&mut self.feeder_carnivores, ultra_eaten);
+        self.update_vt_pets();
         // Feeder carnivores swim but never hunt (no prey list).
         {
             let mut w = world!(&[], &mut Vec::new(), &[], &mut Vec::new(), &mut Vec::new());
@@ -201,8 +197,8 @@ impl Board {
                 self.feeders.push(b);
             }
         }
-        // Starcatchers eat the feed-bar stars (coin kind 3) with their own
-        // AI; no $200 coin in return.
+        // Starcatchers swim with their own AI (no coins to eat here; their
+        // star food is a `VirtualScreen` food).
         for k in 0..self.starcatchers.len() {
             let out = self.starcatchers[k].update(false, &self.coins, &mut self.rng);
             if let Some((ci, ..)) = out.ate {
@@ -225,7 +221,7 @@ impl Board {
             }
         }
         self.shots.retain_mut(Shot::update);
-        // Feed-bar stars fall and wait on the floor until eaten.
+        // Board coins (none are added in VT mode) fall and wait on the floor.
         let mut i = 0;
         while i < self.coins.len() {
             match self.coins[i].update_with(false, false) {
@@ -240,6 +236,88 @@ impl Board {
         }
         self.message.update();
         self.tick += 1;
+    }
+
+    /// Put the displayed pets in the tank (spec §5.6): the board's pets are
+    /// replaced by `ids`, in that order, each placed by `AddPet`'s draws.
+    pub fn vt_set_pets(&mut self, ids: &[i32]) {
+        self.pets.clear();
+        self.fish_pets.clear();
+        for &id in ids {
+            self.add_pet(id);
+        }
+    }
+
+    /// The displayed pets' update (spec §5.6). remaster: the remaster runs
+    /// the Adventure pet AI on its twin board and deletes every coin it
+    /// makes; here pets run their Adventure update with what a Virtual Tank
+    /// has: no coins to collect (the feed-bar stars are hidden from them),
+    /// no aliens, and no owned fish as prey (Gash sees no guppies). What
+    /// they make that pays in Adventure (coins, pearls, bombs, notes) is
+    /// dropped. Zorf's food falls as a pellet (up to the pellet limit),
+    /// Brinkley eats pellets, Prego's babies join the feeder guppies.
+    /// The original's VT pet branches (`docs/re/objects/pet-*.md`: Meryl
+    /// 4320, the sleepy flag, …) are not applied.
+    fn update_vt_pets(&mut self) {
+        let coins = std::mem::take(&mut self.coins);
+        for i in 0..self.pets.len() {
+            self.update_pet(i);
+        }
+        self.coins = coins;
+        self.pearls.clear();
+        let hungry = self
+            .guppies
+            .iter()
+            .chain(&self.breeders)
+            .any(|g| g.hunger < 300);
+        let brinkley = self
+            .fish_pets
+            .iter()
+            .any(|f| f.kind == crate::fish::FishKind::Brinkley);
+        for i in 0..self.fish_pets.len() {
+            let ctx = crate::itchy::PetCtx {
+                aliens: &[],
+                hungry,
+                guppies: &[],
+                coins: &[],
+                foods: &self.foods,
+                reveal_due: false,
+                corpses: &[],
+                brinkley,
+                balled: &[],
+                missiles: &[],
+                heads: &[],
+                remaster: false,
+                level_ticks: 0,
+            };
+            let out = self.fish_pets[i].update_fish_pet(ctx, &mut self.rng);
+            if let Some((x, y, motion)) = out.food
+                && self.foods.len() < crate::virtual_tank::MAX_PELLETS
+            {
+                let mut f = crate::food::Food::new_thrown(x, y, motion, &mut self.rng);
+                f.update();
+                self.foods.push(f);
+            }
+            if let Some(fi) = out.eat
+                && fi < self.foods.len()
+            {
+                self.foods.remove(fi);
+            }
+            if self.fish_pets[i].is_prego() {
+                let born = out.birth.is_some();
+                if let Some((x, y)) = out.birth
+                    && self.feeders.len() < crate::virtual_tank::MAX_FEEDERS
+                {
+                    let mut b = Fish::new(x, y, &mut self.rng);
+                    b.announces = false;
+                    b.hunger = FEEDER_HUNGER;
+                    self.feeders.push(b);
+                    self.play(0x108, crate::sound::Sound::Baby);
+                }
+                let n = self.guppies.len() + self.feeders.len();
+                self.fish_pets[i].finish_prego(born, n);
+            }
+        }
     }
 
     /// `(vt_id, hunger)` of every owned VT fish, in a fixed list order.
@@ -271,43 +349,26 @@ impl Board {
         true
     }
 
-    /// A feeder guppy (feed-bar option 0, `VV _drop_special` 293–307):
-    /// splashes in from the top at `x`.
-    pub fn vt_add_feeder(&mut self, x: i32) {
-        let mut f = Fish::new(x, 105, &mut self.rng);
+    /// A feeder guppy (feed-bar option 0, `VV _drop_special` 293–307): a
+    /// bought guppy (`NT spawn_bought_guppy`: x and y draws, the
+    /// constructor, splashing in from y 30 at 18–22 px/tick, the damping
+    /// timer) moved to `x`, flagged as prey.
+    pub fn vt_add_feeder(&mut self, x: f64) {
+        let sx = self.rng.next_range(520) as i32 + 20;
+        let sy = self.rng.next_range(265) as i32 + 105;
+        let mut f = Fish::new(sx, sy, &mut self.rng);
         f.announces = false;
+        f.vy = f64::from(self.rng.next_range(5) + 18);
+        (f.y, f.widget_y) = (30.0, 30);
+        f.vy_damp_timer = self.rng.next_range(10) as i32 + 45;
+        (f.x, f.widget_x) = (x, x as i32);
         f.hunger = FEEDER_HUNGER;
-        f.y = 70.0;
-        f.vy = 6.0;
-        f.widget_y = 70;
         self.feeders.push(f);
-        self.play(0x118, crate::sound::Sound::DropFood);
+        self.vt_play_drop();
     }
 
-    /// A feeder carnivore for Ultravores (feed-bar option 3). remaster: the
-    /// remaster feeds Ultravores a falling food instead.
-    pub fn vt_add_feeder_carnivore(&mut self, x: i32) {
-        let mut f = Fish::new_carnivore(x, 105, &mut self.rng);
-        f.hunger = FEEDER_HUNGER;
-        f.y = 70.0;
-        f.vy = 6.0;
-        f.widget_y = 70;
-        self.feeder_carnivores.push(f);
-        self.play(0x118, crate::sound::Sound::DropFood);
-    }
-
-    /// A falling star for Starcatchers (feed-bar option 1). remaster: the
-    /// remaster's "star" food; the original's Starcatcher eats stars
-    /// (`docs/re/objects/starcatcher.md`), so this is a star coin.
-    pub fn vt_add_star(&mut self, x: i32) {
-        self.coins
-            .push(crate::coin::Coin::new(x, 70, crate::coin::kind::STAR));
-        self.play(0x118, crate::sound::Sound::DropFood);
-    }
-
-    /// A falling larva for Beetlemunchers (feed-bar option 2).
-    pub fn vt_add_larva(&mut self, x: i32) {
-        self.larvae.push(Larva::new(x, 70));
+    /// DROPFOOD for a feed-bar food.
+    pub fn vt_play_drop(&mut self) {
         self.play(0x118, crate::sound::Sound::DropFood);
     }
 }

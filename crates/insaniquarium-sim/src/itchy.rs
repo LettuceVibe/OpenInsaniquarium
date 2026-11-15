@@ -235,6 +235,38 @@ impl Fish {
         Some(true)
     }
 
+    /// remaster: C29, the remaster's `walter_click`: the same gates, but he
+    /// faces his vx (else his last facing, right at 0), the glove appears
+    /// beside him at once, the 5th punch tires him, and on tank 5 punches
+    /// aren't counted (C28). Returns whether he punched.
+    pub fn walter_click(&mut self, tank5: bool) -> bool {
+        if self.eat_timer != 0 || self.glove.is_some() || self.tired > 0 || self.turn_timer != 0 {
+            return false;
+        }
+        let right = if self.vx < 0.0 {
+            false
+        } else if self.vx > 0.0 {
+            true
+        } else {
+            self.facing >= 0.0
+        };
+        let mut g = crate::missile::Glove::new(right);
+        g.widget_x = self.widget_x - if right { 20 } else { 60 };
+        g.widget_y = self.widget_y;
+        self.glove = Some(g);
+        if !tank5 {
+            self.punches += 1;
+            if self.punches > 4 {
+                self.tired = 360;
+                self.punches = 0;
+                self.mode = 0;
+            }
+        }
+        self.cel = 0;
+        self.eat_timer = 40;
+        true
+    }
+
     /// Does a click land on Walter's widget (80 × 80 minus the mouse
     /// insets: 10 off the top, 15 off the bottom)?
     pub fn walter_hit(&self, x: i32, y: i32) -> bool {
@@ -286,7 +318,24 @@ impl Fish {
     pub fn update_fish_pet(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         // WidgetContainer::Update (0x0046c4f0) increments +0x28 every tick.
         self.age += 1;
+        // remaster: C34, `_fpet_ability` counts its drop counter on every
+        // calm tick even for the pets with no timed ability. Nothing reads
+        // it for these six; it only mirrors the remaster's state.
+        let idle_count = ctx.remaster
+            && ctx.aliens.is_empty()
+            && matches!(
+                self.kind,
+                FishKind::Seymour
+                    | FishKind::Presto
+                    | FishKind::Gumbo
+                    | FishKind::Itchy
+                    | FishKind::Angie
+                    | FishKind::Nimbus
+            );
         let mut out = self.update_fish_pet_kind(ctx, rng);
+        if idle_count {
+            self.coin_timer += 1;
+        }
         if self.reverting {
             // Reverted at step 7: the update returned there; the board
             // replaces the pet with Presto at its widget spot, which the
@@ -317,9 +366,21 @@ impl Fish {
     /// `_fpet_ability` off there, tank5-and-bonus.md §2.8): it only swims,
     /// no chase and no ability. remaster: every pet uses the plain
     /// cycle / 2 swim animation here, not its own cycle shape.
-    pub fn update_final_pet(&mut self, rng: &mut MtRand) {
+    pub fn update_final_pet(&mut self, rng: &mut MtRand, remaster: bool) {
         self.age += 1;
         self.swim_and_reroll(rng);
+        if remaster && self.kind == FishKind::Walter {
+            // remaster: C28, Walter's glove isn't updated there (it never
+            // finishes), but his own animation runs down the punch timer.
+            self.damping_timers();
+            self.drift_by_vx_bucket();
+            self.clamp_pet();
+            self.edge_steer();
+            self.walter_anim();
+            self.update_facing();
+            self.integrate();
+            return;
+        }
         self.swim_tail(2, 19, 1);
     }
 
@@ -583,7 +644,9 @@ impl Fish {
         } else if self.blink && ctx.guppy_outside(self) {
             self.coin_timer = 100;
         }
-        if ctx.aliens.is_empty() {
+        // remaster: C33, a flying missile is danger too.
+        let calm = ctx.aliens.is_empty() && !(ctx.remaster && !ctx.missiles.is_empty());
+        if calm {
             if self.blink {
                 self.blink = false;
                 self.coin_timer = 30;
@@ -610,6 +673,10 @@ impl Fish {
         self.clamp_pet();
         self.edge_steer();
         self.animate();
+        // remaster: his cel runs off the level clock: tick / 3 mod 10.
+        if ctx.remaster && self.turn_timer == 0 {
+            self.cel = (ctx.level_ticks / 3).rem_euclid(10);
+        }
         self.integrate();
         out
     }
@@ -714,10 +781,22 @@ impl Fish {
     fn update_brinkley(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         let mut out = PetFishOut::default();
         self.pre_update();
-        if self.timer_23c != 0 {
-            self.timer_23c -= 1;
-        }
-        if ctx.aliens.is_empty() && !ctx.foods.is_empty() && self.timer_23c == 0 {
+        // remaster: C31, the digest timer counts down instead of the chase
+        // (`_fpet_engage`): one more tick between meals.
+        let chase = if ctx.remaster {
+            if self.timer_23c > 0 {
+                self.timer_23c -= 1;
+                false
+            } else {
+                ctx.aliens.is_empty() && !ctx.foods.is_empty()
+            }
+        } else {
+            if self.timer_23c != 0 {
+                self.timer_23c -= 1;
+            }
+            ctx.aliens.is_empty() && !ctx.foods.is_empty() && self.timer_23c == 0
+        };
+        if chase {
             self.chase_eat(ctx, &mut out);
         } else {
             self.swim_modes_calm();
@@ -733,8 +812,10 @@ impl Fish {
         self.damping_timers();
         self.drift_by_vx_bucket();
         let s = self.vx.abs();
+        // remaster: C31, no extra sink of his own.
         #[allow(clippy::float_cmp)]
-        if s == 0.0 {
+        if ctx.remaster {
+        } else if s == 0.0 {
             self.y += 1.0;
         } else if s <= 1.0 {
             self.y += 0.75;
@@ -825,8 +906,19 @@ impl Fish {
     /// widget position when he ate (during the chase, before this tick's
     /// move).
     pub fn brinkley_ate(&mut self, wx: i32, wy: i32) -> Option<(i32, i32, i32)> {
+        self.brinkley_ate_with(wx, wy, false)
+    }
+
+    /// [`Self::brinkley_ate`] under the board's rules.
+    pub fn brinkley_ate_with(
+        &mut self,
+        wx: i32,
+        wy: i32,
+        remaster: bool,
+    ) -> Option<(i32, i32, i32)> {
         self.count_240 += 1;
-        self.timer_23c = 45;
+        // remaster: C31, a longer digest (108 ticks).
+        self.timer_23c = if remaster { 108 } else { 45 };
         let n = self.count_240;
         if n % 3 != 0 {
             return None;
@@ -872,6 +964,54 @@ impl Fish {
         out
     }
 
+    /// Stanley's shoot-down pick (`0x004e55d0`, pet-stanley.md): with the
+    /// cooldown at 0, the kind-0 missile closest to its fish, at least 5
+    /// ticks in flight and not yet shot. Resets his shot clock and opens
+    /// his mouth; returns the missile's index. The board makes the draw.
+    pub fn stanley_intercept(&mut self, ctx: &PetCtx<'_>) -> Option<usize> {
+        if self.timer_23c != 0 {
+            return None;
+        }
+        let mut best = 100_000_000;
+        let mut pick = None;
+        // remaster: C32, kind 1 too, ranked batted kind 1 > kind 1 >
+        // kind 0, then by distance (a better rank always takes over).
+        let mut prio = 0;
+        for m in ctx.missiles {
+            if m.launch >= 11 || m.shot || m.kind > 1 {
+                continue;
+            }
+            let Some((tx, ty)) = m.target else { continue };
+            let np = if !ctx.remaster || m.kind == 0 {
+                if prio != 0 {
+                    continue;
+                }
+                prio
+            } else if !m.bounced {
+                if prio > 1 {
+                    continue;
+                }
+                1
+            } else {
+                2
+            };
+            let dx = (m.widget_x + 40) - (tx + 40);
+            let dy = (m.widget_y + 40) - (ty + 40);
+            let d = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
+            if d < best || np != prio {
+                best = d;
+                pick = Some(m.index);
+            }
+            prio = np;
+        }
+        let i = pick?;
+        self.coin_timer = 0;
+        if self.eat_timer == 0 {
+            self.eat_timer = 10;
+        }
+        Some(i)
+    }
+
     /// Stanley (pet-stanley.md#update-0x004f7ad0-id-22): always swims; his
     /// abilities run every tick: the grow counter follows the aliens, and
     /// every 101 ticks a ball goes at the nearest alien without one.
@@ -899,32 +1039,9 @@ impl Fish {
             self.grow -= 1;
         }
         self.coin_timer += 1;
-        // Shooting down missiles (`0x004e55d0`, pet-stanley.md): with the
-        // cooldown at 0, the kind-0 missile closest to its fish, at least 5
-        // ticks in flight and not yet shot. The board makes the draw.
-        if self.timer_23c == 0 {
-            let mut best = 100_000_000;
-            let mut pick = None;
-            for m in ctx.missiles {
-                if m.launch >= 11 || m.shot || m.kind > 1 {
-                    continue;
-                }
-                let Some((tx, ty)) = m.target else { continue };
-                let dx = (m.widget_x + 40) - (tx + 40);
-                let dy = (m.widget_y + 40) - (ty + 40);
-                let d = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
-                if d < best {
-                    best = d;
-                    pick = Some(m.index);
-                }
-            }
-            if let Some(i) = pick {
-                out.shoot_missile = Some((i, (self.widget_x + 40, self.widget_y + 10)));
-                self.coin_timer = 0;
-                if self.eat_timer == 0 {
-                    self.eat_timer = 10;
-                }
-            }
+        // Shooting down missiles (`0x004e55d0`): [`Self::stanley_intercept`].
+        if let Some(i) = self.stanley_intercept(&ctx) {
+            out.shoot_missile = Some((i, (self.widget_x + 40, self.widget_y + 10)));
         }
         if self.coin_timer > self.coin_interval {
             self.coin_timer = 0;
@@ -1029,7 +1146,15 @@ impl Fish {
         self.drift_by_vx_bucket();
         self.clamp_pet();
         self.edge_steer();
-        // Animation, id 23: no turning while the glove exists (vx = 0).
+        self.walter_anim();
+        self.update_facing();
+        self.integrate();
+        out
+    }
+
+    /// Walter's animation (id 23): no turning while the glove exists
+    /// (vx = 0); the punch timer runs down when not turning.
+    fn walter_anim(&mut self) {
         if self.glove.is_some() {
             if (self.facing > 0.0 && self.vx < 0.0) || (self.facing < 0.0 && self.vx > 0.0) {
                 self.vx = 0.0;
@@ -1068,9 +1193,6 @@ impl Fish {
                 (self.swim_cycle / 2 - 19).abs()
             };
         }
-        self.update_facing();
-        self.integrate();
-        out
     }
 
     /// Blip (pet-blip.md): Itchy's swimming; on the first update past
@@ -1078,7 +1200,8 @@ impl Fish {
     fn update_blip(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         let mut out = PetFishOut::default();
         self.pre_update();
-        out.reveal_shop = ctx.reveal_due;
+        // remaster: C33, a Presto-made Blip (`c230`) never scans.
+        out.reveal_shop = ctx.reveal_due && !(ctx.remaster && self.presto);
         self.swim_modes_calm();
         self.mode_timer += 1;
         self.reroll_timer += 1;
@@ -1099,11 +1222,14 @@ impl Fish {
         let mut out = PetFishOut::default();
         self.pre_update();
         let food_ok = ctx.aliens.is_empty();
-        if ctx.coins.iter().len() > 0 || !ctx.foods.is_empty() {
+        let any = ctx.coins.iter().len() > 0 || !ctx.foods.is_empty();
+        // remaster: C33, no chase at all while an alien is in.
+        if any && (!ctx.remaster || food_ok) {
             self.divisor = 0.5;
             self.chase_toss(ctx, food_ok, &mut out);
         } else {
-            self.divisor = 1.8;
+            // remaster: C33, his divisor stays 0.5.
+            self.divisor = if ctx.remaster { 0.5 } else { 1.8 };
             self.swim_modes_calm();
         }
         self.mode_timer += 1;
@@ -1158,7 +1284,8 @@ impl Fish {
             }
         }
         let Some((w, h)) = target else {
-            self.divisor = 1.8;
+            // remaster: C33, his divisor stays 0.5.
+            self.divisor = if ctx.remaster { 0.5 } else { 1.8 };
             return;
         };
         if self.mode_timer >= 5 {
@@ -1190,7 +1317,8 @@ impl Fish {
             let h = f64::from(h);
             if cy > h + 42.0 {
                 if self.vy > -2.0 {
-                    self.vy -= 0.6;
+                    // remaster: C33, the far-below climb is 0.3 too.
+                    self.vy -= if ctx.remaster { 0.3 } else { 0.6 };
                 }
             } else if cy < h + 30.0 {
                 if self.vy < 3.0 {
@@ -1212,7 +1340,9 @@ impl Fish {
         }) {
             out.toss_coin = Some((i, (self.y - 25.0) as i32));
         }
+        // remaster: C33, one toss a tick: a coin, else a pellet.
         if food_ok
+            && !(ctx.remaster && out.toss_coin.is_some())
             && let Some(i) = ctx.foods.iter().position(|f| {
                 (px - f64::from(f.widget_x + 20)).abs() < 30.0
                     && (py - f64::from(f.widget_y + 20)).abs() < 30.0
@@ -1552,6 +1682,11 @@ impl Fish {
     /// The rest of Prego's update, after the board placed any newborn
     /// (`guppies` = the guppy count including it, for the next interval).
     pub fn finish_prego(&mut self, born: bool, guppies: usize) {
+        self.finish_prego_rules(born, guppies, false);
+    }
+
+    /// [`Fish::finish_prego`] under the board's rules.
+    pub fn finish_prego_rules(&mut self, born: bool, guppies: usize, remaster: bool) {
         if born {
             self.coin_interval = if guppies > 10 {
                 2000
@@ -1567,12 +1702,19 @@ impl Fish {
         self.edge_steer();
         // Slot 89, id 3: in the last 219 ticks before a birth she doesn't
         // turn; a reversal stops her instead.
+        let mut stopped_from = None;
         if self.coin_timer > self.coin_interval - 220
             && ((self.facing > 0.0 && self.vx < 0.0) || (self.facing < 0.0 && self.vx > 0.0))
         {
+            stopped_from = Some(self.vx);
             self.vx = 0.0;
         }
         self.animate();
+        if remaster && let Some(vx) = stopped_from {
+            // remaster: C34, `_animate_pet` turns her face by the speed it
+            // read before the stop, so the next tick's swim isn't a reversal.
+            self.facing = vx;
+        }
         self.integrate();
     }
 
@@ -1738,6 +1880,10 @@ pub struct PetCtx<'a> {
     pub missiles: &'a [MissileView],
     /// Each Bilaterus's leading-head widget position (`+0xf4`), for Gash.
     pub heads: &'a [(i32, i32)],
+    /// remaster: the board's `rules.remaster` (C31, C33).
+    pub remaster: bool,
+    /// remaster: the level clock (`board["tick"]`), for Wadsworth's cel.
+    pub level_ticks: i32,
 }
 
 /// What Stanley sees of a missile (pet-stanley.md#shooting-down-missiles-0x004e55d0).
@@ -1747,6 +1893,8 @@ pub struct MissileView {
     pub kind: i32,
     pub launch: i32,
     pub shot: bool,
+    /// remaster: C32, a batted kind 1 (`flag`), for Stanley's rank.
+    pub bounced: bool,
     pub widget_x: i32,
     pub widget_y: i32,
     /// Its target fish's widget position.

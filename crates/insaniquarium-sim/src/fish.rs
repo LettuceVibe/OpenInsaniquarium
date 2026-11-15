@@ -94,6 +94,10 @@ pub enum FishKind {
 pub struct Fish {
     /// `+0x8c`
     pub kind: FishKind,
+    /// remaster: C03, the board's insertion number (`Board::stamp_new`;
+    /// 0 until stamped, always 0 under Deluxe rules).
+    pub seq: u64,
+
     /// `+0x158`, `+0x160`
     pub x: f64,
     pub y: f64,
@@ -161,6 +165,9 @@ pub struct Fish {
     pub timer_f8: i32,
     /// `+0xa0`: hungry→fed colour fade (0 = none, drawn at `n·255/5`).
     pub fade: i32,
+    /// remaster: C25, the hunger at the start of the last update (the
+    /// remaster's `rprev`; `None` before the first remaster update).
+    pub hunger_prev: Option<i32>,
     /// `+0x208`: vy damping timer (also gates bubbles).
     pub vy_damp_timer: i32,
     /// `+0x20c`, `+0x218`: x push timer and push velocity.
@@ -279,6 +286,9 @@ pub struct World<'a> {
     /// Guppies Breeders gave birth to this tick (constructed, shadow drawn);
     /// the board adds them to the guppy list.
     pub babies: &'a mut Vec<Fish>,
+    /// remaster: the board plays by the remaster's rules (`Rules::remaster`):
+    /// the hunger flash, the meal and nose draws, Beetles as coins.
+    pub remaster: bool,
 }
 
 impl World<'_> {
@@ -296,7 +306,15 @@ impl World<'_> {
     }
 
     /// `0x005384c0`: slurp (sample 0x138), variant picked by one draw.
+    /// remaster: C04, the remaster's meal makes no draw (its "eat" event
+    /// carries no sound variant), so neither does the slurp.
     fn play_slurp(&mut self) {
+        if self.remaster {
+            if self.sample_ready(0x138, 3) {
+                self.sounds.push(Sound::slurp(0).into());
+            }
+            return;
+        }
         if self.sample_ready(0x138, 3) {
             let r = self.rng.next_range(5);
             self.sounds.push(Sound::slurp(r).into());
@@ -324,6 +342,7 @@ impl Fish {
     fn blank(x: i32, y: i32) -> Self {
         Fish {
             kind: FishKind::Guppy,
+            seq: 0,
             x: f64::from(x),
             y: f64::from(y),
             vx: 0.0,
@@ -359,6 +378,7 @@ impl Fish {
             timer_10c: 0,
             timer_f8: 0,
             fade: 0,
+            hunger_prev: None,
             vy_damp_timer: 0,
             push_timer: 0,
             push: 0.0,
@@ -479,6 +499,56 @@ impl Fish {
     /// TODO(spec): the cursor-follow branch, coin drop and alien-present
     /// behaviour are not modelled yet.
     pub fn update(&mut self, env: FishEnv, w: &mut World<'_>) {
+        if !w.remaster || env.paused {
+            self.update_body(env, w);
+            return;
+        }
+        // remaster: C25, the flash is worked out at the start of the update
+        // from the hunger the previous update started with; what the update
+        // itself does to the Deluxe fade is dropped.
+        let (mut fade, mut up) = (self.fade, self.fade_to_hungry);
+        hunger_flash(&mut self.hunger_prev, self.hunger, &mut fade, &mut up);
+        self.update_body(env, w);
+        (self.fade, self.fade_to_hungry) = (fade, up);
+    }
+
+    // ---- remaster: C10, single-step hooks. The remaster's tests call one
+    // helper of the fish update; these run the same piece of ours alone.
+
+    /// The hunger step alone (slot 82, the remaster's `_hunger_slot82` /
+    /// `_breeder_hunger`): hunger, starving, and the food or prey chase.
+    /// True while chasing.
+    pub fn hunger_only(&mut self, env: FishEnv, w: &mut World<'_>) -> bool {
+        if self.is_carnivore() || self.is_beetlemuncher() || self.is_ultravore() {
+            self.update_hunger_carnivore(env, w)
+        } else if self.is_breeder() {
+            self.update_hunger_breeder(env, w)
+        } else {
+            self.update_hunger(env, w)
+        }
+    }
+
+    /// The pellet bite check alone (the remaster's `_eat_test` /
+    /// `_breeder_eat_test`).
+    pub fn eat_test_only(&mut self, w: &mut World<'_>) {
+        if self.is_breeder() {
+            self.eat_check_breeder(w);
+        } else {
+            self.eat_check(w);
+        }
+    }
+
+    /// One meal of `food` alone (the remaster's `_feed`): hunger, growth
+    /// and stage.
+    pub fn feed_only(&mut self, food: &Food, w: &mut World<'_>) {
+        if self.is_breeder() {
+            self.feed_breeder(food, w);
+        } else {
+            self.eat(food, w);
+        }
+    }
+
+    fn update_body(&mut self, env: FishEnv, w: &mut World<'_>) {
         // The crosshair counter while a missile is on it (`0x004d7020`).
         if self.missile.is_some() {
             self.crosshair = (self.crosshair + 1) % 20;
@@ -545,13 +615,14 @@ impl Fish {
                 self.update_coin(w);
             }
         }
+        let remaster = w.remaster;
         let rng = &mut *w.rng;
         self.damping_timers();
         self.drift_by_vx_bucket();
         if self.floor_y <= 320 {
             self.y -= 0.25;
         }
-        self.clamp_and_bubbles(rng);
+        self.clamp_and_bubbles(rng, remaster);
         self.edge_steer();
         self.animate();
         self.x += self.vx / self.divisor;
@@ -767,7 +838,10 @@ impl Fish {
             return false;
         }
         if self.hunger < 500 {
-            return if self.is_beetlemuncher() {
+            return if self.is_beetlemuncher() && w.remaster {
+                // remaster: C22/C24, its Beetles are kind-20 coins.
+                self.chase_beetle(w)
+            } else if self.is_beetlemuncher() {
                 self.chase_larva(w)
             } else if self.is_ultravore() {
                 self.chase_carnivore(w)
@@ -982,6 +1056,133 @@ impl Fish {
         let Some(_) = prey else { return false };
         self.bite_larva(w);
         true
+    }
+
+    /// remaster: C24, the remaster's `_gekko_seek`: the nearest uncollected
+    /// Beetle (a kind-20 coin, measured from the widget centre to the
+    /// coin's corner + 20), steering every 3rd update against the coin's
+    /// corner, then `_gekko_eat_test`.
+    fn chase_beetle(&mut self, w: &mut World<'_>) -> bool {
+        let (cx, cy) = (self.widget_x + self.size() / 2, self.widget_y + self.size() / 2);
+        let mut best = 100_000_000;
+        let mut target = None;
+        for (i, c) in w.coins.iter().enumerate() {
+            if c.kind == crate::coin::kind::BUG && !c.collected {
+                let dx = c.widget_x - cx + 20;
+                let dy = c.widget_y - cy + 20;
+                let d = dy.wrapping_mul(dy).wrapping_add(dx.wrapping_mul(dx));
+                if d < best {
+                    best = d;
+                    target = Some(i);
+                }
+            }
+        }
+        let gx = (self.x + 40.0) as i32;
+        let gy = (self.y + 45.0) as i32;
+        if self.mode_timer > 2 {
+            let Some(ti) = target else { return false };
+            self.mode_timer = 0;
+            let (tx, ty) = (w.coins[ti].widget_x, w.coins[ti].widget_y);
+            self.steer_to_beetle(gx, gy, tx, ty);
+            if self.anim_frame < 5 {
+                self.anim_frame += 1;
+            }
+        }
+        if target.is_none() {
+            return false;
+        }
+        self.beetle_eat_test(w);
+        true
+    }
+
+    /// remaster: C24, `_gekko_seek`'s steering against a Beetle whose
+    /// corner is (`tx`, `ty`), from the mouth (`gx`, `gy`).
+    fn steer_to_beetle(&mut self, gx: i32, gy: i32, tx: i32, ty: i32) {
+        let starving = self.hunger < 301;
+        let (big, mid, cap) = if starving {
+            (1.3, 0.2, 4.0)
+        } else {
+            (1.0, 0.1, 3.0)
+        };
+        let (dec, inc) = if tx + 40 < gx {
+            (Some(big), None)
+        } else if gx < tx + 32 {
+            (None, Some(big))
+        } else if tx + 38 < gx {
+            (Some(mid), None)
+        } else if gx < tx + 34 {
+            (None, Some(mid))
+        } else if tx + 36 < gx {
+            (Some(0.05), None)
+        } else if gx < tx + 36 {
+            (None, Some(0.05))
+        } else {
+            (None, None)
+        };
+        if let Some(d) = dec
+            && -cap < self.vx
+        {
+            self.vx -= d;
+        }
+        if let Some(i) = inc
+            && self.vx < cap
+        {
+            self.vx += i;
+        }
+        if starving {
+            let t = ty + 36;
+            if t < gy {
+                if -4.0 < self.vy {
+                    self.vy -= 1.3;
+                }
+            } else if gy < t && self.vy < 4.0 {
+                self.vy += 1.3;
+            }
+        } else if ty + 39 < gy {
+            if -3.0 < self.vy {
+                self.vy -= 1.0;
+            }
+        } else if gy < ty + 33 {
+            if self.vy < 3.0 {
+                self.vy += 1.0;
+            }
+        } else if ty + 36 < gy {
+            if -3.0 < self.vy {
+                self.vy -= 0.5;
+            }
+        } else if gy < ty + 36 && self.vy < 3.0 {
+            self.vy += 0.5;
+        }
+    }
+
+    /// remaster: C24, `_gekko_eat_test`: eat the first Beetle whose box
+    /// holds the mouth (x + 40, y + 40), or open the mouth at one near.
+    fn beetle_eat_test(&mut self, w: &mut World<'_>) {
+        let (x, y) = (self.x + 40.0, self.y + 40.0);
+        for i in 0..w.coins.len() {
+            let c = &w.coins[i];
+            if c.kind != crate::coin::kind::BUG || c.collected {
+                continue;
+            }
+            let (cx, cy) = (f64::from(c.widget_x), f64::from(c.widget_y));
+            if x < cx + 54.0 && cx + 18.0 < x && y < cy + 54.0 && cy + 18.0 < y {
+                w.coins.remove(i);
+                w.fed = true;
+                if w.sample_ready(0x113, 3) {
+                    w.sounds.push(Sound::Chomp.into());
+                }
+                self.hunger = (self.hunger + 700).min(1000);
+                if self.eat_timer == 0 {
+                    self.eat_timer = 8;
+                }
+                return;
+            }
+            if self.eat_timer == 0 && x < cx + 76.0 && cx - 4.0 < x && y < cy + 66.0 && cy + 6.0 < y
+            {
+                self.eat_timer = 20;
+                return;
+            }
+        }
     }
 
     /// Find prey (slot 85 @ `0x004ea3f0`): the nearest alive Larva.
@@ -1495,7 +1696,10 @@ impl Fish {
                     w.play_slurp();
                     let mut nose = Fish::new_nostradamus(self.widget_x, self.widget_y, w.rng);
                     nose.count_240 = 1;
-                    w.rng.next_range(5);
+                    // remaster: C02, no floor shadow, so no shadow draw.
+                    if !w.remaster {
+                        w.rng.next_range(5);
+                    }
                     w.potions.push(nose);
                     self.dead = true;
                     self.eaten = true;
@@ -1541,14 +1745,9 @@ impl Fish {
                         let x = self.widget_x + w.rng.next_range(30) as i32 - 10;
                         crate::alien::add_effect_shot_with(w.shots, w.rng, x, y, k, w.artifacts);
                     }
+                    // The 0x1e..0x21 chain (food.md level 3; C19).
                     if w.star_hints {
-                        message::show(
-                            w.message,
-                            w.hints,
-                            "Warning! Use star potions carefully!",
-                            false,
-                            0x1e,
-                        );
+                        message::show_chain_desc(w.message, w.hints, &message::POTION_DIED);
                     }
                     self.die(w);
                 }
@@ -1829,7 +2028,7 @@ impl Fish {
         }
     }
 
-    fn clamp_and_bubbles(&mut self, rng: &mut MtRand) {
+    fn clamp_and_bubbles(&mut self, rng: &mut MtRand, remaster: bool) {
         if f64::from(self.max_x) < self.x {
             self.x = f64::from(self.max_x);
         }
@@ -1842,7 +2041,8 @@ impl Fish {
         if self.vy_damp_timer > 0 && self.vy > 0.0 {
             // Bubble emission while rising out of a startle; positions only
             // feed the (cosmetic) bubble system but the RNG draws matter.
-            if self.vy_damp_timer > 30 {
+            // remaster: C02/C48, the remaster's fish update makes no bubble draws.
+            if self.vy_damp_timer > 30 && !remaster {
                 let n = if self.vy_damp_timer > 40 { 1 } else { 2 };
                 if rng.next_u31().is_multiple_of(n) {
                     self.emit_bubbles(rng);
@@ -1886,6 +2086,31 @@ impl Fish {
     }
 }
 
+/// remaster: C25, the remaster's `_hunger_flash` (NT), run at the start of
+/// an update: hunger falling through 304 since the last update starts the
+/// hungry flash at 1; a jump of more than 50 to 301 or more (a meal) starts
+/// the fed flash at 5; then the flash takes its step for this update.
+/// `prev` is the hunger the last update started with. `static`.
+pub fn hunger_flash(prev: &mut Option<i32>, hunger: i32, fade: &mut i32, up: &mut bool) {
+    let p = prev.unwrap_or(hunger);
+    if hunger <= 304 && p > 304 && hunger > p - 5 {
+        (*fade, *up) = (1, true);
+    } else if hunger > p + 50 && hunger >= 301 {
+        (*fade, *up) = (5, false);
+    }
+    *prev = Some(hunger);
+    if *fade > 0 {
+        if *up {
+            *fade += 1;
+            if *fade > 5 {
+                *fade = 0;
+            }
+        } else {
+            *fade -= 1;
+        }
+    }
+}
+
 /// `DeadFish` (type 0x1b, list `board+0x98`): a dead guppy rolling over,
 /// sinking and fading (`fish-guppy.md#dead-fish`). Cosmetic: no RNG.
 #[derive(Debug, Clone, PartialEq)]
@@ -1921,11 +2146,7 @@ impl DeadFish {
     pub fn from_fish(f: &Fish) -> Self {
         // `Fish::Die` passes the position as ints.
         let (x, y) = (f64::from(f.x as i32), f64::from(f.y as i32));
-        let vy = if y >= 115.0 && f.vy >= -3.0 {
-            f.vy - 2.0
-        } else {
-            f.vy - 1.0
-        };
+        let vy = Self::start_vy(y, f.vy);
         DeadFish {
             x,
             y,
@@ -1949,11 +2170,22 @@ impl DeadFish {
         }
     }
 
+    /// AddDeadFish's start rule: the body's vy − 2 (at y ≥ 115 and
+    /// vy ≥ −3), else − 1.
+    pub fn start_vy(y: f64, vy: f64) -> f64 {
+        if y >= 115.0 && vy >= -3.0 {
+            vy - 2.0
+        } else {
+            vy - 1.0
+        }
+    }
+
     /// A starved Starcatcher's corpse (`0x004f3c60`): kind 8, vy 0 (then
     /// AddDeadFish's start rule).
-    pub fn starcatcher(s: &crate::starcatcher::Starcatcher) -> Self {
+    /// `remaster`: the start rule runs on the body's own vy (C16).
+    pub fn starcatcher(s: &crate::starcatcher::Starcatcher, remaster: bool) -> Self {
         let (x, y) = (f64::from(s.x as i32), f64::from(s.y as i32));
-        let vy = if y >= 115.0 { -2.0 } else { -1.0 };
+        let vy = Self::start_vy(y, if remaster { s.vy } else { 0.0 });
         DeadFish {
             x,
             y,
@@ -1972,9 +2204,9 @@ impl DeadFish {
     }
 
     /// A starved Guppycruncher's corpse: kind 9, same path as Starcatcher.
-    pub fn guppycruncher(g: &crate::guppycruncher::Guppycruncher) -> Self {
+    pub fn guppycruncher(g: &crate::guppycruncher::Guppycruncher, remaster: bool) -> Self {
         let (x, y) = (f64::from(g.x as i32), f64::from(g.y as i32));
-        let vy = if y >= 115.0 { -2.0 } else { -1.0 };
+        let vy = Self::start_vy(y, if remaster { g.vy } else { 0.0 });
         DeadFish {
             x,
             y,
@@ -1995,6 +2227,13 @@ impl DeadFish {
     /// `DeadFish::Update` (`0x004f64e0`), unpaused ticks. Returns false
     /// when it's gone.
     pub fn update(&mut self) -> bool {
+        self.update_with(false)
+    }
+
+    /// [`Self::update`]; `remaster`: a Guppycruncher's corpse (kind 9)
+    /// rests like a Starcatcher's, at 370 and counting below 365 (C16).
+    pub fn update_with(&mut self, remaster: bool) -> bool {
+        let as_star = self.kind == 8 || (remaster && self.kind == 9);
         if (0..=10).contains(&self.turn) {
             self.turn -= 1;
             self.cel = self.turn;
@@ -2026,7 +2265,7 @@ impl DeadFish {
         // Kind 8 (Starcatcher) counts its life below y 365 (starcatcher.md);
         // kind 6 (Ultravore) below 300 (tank4.md §3.4).
         let floor = match self.kind {
-            8 => 365.0,
+            _ if as_star => 365.0,
             6 => 300.0,
             _ => 370.0,
         };
@@ -2046,7 +2285,7 @@ impl DeadFish {
         self.y = self.y.clamp(
             85.0,
             match self.kind {
-                8 => 370.0,
+                _ if as_star => 370.0,
                 6 => 310.0,
                 _ => 380.0,
             },

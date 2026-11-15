@@ -87,9 +87,9 @@ impl Board {
         }
         self.move_lights();
         self.shop.tick();
-        // The ambient bubble draw, as on the other tanks. remaster: the
-        // remaster makes no ambient draws at all.
-        if self.rng.next_range(1000) == 0 {
+        // The ambient bubble draw, as on the other tanks. remaster: C03,
+        // the remaster makes no ambient draws at all.
+        if !self.rules.remaster && self.rng.next_range(1000) == 0 {
             let n = (self.rng.next_u31() & 3) + 3;
             for _ in 0..n {
                 self.rng.next_range(22);
@@ -153,8 +153,12 @@ impl Board {
         self.wave_countdown -= 1;
         match self.wave_countdown {
             275 => {
-                let text = doom_warning(self.times_beaten);
-                crate::message::show_warning(&mut self.message, &text);
+                // remaster: no warning line (its "warning" event only
+                // flashes the tank and sounds).
+                if !self.rules.remaster {
+                    let text = doom_warning(self.times_beaten);
+                    crate::message::show_warning(&mut self.message, &text);
+                }
                 self.music = Some(Music::Alien);
                 // remaster: its own "warning" sound; the original's AWOOGA.
                 self.play(0x106, Sound::Awooga);
@@ -170,7 +174,13 @@ impl Board {
             1 => self.music = Some(Music::AlienFight),
             c if c <= 0 => {
                 let (x, y) = self.wave_a;
-                let boss = Alien::new(x, y, BOSS, &mut self.rng);
+                let mut boss = Alien::new(x, y, BOSS, &mut self.rng);
+                // remaster: C43 boss relief (NT `_new_alien` type 21).
+                let relief = (self.boss_relief - 1).clamp(0, 20);
+                if relief > 0 {
+                    boss.health = f64::from(5000 - relief * 2500 / 20);
+                    boss.max_health = boss.health;
+                }
                 self.warps.push(Warp::for_alien(&boss));
                 self.boss = Some(boss);
                 self.boss_summon = 0;
@@ -209,7 +219,7 @@ impl Board {
 
     /// `_boss_counters` (§2.5): a summoned wave after 300 clear ticks (the
     /// count holds while anything is in), a mini at his top-left every 75.
-    fn boss_counters(&mut self, ix: i32, iy: i32) {
+    pub(super) fn boss_counters(&mut self, ix: i32, iy: i32) {
         if !self.aliens_in() {
             self.boss_summon += 1;
             if self.boss_summon >= SUMMON_TICKS {
@@ -226,7 +236,7 @@ impl Board {
         if self.boss_mini >= MINI_TICKS {
             self.boss_mini = 0;
             // No sound, no warp (remaster).
-            let m = Alien::new(ix, iy, MINI, &mut self.rng);
+            let m = self.new_alien(ix, iy, MINI); // C06
             self.aliens.push(m);
             self.has_aliens = true;
         }
@@ -246,7 +256,7 @@ impl Board {
                 self.spawn_bilaterus(x, y);
                 continue;
             }
-            let a = Alien::new(x, y, kind, &mut self.rng);
+            let a = self.new_alien(x, y, kind); // C06
             self.warps.push(Warp::for_alien(&a));
             self.aliens.push(a);
             let arrival = match kind {
@@ -314,6 +324,8 @@ impl Board {
                 .iter()
                 .map(|v| {
                     let mut f = template.clone();
+                    // Marks a pet for the mini's eat box (`Alien::eat_test`).
+                    f.kind = crate::fish::FishKind::Itchy;
                     (f.widget_x, f.widget_y) = (v.widget_x, v.widget_y);
                     (f.x, f.y) = (f64::from(v.widget_x), f64::from(v.widget_y));
                     f.missile = self
@@ -326,6 +338,7 @@ impl Board {
                 .collect();
             let prey: Vec<&Fish> = stand_ins.iter().collect();
             let mut out = AlienOut::default();
+            self.aliens[i].remaster = self.rules.remaster;
             self.aliens[i].update_with_food(&prey, &[], None, &[], &mut self.rng, &mut out);
             if out.became_normal {
                 self.message.timer = 0;
@@ -359,16 +372,40 @@ impl Board {
     /// remaster lets him punch for no damage), no snap (Rhubarb).
     /// remaster: Stinky and Rhubarb skip their move step there; here they
     /// still wander.
-    fn final_pets(&mut self) {
+    /// remaster: C28, Stinky and Rhubarb skip their move step, Stinky's
+    /// shell and Rufus's chase see the minis, and Rufus punches them (no
+    /// damage while the boss exists).
+    pub(super) fn final_pets(&mut self) {
         for i in 0..self.pets.len() {
-            let mut out = PetOut::default();
-            self.pets[i].update(false, &[], &[], &[], &mut self.rng, &mut out);
-            if self.pets[i].id == NIKO {
-                self.pets[i].shell = 0;
-            }
+            self.final_pet(i);
         }
+        let remaster = self.rules.remaster;
         for f in &mut self.fish_pets {
-            f.update_final_pet(&mut self.rng);
+            f.update_final_pet(&mut self.rng, remaster);
+        }
+    }
+
+    /// Walking pet `i`'s update on tank 5.
+    pub(super) fn final_pet(&mut self, i: usize) {
+        let mut out = PetOut::default();
+        if self.rules.remaster {
+            let has_aliens = self.aliens_in();
+            self.pets[i].tank5 = true;
+            self.pets[i].boss = self.boss.is_some();
+            self.pets[i].update(has_aliens, &self.aliens, &[], &[], &mut self.rng, &mut out);
+            self.pets[i].tank5 = false;
+            self.pets[i].boss = false;
+            for &(a, damage) in &out.hits {
+                if self.boss.is_none() {
+                    self.aliens[a].health -= damage;
+                }
+                self.pet_punch(10);
+            }
+        } else {
+            self.pets[i].update(false, &[], &[], &[], &mut self.rng, &mut out);
+        }
+        if self.pets[i].id == NIKO {
+            self.pets[i].shell = 0;
         }
     }
 
@@ -387,6 +424,12 @@ impl Board {
                 self.play_collect_sound(kind);
             }
             return ClickResult::CoinCollected;
+        }
+        // remaster: C28, pet clicks (Walter) come before the laser here too.
+        if self.rules.remaster
+            && let Some(r) = self.walter_click_remaster(x, y)
+        {
+            return r;
         }
         if self.boss.is_some() || self.aliens_in() || self.missiles.iter().any(|m| m.kind <= 1) {
             return self.shoot(x, y);

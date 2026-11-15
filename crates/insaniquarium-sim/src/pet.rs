@@ -25,6 +25,10 @@ const NIKO_RESET: i32 = 1450;
 pub struct Pet {
     /// `+0x1c4`
     pub id: i32,
+    /// remaster: C03, the board's insertion number (`Board::stamp_new`;
+    /// 0 until stamped, always 0 under Deluxe rules).
+    pub seq: u64,
+
     /// `+0x158`, `+0x160`
     pub x: f64,
     pub y: f64,
@@ -52,6 +56,15 @@ pub struct Pet {
     pub countdown_1ac: i32,
     /// `+0x1b0`
     pub slow: bool,
+    /// remaster: the board's `rules.remaster`, copied in when the pet is
+    /// added (C27, C30).
+    pub remaster: bool,
+    /// remaster: C28, set by the board for an update on tank 5: Stinky and
+    /// Rhubarb skip their move step there.
+    pub tank5: bool,
+    /// remaster: C28, set by the board for an update while the final boss
+    /// exists: Rufus doesn't wind up his punch cycle then.
+    pub boss: bool,
     /// `+0x1c8`: the Presto flag (pet-presto.md#fields).
     pub presto: bool,
     /// `+0x1b4`: Stinky's shell counter (hiding while > 0); Niko's pearl
@@ -96,6 +109,7 @@ impl Pet {
         let _ = y; // Overwritten: Stinky lives on the floor.
         let mut p = Pet {
             id: STINKY,
+            seq: 0,
             x: f64::from(x),
             y: 370.0,
             vx: 0.0,
@@ -112,6 +126,9 @@ impl Pet {
             counter_1a8: 0,
             countdown_1ac: 0,
             slow: false,
+            remaster: false,
+            tank5: false,
+            boss: false,
             presto: false,
             shell: 0,
             pearl_taken: false,
@@ -195,7 +212,12 @@ impl Pet {
     ) {
         // A Presto-made pet sinks to its floor (pet-stinky.md#update, step 2;
         // ids 0, 1, 7, 14).
-        if self.presto && matches!(self.id, STINKY | NIKO | RUFUS | RHUBARB) && self.y < 380.0 {
+        // remaster: C30, no sink (the change already put the form on its floor).
+        if self.presto
+            && !self.remaster
+            && matches!(self.id, STINKY | NIKO | RUFUS | RHUBARB)
+            && self.y < 380.0
+        {
             self.vy += 0.1;
         }
         match self.id {
@@ -214,7 +236,7 @@ impl Pet {
         if chasing {
             self.chase(coins, out);
         }
-        if !chasing {
+        if !chasing && !self.tank5 {
             // In his shell (`+0x1b4 > 0`) the target is 0, whatever the mode.
             match self.mode {
                 _ if self.shell != 0 => self.target_vx = 0.0,
@@ -289,7 +311,8 @@ impl Pet {
             self.mode = 2;
         }
         self.animate();
-        let div = if self.slow {
+        // remaster: C27, the busy flag only blocks collecting.
+        let div = if self.slow && !self.remaster {
             self.divisor * 5.0
         } else {
             self.divisor
@@ -424,20 +447,22 @@ impl Pet {
         rng: &mut MtRand,
         out: &mut PetOut,
     ) {
-        self.snap(has_aliens, fish, rng, out);
-        self.target_vx = match self.mode {
-            0 => 0.0,
-            1 => -0.5,
-            2 => 0.5,
-            3 => -1.0,
-            4 => 1.0,
-            5 => 1.5,
-            6 => -1.5,
-            7 => -2.5,
-            8 => 2.5,
-            _ => self.target_vx,
-        };
-        self.drift_vx();
+        if !self.tank5 {
+            self.snap(has_aliens, fish, rng, out);
+            self.target_vx = match self.mode {
+                0 => 0.0,
+                1 => -0.5,
+                2 => 0.5,
+                3 => -1.0,
+                4 => 1.0,
+                5 => 1.5,
+                6 => -1.5,
+                7 => -2.5,
+                8 => 2.5,
+                _ => self.target_vx,
+            };
+            self.drift_vx();
+        }
         self.tail(rng, 540.0, 355.0, 9);
         // `0x004eb7c0`, id 14: the snap counter, else a reversed walk.
         if self.shell > 0 {
@@ -567,7 +592,8 @@ impl Pet {
     }
 
     fn advance(&mut self) {
-        let div = if self.slow {
+        // remaster: C27, the busy flag only blocks collecting.
+        let div = if self.slow && !self.remaster {
             self.divisor * 5.0
         } else {
             self.divisor
@@ -694,7 +720,8 @@ impl Pet {
             return;
         }
         self.anim %= 40;
-        if still {
+        // remaster: C28, no punch cycle while the boss exists.
+        if still && !self.boss {
             self.anim = (self.anim + 4) % 40;
         } else {
             self.anim += if self.vx >= 1.0 {

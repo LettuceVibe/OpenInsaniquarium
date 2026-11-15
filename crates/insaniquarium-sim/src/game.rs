@@ -4,10 +4,13 @@
 
 use sexy_core::rand::MtRand;
 
-use crate::board::{Board, Input};
+use crate::board::{Board, Input, Rules};
 use crate::bonus::{BonusInput, BonusOutcome, BonusScreen};
+use crate::difficulty::Difficulty;
 use crate::hatch::{Hatch, HatchOut};
+use crate::level_save::{AUTOSAVE_TICKS, LevelLog, LevelSave};
 use crate::music::MusicState;
+use crate::players::{Roster, UserDialog, UserInput, UserOut};
 use crate::pet_screen::{PetInput, PetOutcome, PetScreen};
 use crate::profile::Profile;
 use crate::virtual_screen::{VirtualScreen, VtInput, VtOut};
@@ -57,6 +60,35 @@ pub enum Screen {
     /// The Virtual Tank (remaster port, `docs/remaster-port/virtual-tank.md`):
     /// its tank, store and fish screens.
     Virtual(Box<VirtualScreen>),
+    /// A storybook page (remaster port, `docs/remaster-port/story-and-autofeed.md`):
+    /// after a bonus round. Back To Main Menu returns to the menu.
+    Story(Box<crate::story::StoryScreen>),
+    /// remaster: C50 a message dialog over a blank screen, the remaster's
+    /// `_set_screen(Control.new())` + `Dlg` after the final battle
+    /// (`docs/remaster-port/remaster-rules-screens.md`). The app draws the
+    /// text; [`Game::step_notice`] takes its buttons.
+    Notice(Notice),
+}
+
+/// remaster: C50 the final battle's closing dialogs (`main.gd _finish_boss`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// "CONGRATULATIONS!" after the ending crawl: `saved` of `total` pets
+    /// saved, 5000 shells and Presto. Button 0: Main menu.
+    Congratulations { saved: i32, total: i32 },
+    /// "THE PETS WERE DEVOURED!" after losing 5-1: Cyrax's HP left (0 when
+    /// he hadn't come). Buttons 0: Try again (5-1 again), 1: Main menu.
+    PetsDevoured { hp_left: i32 },
+}
+
+impl Notice {
+    /// Number of buttons.
+    pub fn buttons(self) -> usize {
+        match self {
+            Notice::Congratulations { .. } => 1,
+            Notice::PetsDevoured { .. } => 2,
+        }
+    }
 }
 
 /// Main-menu buttons the preview acts on (`game-selector.md#buttons`).
@@ -67,6 +99,21 @@ pub enum MenuButton {
     VirtualTank,
     Options,
     Quit,
+    /// remaster: C49 the "N SHELLS" label opens the BONUS PET STORE
+    /// (`main.gd _show_store`). Ignored under the Deluxe rules.
+    Store,
+}
+
+/// remaster: C49 the main menu's BONUS PET STORE dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreDialog {
+    /// The next offer (`bonus::Offer::for_purchase`), its price and the
+    /// shells owned: Buy / Close.
+    Offer,
+    /// "Not enough shells.": Close.
+    NotEnough,
+    /// Everything bought: Close.
+    SoldOut,
 }
 
 /// Main-menu state. The menu draws nothing from the sim's RNG streams
@@ -75,6 +122,38 @@ pub enum MenuButton {
 pub struct MenuScreen {
     /// "Stop the insanity?" is up (dialog 0x0b).
     pub quit_confirm: bool,
+    /// The player dialogs ("WHO ARE YOU?" and its prompts), when up
+    /// (`players.rs`, `docs/remaster-port/players.md`).
+    pub users: Option<UserDialog>,
+    /// "CONTINUE GAME?" for a saved level (remaster `_start_adventure`).
+    pub continue_offer: Option<Box<ContinueOffer>>,
+    /// remaster: C49 the BONUS PET STORE dialog, when up.
+    pub store: Option<StoreDialog>,
+}
+
+/// A saved level waiting on Continue / Restart Level / Cancel, with the
+/// streams a restart would use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinueOffer {
+    pub save: LevelSave,
+    pub rng: MtRand,
+    pub global_rng: MtRand,
+}
+
+/// What the app should do with the active player's level save file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveEvent {
+    Write(Box<LevelSave>),
+    Delete,
+}
+
+/// Roster changes the app acts on (files, the Virtual Tank).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerEvent {
+    /// The active player changed (player ids).
+    Switched { from: u32, to: u32 },
+    /// This player was deleted.
+    Deleted(u32),
 }
 
 /// Inputs to the main menu and the end card.
@@ -86,6 +165,15 @@ pub enum MenuInput {
     QuitNo,
     /// Any click on the preview end card.
     Click,
+    /// "If this is not you, click here." in the speech bubble.
+    SwitchUser,
+    /// Input to the open player dialog.
+    User(UserInput),
+    /// "CONTINUE GAME?": 0 Continue, 1 Restart Level, 2 Cancel.
+    Continue(usize),
+    /// BONUS PET STORE's Buy and Close.
+    StoreBuy,
+    StoreClose,
 }
 
 /// The tank's Options dialog (`screens/options-dialog.md`): opened by the
@@ -93,6 +181,8 @@ pub enum MenuInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Options {
     Open,
+    /// "SAVE YOUR GAME?" (remaster; Deluxe asks "Leave Game?" and always
+    /// saves): Save / Don't save / Cancel.
     LeaveConfirm,
     /// Opened from the main menu's Options button (`App::ShowOptions(1)`):
     /// no Back to Main Menu.
@@ -106,7 +196,11 @@ pub enum OptionsInput {
     Open,
     Ok,
     BackToMainMenu,
+    /// "Save" on SAVE YOUR GAME?: save the level, then the menu.
     Leave,
+    /// "Don't save": delete any save, then the menu.
+    DontSave,
+    /// Back to the game (the remaster's Cancel resumes play).
     Cancel,
 }
 
@@ -162,6 +256,14 @@ pub enum HatchInput {
 
 #[derive(Debug, Clone)]
 pub struct Game {
+    /// Behaviour switches for the flow (`board::Rules`): with `remaster`,
+    /// the screens follow the Insaniquarium Remaster where they differ from
+    /// Deluxe (`// remaster:` code; `docs/remaster-port/remaster-rules-screens.md`).
+    /// Default: Deluxe's flow. The app turns `remaster` on. Every board this
+    /// game creates plays by them too (Adventure, bonus rounds, the final
+    /// battle, the Virtual Tank); a resumed level uses the rules it was
+    /// saved with.
+    pub rules: Rules,
     pub profile: Profile,
     pub screen: Screen,
     /// The tank's Options dialog, when open (the board doesn't run).
@@ -180,6 +282,28 @@ pub struct Game {
     pub virtual_tank: VirtualTank,
     /// The Virtual Tank changed since the app last saved it.
     pub vt_dirty: bool,
+    /// The tank whose bonus round just ended: leaving its bonus screen
+    /// opens Story Time (remaster `_open_story`).
+    pub story_tank: Option<i32>,
+    /// Every player (`players.rs`); the active one's profile is `profile`
+    /// (see [`Game::roster_synced`]).
+    pub roster: Roster,
+    /// The first-run name prompt has been shown this session.
+    pub asked_name: bool,
+    /// The running level's start and inputs (what a save holds).
+    pub level_log: Option<LevelLog>,
+    /// Unpaused ticks since the last autosave.
+    pub autosave_ticks: u32,
+    /// Level-save writes/deletes for the app to carry out, in order.
+    pub save_events: Vec<SaveEvent>,
+    /// Roster changes for the app to carry out.
+    pub player_events: Vec<PlayerEvent>,
+    /// The pets the running level started with (remaster: a lost level
+    /// restarts with them, `main.gd _on_level_done`).
+    pub running_pets: Vec<i32>,
+    /// remaster: C06, the difficulty new Adventure boards play at
+    /// ([`Difficulty::for_rules`] unless set; a resumed level keeps its own).
+    pub difficulty: Difficulty,
 }
 
 impl Game {
@@ -187,14 +311,41 @@ impl Game {
     /// Starting Adventure from the menu goes through `NextLevel` too, so
     /// with more than 3 pets it opens on the pet screen.
     pub fn new(profile: Profile, rng: MtRand, global_rng: MtRand) -> Self {
+        Self::new_with(Rules::default(), profile, rng, global_rng)
+    }
+
+    /// [`Game::new`] under `rules`.
+    pub fn new_with(rules: Rules, profile: Profile, rng: MtRand, global_rng: MtRand) -> Self {
         let mut g = Game::menu(profile);
+        g.rules = rules;
+        g.difficulty = Difficulty::for_rules(rules);
         g.next_level(rng, global_rng);
         g
     }
 
+    /// remaster: C06, play new levels at `d`. A level that has not run a
+    /// tick yet starts over at `d` too.
+    pub fn set_difficulty(&mut self, d: Difficulty) {
+        self.difficulty = d;
+        if let Screen::Tank(b) = &mut self.screen
+            && b.level_ticks == 0
+        {
+            b.set_difficulty(d);
+            if let Some(log) = &mut self.level_log {
+                log.difficulty = d;
+            }
+        }
+    }
+
     /// At the main menu, with the menu music (`game-selector.md#music`).
     pub fn menu(profile: Profile) -> Self {
+        // A one-player session roster until the app sets the real one.
+        let roster = Roster {
+            placeholder: false,
+            ..Roster::fresh(profile.clone())
+        };
         let mut g = Game {
+            rules: Rules::default(),
             profile,
             screen: Screen::Menu(MenuScreen::default()),
             options: None,
@@ -203,6 +354,15 @@ impl Game {
             final_pets_lost: None,
             virtual_tank: VirtualTank::new(0),
             vt_dirty: false,
+            story_tank: None,
+            roster,
+            asked_name: false,
+            level_log: None,
+            autosave_ticks: 0,
+            save_events: Vec::new(),
+            player_events: Vec::new(),
+            running_pets: Vec::new(),
+            difficulty: Difficulty::default(),
         };
         g.show_menu();
         g
@@ -221,7 +381,9 @@ impl Game {
 
     fn show_menu(&mut self) {
         self.options = None;
+        self.level_log = None;
         self.screen = Screen::Menu(MenuScreen::default());
+        self.ask_name();
         self.music.stop_all();
         self.music.play(2, 0, 1.0);
     }
@@ -245,6 +407,40 @@ impl Game {
 
     /// One tick of the main menu or the end card.
     pub fn step_menu(&mut self, inputs: &[MenuInput]) -> MenuOut {
+        // No level runs here: the autosave count starts over (remaster `_process`).
+        self.autosave_ticks = 0;
+        if self.options.is_none()
+            && let Screen::Menu(m) = &mut self.screen
+            && (m.users.is_some() || m.continue_offer.is_some())
+        {
+            // The player and continue dialogs take the menu's input.
+            self.step_menu_dialogs(inputs);
+            self.music.update();
+            return MenuOut::Stay;
+        }
+        if self.options.is_none()
+            && let Screen::Menu(m) = &mut self.screen
+            && m.store.is_some()
+        {
+            // remaster: C49 the store dialog is modal.
+            for &i in inputs {
+                let Some(d) = m.store else { break };
+                match (d, i) {
+                    (StoreDialog::Offer, MenuInput::StoreBuy) => {
+                        let mut offer = crate::bonus::BonusScreen::new(&self.profile);
+                        m.store = Some(if offer.buy(&mut self.profile) {
+                            Self::store_dialog(&self.profile)
+                        } else {
+                            StoreDialog::NotEnough
+                        });
+                    }
+                    (_, MenuInput::StoreClose) => m.store = None,
+                    _ => {}
+                }
+            }
+            self.music.update();
+            return MenuOut::Stay;
+        }
         let mut out = MenuOut::Stay;
         match &mut self.screen {
             // The Options dialog takes the menu's input while it's up.
@@ -259,8 +455,16 @@ impl Game {
                             out = MenuOut::StartVirtual;
                         }
                         (false, MenuInput::Press(MenuButton::Quit)) => m.quit_confirm = true,
+                        (false, MenuInput::Press(MenuButton::Store)) if self.rules.remaster => {
+                            m.store = Some(Self::store_dialog(&self.profile));
+                            break;
+                        }
                         (false, MenuInput::Press(MenuButton::Options)) => {
                             self.options = Some(Options::FromMenu);
+                            break;
+                        }
+                        (false, MenuInput::SwitchUser) => {
+                            m.users = Some(UserDialog::list(&self.roster));
                             break;
                         }
                         (true, MenuInput::QuitYes) => out = MenuOut::Quit,
@@ -282,11 +486,31 @@ impl Game {
         out
     }
 
+    /// remaster: C49 the store dialog for the profile's next offer.
+    fn store_dialog(p: &Profile) -> StoreDialog {
+        match crate::bonus::Offer::for_purchase(p.bonus_purchases) {
+            crate::bonus::Offer::None => StoreDialog::SoldOut,
+            _ => StoreDialog::Offer,
+        }
+    }
+
     /// The tank's Menu button and the Options dialog
     /// (`options-dialog.md#buttons`). Applied before the tick's board step.
     pub fn options_input(&mut self, i: OptionsInput) {
         if let (Some(Options::FromMenu), OptionsInput::Ok) = (self.options, i) {
             self.options = None;
+            return;
+        }
+        if let Screen::BonusRound(_) = &self.screen {
+            // remaster: C50 the bonus round has the in-game menu too; Back
+            // to Main Menu leaves at once (nothing to save). The app has no
+            // Menu button on the bonus round yet.
+            match (self.options, i) {
+                (None, OptionsInput::Open) => self.options = Some(Options::Open),
+                (Some(Options::Open), OptionsInput::Ok) => self.options = None,
+                (Some(Options::Open), OptionsInput::BackToMainMenu) => self.show_menu(),
+                _ => {}
+            }
             return;
         }
         let Screen::Tank(b) = &self.screen else {
@@ -299,24 +523,33 @@ impl Game {
                 self.options = Some(Options::Open);
             }
             (Some(Options::Open), OptionsInput::Ok) => self.options = None,
+            // remaster `_leave_level_to_menu`: a level that can be saved
+            // asks first (Deluxe: "Leave Game?" once fed, and always saves).
             (Some(Options::Open), OptionsInput::BackToMainMenu) => {
-                if b.fed {
+                if self.can_save() {
                     self.options = Some(Options::LeaveConfirm);
                 } else {
                     self.show_menu();
                 }
             }
-            (Some(Options::LeaveConfirm), OptionsInput::Leave) => self.show_menu(),
-            (Some(Options::LeaveConfirm), OptionsInput::Cancel) => {
-                self.options = Some(Options::Open);
+            (Some(Options::LeaveConfirm), OptionsInput::Leave) => {
+                if let Some(save) = self.level_save() {
+                    self.save_events.push(SaveEvent::Write(Box::new(save)));
+                }
+                self.show_menu();
             }
+            (Some(Options::LeaveConfirm), OptionsInput::DontSave) => {
+                self.save_events.push(SaveEvent::Delete);
+                self.show_menu();
+            }
+            (Some(Options::LeaveConfirm), OptionsInput::Cancel) => self.options = None,
             _ => {}
         }
     }
 
     /// GAME OVER's button: back to the main menu, after the dialog's button
     /// delay (`framework/dialog.md#game-over-button`).
-    fn game_over_continue(&mut self, inputs: &[Input]) -> bool {
+    fn game_over_continue(&self, inputs: &[Input]) -> bool {
         let Screen::Tank(b) = &self.screen else {
             return false;
         };
@@ -325,11 +558,31 @@ impl Game {
             && inputs.contains(&Input::DismissDialog)
     }
 
-    fn level_board(p: &Profile, rng: MtRand, global_rng: MtRand) -> Board {
-        // TODO(spec): bonus rounds (`0x00537e20`) after each tank's 5th level.
-        let mut b = Board::start_level(rng, global_rng, p.tank, p.level, &p.level_pets());
+    fn level_board(
+        rules: Rules,
+        difficulty: Difficulty,
+        p: &Profile,
+        rng: MtRand,
+        global_rng: MtRand,
+    ) -> Board {
+        let pets = p.level_pets_for(rules.remaster);
+        Self::board_with_pets(rules, difficulty, p, rng, global_rng, &pets)
+    }
+
+    fn board_with_pets(
+        rules: Rules,
+        difficulty: Difficulty,
+        p: &Profile,
+        rng: MtRand,
+        global_rng: MtRand,
+        pets: &[i32],
+    ) -> Board {
+        let mut b = Board::start_level_with(rules, rng, global_rng, p.tank, p.level, pets);
+        b.set_difficulty(difficulty);
         b.owned = p.pets;
         b.times_beaten = p.times_beaten;
+        // remaster: C43 relief weakens Cyrax (0 under Deluxe: never raised).
+        b.boss_relief = p.relief;
         b
     }
 
@@ -339,7 +592,8 @@ impl Game {
         if self.profile.is_bonus_round() {
             // The bonus round board (remaster port), with Insaniq2 order 58
             // (requested (0, 0x0d)).
-            let round = crate::bonus_round::BonusRound::new(self.profile.tank, MtRand::new(rng.clone().next_u31()));
+            let mut round = crate::bonus_round::BonusRound::new(self.profile.tank, MtRand::new(rng.clone().next_u31()));
+            round.rules = self.rules;
             self.screen = Screen::BonusRound(Box::new(BonusRoundState {
                 round,
                 rng,
@@ -350,6 +604,21 @@ impl Game {
             return;
         }
         self.profile.chosen = Default::default();
+        if self.rules.remaster {
+            // remaster: C50/C51 the pet screen opens with any pet earned
+            // (not the final battle), starting from no picks.
+            self.profile.picks.clear();
+            if self.profile.needs_pet_screen_remaster() {
+                self.screen = Screen::Pets(Box::new(PetsScreen {
+                    screen: PetScreen::new_remaster(&self.profile),
+                    rng,
+                    global_rng,
+                }));
+                return;
+            }
+            self.start_level(rng, global_rng);
+            return;
+        }
         if self.profile.needs_pet_screen() {
             self.screen = Screen::Pets(Box::new(PetsScreen {
                 screen: PetScreen::new(&self.profile),
@@ -362,9 +631,73 @@ impl Game {
     }
 
     fn start_level(&mut self, rng: MtRand, global_rng: MtRand) {
-        let board = Self::level_board(&self.profile, rng, global_rng);
+        let pets = self.profile.level_pets_for(self.rules.remaster);
+        self.start_level_with(rng, global_rng, pets);
+    }
+
+    fn start_level_with(&mut self, rng: MtRand, global_rng: MtRand, pets: Vec<i32>) {
+        self.options = None;
+        let mut log = LevelLog::new(&self.profile, &rng, &global_rng);
+        log.rules = self.rules;
+        log.difficulty = self.difficulty;
+        self.level_log = Some(log);
+        self.autosave_ticks = 0;
+        let board = Self::board_with_pets(
+            self.rules,
+            self.difficulty,
+            &self.profile,
+            rng,
+            global_rng,
+            &pets,
+        );
+        self.running_pets = pets;
         self.screen = Screen::Tank(Box::new(board));
         self.music.tank(self.profile.tank, false);
+    }
+
+    /// remaster: C50 a lost level (GAME OVER's button): 5-1 shows THE PETS
+    /// WERE DEVOURED! (and earns a relief point after more than 1000
+    /// damage); any other level restarts at once with the same pets
+    /// (`main.gd _on_level_done`, `_finish_boss`). Deluxe: the main menu.
+    fn lost_level(&mut self) {
+        let Screen::Tank(b) = &self.screen else {
+            return;
+        };
+        if !self.rules.remaster {
+            self.show_menu();
+            return;
+        }
+        let (rng, global_rng) = (b.rng.clone(), b.global_rng.clone());
+        if b.tank == 5 {
+            let (hp_left, damage) = b
+                .boss
+                .as_ref()
+                .map_or((0, 0.0), |a| (a.health as i32, a.max_health - a.health));
+            self.profile.record_final_boss_loss(damage);
+            self.level_log = None;
+            self.screen = Screen::Notice(Notice::PetsDevoured { hp_left });
+            return;
+        }
+        let pets = self.running_pets.clone();
+        self.start_level_with(rng, global_rng, pets);
+    }
+
+    /// remaster: C50 one button of the notice dialog (`None`: no press).
+    /// `rng`/`global_rng` start the level Try again restarts.
+    pub fn step_notice(&mut self, button: Option<usize>, rng: MtRand, global_rng: MtRand) {
+        let Screen::Notice(n) = self.screen else {
+            return;
+        };
+        match (n, button) {
+            (Notice::PetsDevoured { .. }, Some(0)) => {
+                // `_play("5-1", [])`: the final battle again, no pets chosen.
+                self.start_level_with(rng, global_rng, Vec::new());
+            }
+            (Notice::PetsDevoured { .. }, Some(1)) | (Notice::Congratulations { .. }, Some(0)) => {
+                self.show_menu();
+            }
+            _ => self.music.update(),
+        }
     }
 
     /// One tick of the pet screen. Its music isn't touched.
@@ -387,6 +720,10 @@ impl Game {
     /// (`bonus-screen.md`). In the original, the profile is already
     /// advanced by the time the screen opens.
     pub fn step_bonus_round(&mut self, clicks: &[(i32, i32)]) {
+        if self.options.is_some() {
+            // Frozen under the Options dialog (remaster: C50).
+            return;
+        }
         let Screen::BonusRound(b) = &mut self.screen else {
             return;
         };
@@ -398,6 +735,7 @@ impl Game {
         b.round.sounds.splice(0..0, held);
         if b.round.done() {
             let (shells, rng, global_rng) = (b.round.shells, b.rng.clone(), b.global_rng.clone());
+            self.story_tank = Some(self.profile.tank);
             self.profile.shells += shells;
             self.profile.advance();
             self.screen = Screen::Bonus(Box::new(BonusScreenState {
@@ -431,6 +769,25 @@ impl Game {
         }
         b.screen.update(inputs.contains(&BonusInput::Held));
         self.music.update();
+        // remaster: either way out of the bonus screen is Story Time, then
+        // the menu (Deluxe goes on to the next tank; story pages are its
+        // Challenge mode's). The page is earned after any purchase here.
+        if outcome != BonusOutcome::Stay
+            && let Some(tank) = self.story_tank.take()
+        {
+            // remaster: an unseeded roll; here one derived from the app
+            // stream without advancing it.
+            let mut roll = MtRand::new(b.rng.clone().next_u31() ^ 0x5354_4f52);
+            let purchases = self.profile.bonus_purchases;
+            if let Some(page) = self
+                .profile
+                .story
+                .unlock_for_tank(tank, purchases, &mut roll)
+            {
+                self.open_story(page);
+                return;
+            }
+        }
         match outcome {
             BonusOutcome::Stay => {}
             BonusOutcome::NextLevel => {
@@ -451,27 +808,50 @@ impl Game {
     /// within the same click; no RNG).
     pub fn step_tank(&mut self, inputs: &[Input]) {
         if self.game_over_continue(inputs) {
-            self.show_menu();
+            self.lost_level();
             return;
         }
         if self.options.is_some() {
             // Frozen under the Options dialog (`options-dialog.md#dialog`).
+            self.autosave_ticks = 0;
             return;
         }
         let Screen::Tank(board) = &mut self.screen else {
             return;
         };
+        if let Some(log) = &mut self.level_log {
+            log.record(inputs);
+        }
         // The board updates, then the music fades (seen in captures: a cue's
         // tick already shows one fade step).
         board.step(inputs);
+        self.after_tank_step();
+        let Screen::Tank(board) = &mut self.screen else {
+            return;
+        };
         self.music.cue(board.music, board.tank);
         self.music.update();
         if board.level_complete {
             if board.tank == 5 {
                 self.final_pets_lost = Some(board.pets_lost.len() as i32);
             }
-            let pet = self.profile.finish_level(board.tank, board.level);
+            // A won level's save is gone (remaster `_on_level_done`).
+            self.level_log = None;
+            self.save_events.push(SaveEvent::Delete);
+            let pet = self
+                .profile
+                .finish_level_rules(board.tank, board.level, self.rules.remaster);
             let (rng, global_rng) = (board.rng.clone(), board.global_rng.clone());
+            if self.rules.remaster && board.tank == 5 {
+                // remaster: C50 no hatch screen after the final battle: the
+                // ending, then CONGRATULATIONS! (`_finish_boss`). Presto and
+                // the 5000 shells are already the profile's.
+                let lost = self.final_pets_lost.unwrap_or(0);
+                let p = &self.profile.pets;
+                let store = [p[20], p[21], p[22], p[23]];
+                self.screen = Screen::Ending(Box::new(crate::ending::Ending::new(lost, store)));
+                return;
+            }
             self.screen = Screen::Hatch(Box::new(HatchScreen {
                 hatch: Hatch::new(pet),
                 rng,
@@ -523,6 +903,19 @@ impl Game {
             return;
         };
         if e.step(click) {
+            if self.rules.remaster
+                && let Some(lost) = self.final_pets_lost.take()
+            {
+                // remaster: C50 the crawl ends on CONGRATULATIONS!.
+                // The final battle's 18 pets (`final_battle.rs` FINAL_PETS;
+                // the remaster's 23 include its tank-6 pets).
+                let total = 18;
+                self.screen = Screen::Notice(Notice::Congratulations {
+                    saved: total - lost,
+                    total,
+                });
+                return;
+            }
             self.show_menu();
             return;
         }
@@ -534,7 +927,11 @@ impl Game {
     /// plays Insaniq2 49→50, spec §5.8).
     pub fn open_virtual(&mut self, rng: MtRand, day: i64) {
         self.options = None;
-        let s = VirtualScreen::new(&mut self.virtual_tank, rng, day);
+        let mut s = VirtualScreen::new(&mut self.virtual_tank, rng, day);
+        s.board.rules = self.rules;
+        // The pets screen offers the profile's pets (spec §5.6).
+        let limit = crate::virtual_tank::pet_limit(self.profile.bonus_purchases);
+        s.set_pets(&self.virtual_tank, self.profile.pets, limit);
         self.screen = Screen::Virtual(Box::new(s));
         self.vt_dirty = true;
         // remaster: Insaniq2 from order 49 (running into 50), as the
@@ -562,10 +959,237 @@ impl Game {
         self.music.update();
     }
 
+    /// Open the story screen at `page` (outside the book: the last page
+    /// read), with the title music as the remaster plays.
+    fn open_story(&mut self, page: i32) {
+        self.options = None;
+        let s = crate::story::StoryScreen::open(&mut self.profile.story, page);
+        self.screen = Screen::Story(Box::new(s));
+        self.music.stop_all();
+        self.music.play(2, 0x2d, 1.0);
+    }
+
+    /// One tick of the story screen; Back To Main Menu returns to the menu.
+    pub fn step_story(&mut self, inputs: &[crate::story::StoryInput]) {
+        let Screen::Story(s) = &mut self.screen else {
+            return;
+        };
+        if s.step(&mut self.profile.story, inputs) {
+            self.show_menu();
+            return;
+        }
+        self.music.update();
+    }
+
+    /// The notice dialog up, if any.
+    pub fn screen_notice(&self) -> Option<Notice> {
+        match self.screen {
+            Screen::Notice(n) => Some(n),
+            _ => None,
+        }
+    }
+
     pub fn board(&self) -> Option<&Board> {
         match &self.screen {
             Screen::Tank(b) => Some(b),
             _ => None,
+        }
+    }
+}
+
+/// Players and saved levels (remaster port, `docs/remaster-port/players.md`).
+impl Game {
+    /// Set the roster the app loaded; the active player's profile becomes
+    /// `profile`. At the menu, an unnamed first player is asked for a name.
+    pub fn set_roster(&mut self, roster: Roster) {
+        self.profile = roster.active_player().profile.clone();
+        self.roster = roster;
+        self.ask_name();
+    }
+
+    /// The roster with the active player's current profile in it.
+    pub fn roster_synced(&self) -> Roster {
+        let mut r = self.roster.clone();
+        r.players[r.active].profile = self.profile.clone();
+        r
+    }
+
+    /// The first-run prompt (remaster `_show_menu`): once a session, at the
+    /// menu, while the only player is the unnamed placeholder.
+    fn ask_name(&mut self) {
+        if let Screen::Menu(m) = &mut self.screen
+            && self.roster.placeholder
+            && !self.asked_name
+        {
+            self.asked_name = true;
+            m.users = Some(UserDialog::first_run());
+        }
+    }
+
+    fn step_menu_dialogs(&mut self, inputs: &[MenuInput]) {
+        for &i in inputs {
+            let Screen::Menu(m) = &mut self.screen else {
+                return;
+            };
+            if let Some(offer) = m.continue_offer.take() {
+                match i {
+                    MenuInput::Continue(0) => {
+                        self.resume_level(&offer.save);
+                        return;
+                    }
+                    MenuInput::Continue(1) => {
+                        self.save_events.push(SaveEvent::Delete);
+                        self.start_adventure(offer.rng, offer.global_rng);
+                        return;
+                    }
+                    // Cancel keeps the save.
+                    MenuInput::Continue(_) => {}
+                    _ => m.continue_offer = Some(offer),
+                }
+                continue;
+            }
+            let MenuInput::User(u) = i else {
+                continue;
+            };
+            let Some(mut d) = m.users.take() else {
+                continue;
+            };
+            let mut r = self.roster.clone();
+            r.players[r.active].profile = self.profile.clone();
+            let from = r.active_player().id;
+            let mut deleted = Vec::new();
+            let out = d.step(&mut r, u, &mut deleted);
+            let closed = matches!(out, UserOut::Close | UserOut::RefusedClose);
+            self.profile = r.active_player().profile.clone();
+            let to = r.active_player().id;
+            self.roster = r;
+            self.player_events
+                .extend(deleted.into_iter().map(PlayerEvent::Deleted));
+            if from != to {
+                self.player_events.push(PlayerEvent::Switched { from, to });
+            }
+            if !closed {
+                m.users = Some(d);
+            }
+        }
+    }
+
+    /// Adventure from the menu with the active player's saved level, if
+    /// any (remaster `_start_adventure`): a save of the current level (any
+    /// level once the game is beaten) asks CONTINUE GAME?; any other save
+    /// is deleted and the level starts.
+    pub fn start_adventure_with_save(
+        &mut self,
+        save: Option<LevelSave>,
+        rng: MtRand,
+        global_rng: MtRand,
+    ) {
+        if let Some(save) = save {
+            let p = &self.profile;
+            if ((save.tank, save.level) == (p.tank, p.level) || p.completed)
+                && let Screen::Menu(m) = &mut self.screen
+            {
+                m.continue_offer = Some(Box::new(ContinueOffer {
+                    save,
+                    rng,
+                    global_rng,
+                }));
+                return;
+            }
+            self.save_events.push(SaveEvent::Delete);
+        }
+        self.start_adventure(rng, global_rng);
+    }
+
+    /// Can the running level be saved (remaster `can_save`): a tank level
+    /// that is neither won nor lost. Bonus rounds and other screens can't.
+    pub fn can_save(&self) -> bool {
+        match &self.screen {
+            Screen::Tank(b) => {
+                self.level_log.is_some()
+                    && !b.level_complete
+                    && b.dialog != Some(crate::board::Dialog::GameOver)
+            }
+            _ => false,
+        }
+    }
+
+    /// The running level as a save, when it can be saved.
+    pub fn level_save(&self) -> Option<LevelSave> {
+        let (Screen::Tank(b), Some(log)) = (&self.screen, &self.level_log) else {
+            return None;
+        };
+        self.can_save().then(|| LevelSave {
+            tank: b.tank,
+            level: b.level,
+            log: log.clone(),
+            digest: crate::level_save::digest(b),
+        })
+    }
+
+    /// After each board step: a lost level's save is deleted; 30 s of
+    /// unpaused play autosaves (remaster `_process`, timer reset while
+    /// paused or under a dialog).
+    fn after_tank_step(&mut self) {
+        let Screen::Tank(b) = &self.screen else {
+            return;
+        };
+        if b.dialog == Some(crate::board::Dialog::GameOver) {
+            if self.level_log.take().is_some() {
+                self.save_events.push(SaveEvent::Delete);
+            }
+            return;
+        }
+        if b.focus_paused || b.dialog.is_some() || !self.can_save() {
+            self.autosave_ticks = 0;
+            return;
+        }
+        self.autosave_ticks += 1;
+        if self.autosave_ticks >= AUTOSAVE_TICKS {
+            self.autosave_ticks = 0;
+            if let Some(save) = self.level_save() {
+                self.save_events.push(SaveEvent::Write(Box::new(save)));
+            }
+        }
+    }
+
+    /// Continue a saved level: rebuild its board from the saved start and
+    /// replay its inputs. Returns whether the result matches the board
+    /// that was saved (the digest); a mismatch means the sim changed since.
+    pub fn resume_level(&mut self, save: &LevelSave) -> bool {
+        let log = &save.log;
+        if self.profile.completed {
+            // remaster: after the game is beaten a save of any level
+            // continues; the profile follows the level played.
+            (self.profile.tank, self.profile.level) = (save.tank, save.level);
+        }
+        let board = Self::level_board(
+            log.rules,
+            log.difficulty,
+            &log.profile,
+            log.rng.clone(),
+            log.global_rng.clone(),
+        );
+        self.running_pets = log.profile.level_pets_for(log.rules.remaster);
+        self.options = None;
+        self.screen = Screen::Tank(Box::new(board));
+        self.music.tank(log.profile.tank, false);
+        let mut new_log = LevelLog::new(&log.profile, &log.rng, &log.global_rng);
+        new_log.rules = log.rules;
+        new_log.difficulty = log.difficulty;
+        self.level_log = Some(new_log);
+        let events = self.save_events.len();
+        for inputs in log.steps_inputs() {
+            self.step_tank(inputs);
+        }
+        self.save_events.truncate(events);
+        self.autosave_ticks = 0;
+        match &mut self.screen {
+            Screen::Tank(b) => {
+                b.sounds.clear();
+                crate::level_save::digest(b) == save.digest
+            }
+            _ => false,
         }
     }
 }
@@ -691,22 +1315,27 @@ mod tests {
         g.options_input(OptionsInput::Ok);
         g.step_tank(&[]);
         assert_eq!(g.board().unwrap().tick, tick + 1);
-        // Nothing has eaten: Back to Main Menu leaves at once.
-        g.options_input(OptionsInput::Open);
-        g.options_input(OptionsInput::BackToMainMenu);
-        assert!(matches!(g.screen, Screen::Menu(_)));
-        assert_eq!(g.options, None);
-        // Once fed, it asks; Cancel returns to Options, Leave to the menu.
-        g.start_adventure(MtRand::new(1), MtRand::new(2));
+        // A running level asks SAVE YOUR GAME? (remaster); Cancel resumes
+        // play, Save writes the level and leaves (T3776), Don't save
+        // deletes it (T3777).
         feed_until_fed(&mut g);
         g.options_input(OptionsInput::Open);
         g.options_input(OptionsInput::BackToMainMenu);
         assert_eq!(g.options, Some(Options::LeaveConfirm));
         g.options_input(OptionsInput::Cancel);
-        assert_eq!(g.options, Some(Options::Open));
+        assert_eq!(g.options, None, "back to the game");
+        g.options_input(OptionsInput::Open);
         g.options_input(OptionsInput::BackToMainMenu);
         g.options_input(OptionsInput::Leave);
         assert!(matches!(g.screen, Screen::Menu(_)));
+        assert!(matches!(g.save_events.as_slice(), [SaveEvent::Write(s)] if (s.tank, s.level) == (1, 1)));
+        g.save_events.clear();
+        g.start_adventure(MtRand::new(1), MtRand::new(2));
+        g.options_input(OptionsInput::Open);
+        g.options_input(OptionsInput::BackToMainMenu);
+        g.options_input(OptionsInput::DontSave);
+        assert!(matches!(g.screen, Screen::Menu(_)));
+        assert_eq!(g.save_events, [SaveEvent::Delete]);
     }
 
     #[test]
@@ -759,6 +1388,8 @@ mod tests {
         // After 1-5's hatch, the bonus screen appears (profile advanced to 2-1).
         assert!(matches!(g.screen, Screen::Bonus(_)));
         assert_eq!((g.profile.tank, g.profile.level), (2, 1));
+        // The page story time shows is earned with the bonus round.
+        g.story_tank = None;
         g.step_bonus(&[BonusInput::Continue]);
         assert!(matches!(g.screen, Screen::PreviewEnd));
         g.step_menu(&[MenuInput::Click]);
@@ -841,7 +1472,18 @@ mod tests {
         play_bonus_round(&mut g);
         assert!(matches!(g.screen, Screen::Bonus(_)));
         g.step_bonus(&[BonusInput::Continue]);
-        // With 5 pets owned, the pet screen appears first.
+        // Story Time: tank 1's first page (Stinky), then the menu.
+        let Screen::Story(s) = &g.screen else {
+            panic!("expected the story screen")
+        };
+        assert_eq!((s.page, s.browse), (0, false));
+        assert!(g.profile.story.has_page(0) && g.profile.story.last == 0);
+        g.step_story(&[crate::story::StoryInput::Next]);
+        g.step_story(&[crate::story::StoryInput::Close]);
+        assert!(matches!(g.screen, Screen::Menu(_)));
+        // Adventure resumes at the next tank. With 5 pets owned, the pet
+        // screen appears first.
+        g.start_adventure(MtRand::new(3), MtRand::new(4));
         if let Screen::Pets(_) = g.screen {
             g.step_pets(&[PetInput::Continue]);
             g.step_pets(&[PetInput::ConfirmYes]);
@@ -956,8 +1598,137 @@ mod tests {
         play_bonus_round(&mut g);
         assert!(matches!(g.screen, Screen::Bonus(_)));
         g.step_bonus(&[BonusInput::Menu]);
+        assert!(
+            matches!(g.screen, Screen::Story(_)),
+            "story time either way"
+        );
+        g.step_story(&[crate::story::StoryInput::Close]);
         assert!(matches!(g.screen, Screen::Menu(_)));
         // Profile was already advanced to 2-1.
         assert_eq!((g.profile.tank, g.profile.level), (2, 1));
+    }
+
+    fn remaster_game(p: Profile) -> Game {
+        let mut g = Game::menu(p);
+        g.rules = Rules::REMASTER;
+        g.start_adventure(MtRand::new(1), MtRand::new(2));
+        g
+    }
+
+    fn lose(g: &mut Game) {
+        let Screen::Tank(b) = &mut g.screen else {
+            panic!("not in a tank")
+        };
+        b.guppies.clear();
+        b.pets.clear();
+        b.fish_pets.clear();
+        g.step_tank(&[]);
+        for _ in 0..crate::board::DIALOG_BUTTON_DELAY {
+            g.step_tank(&[]);
+        }
+        g.step_tank(&[Input::DismissDialog]);
+    }
+
+    #[test]
+    fn remaster_pet_screen_with_one_pet_and_a_lost_level_restarts() {
+        let mut p = Profile::default();
+        p.finish_level(1, 1);
+        let mut g = remaster_game(p);
+        assert!(matches!(&g.screen, Screen::Pets(s) if s.screen.remaster));
+        g.step_pets(&[PetInput::Toggle(0)]);
+        g.step_pets(&[PetInput::Continue]);
+        assert_eq!(g.running_pets, vec![0]);
+        assert_eq!(g.profile.picks, vec![0]);
+        lose(&mut g);
+        let b = g.board().expect("the level starts again");
+        assert_eq!((b.tank, b.level), (1, 2));
+        assert_eq!(g.running_pets, vec![0]);
+    }
+
+    #[test]
+    fn remaster_tank_4_bonus_round_then_the_final_battle() {
+        let mut g = Game::menu(Profile {
+            tank: 4,
+            level: 5,
+            ..Profile::default()
+        });
+        g.rules = Rules::REMASTER;
+        g.start_adventure(MtRand::new(1), MtRand::new(2));
+        let Screen::Tank(b) = &mut g.screen else {
+            panic!("4-5")
+        };
+        b.money = 100_000;
+        b.egg_count = 3;
+        b.shop.reveal(Slot::EggPiece, false);
+        g.step_tank(&[Input::Buy(Slot::EggPiece)]);
+        assert_eq!((g.profile.tank, g.profile.level), (4, 6));
+        while !matches!(&g.screen, Screen::Hatch(h) if h.hatch.can_continue()) {
+            g.step_hatch(&[]);
+        }
+        g.step_hatch(&[HatchInput::Continue]);
+        assert!(matches!(&g.screen, Screen::BonusRound(r) if r.round.tank == 4));
+        play_bonus_round(&mut g);
+        assert_eq!((g.profile.tank, g.profile.level), (5, 1));
+        g.step_bonus(&[BonusInput::Continue]);
+        assert!(matches!(g.screen, Screen::Story(_)), "tank 4's story page");
+    }
+
+    #[test]
+    fn remaster_final_battle_ends_on_the_ending_then_congratulations() {
+        let mut g = final_battle_game();
+        g.rules = Rules::REMASTER;
+        let Screen::Tank(b) = &mut g.screen else {
+            unreachable!()
+        };
+        b.pets_lost = vec![1, 2];
+        b.shop.reveal(Slot::EggPiece, false);
+        g.step_tank(&[Input::Buy(Slot::EggPiece)]);
+        assert!(matches!(g.screen, Screen::Ending(_)), "no hatch screen");
+        assert!(g.profile.pets[crate::profile::PRESTO as usize]);
+        g.step_ending(true);
+        assert_eq!(
+            g.screen_notice(),
+            Some(Notice::Congratulations { saved: 16, total: 18 })
+        );
+        g.step_notice(Some(0), MtRand::new(1), MtRand::new(2));
+        assert!(matches!(g.screen, Screen::Menu(_)));
+    }
+
+    #[test]
+    fn remaster_final_battle_lost_earns_relief_and_try_again_restarts() {
+        let mut g = final_battle_game();
+        g.rules = Rules::REMASTER;
+        for _ in 0..300 {
+            g.step_tank(&[]);
+        }
+        let Screen::Tank(b) = &mut g.screen else {
+            unreachable!()
+        };
+        b.boss.as_mut().expect("Cyrax").health = 3000.0;
+        lose(&mut g);
+        assert_eq!(g.screen_notice(), Some(Notice::PetsDevoured { hp_left: 3000 }));
+        assert_eq!(g.profile.relief, 1);
+        g.step_notice(Some(0), MtRand::new(3), MtRand::new(4));
+        let b = g.board().expect("5-1 again");
+        assert_eq!((b.tank, b.boss_relief), (5, 1));
+    }
+
+    #[test]
+    fn remaster_menu_store_sells_the_next_offer() {
+        let mut g = Game::menu(Profile {
+            shells: 20_000,
+            ..Profile::default()
+        });
+        g.step_menu(&[MenuInput::Press(MenuButton::Store)]);
+        assert!(matches!(&g.screen, Screen::Menu(m) if m.store.is_none()), "Deluxe: no store");
+        g.rules = Rules::REMASTER;
+        g.step_menu(&[MenuInput::Press(MenuButton::Store)]);
+        g.step_menu(&[MenuInput::StoreBuy]);
+        assert!(g.profile.pets[20] && g.profile.shells == 0);
+        assert!(matches!(&g.screen, Screen::Menu(m) if m.store == Some(StoreDialog::Offer)));
+        g.step_menu(&[MenuInput::StoreBuy]);
+        assert!(matches!(&g.screen, Screen::Menu(m) if m.store == Some(StoreDialog::NotEnough)));
+        g.step_menu(&[MenuInput::StoreClose]);
+        assert!(matches!(&g.screen, Screen::Menu(m) if m.store.is_none()));
     }
 }

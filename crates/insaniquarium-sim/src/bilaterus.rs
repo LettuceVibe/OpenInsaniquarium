@@ -83,6 +83,15 @@ impl Part {
         p
     }
 
+    fn approach_down_first(v: &mut f64, target: f64, step: f64) {
+        if target < *v {
+            *v -= step;
+        }
+        if *v < target {
+            *v += step;
+        }
+    }
+
     fn approach(v: &mut f64, target: f64, step: f64) {
         if *v < target {
             *v += step;
@@ -340,8 +349,9 @@ impl Bilaterus {
                 3 => h.tvy = 1.5,
                 _ => {}
             }
-            Part::approach(&mut h.vx, h.tvx, 0.1);
-            Part::approach(&mut h.vy, h.tvy, 0.1);
+            // C35: the wander steps down first, then up (`_bil_head`).
+            Part::approach_down_first(&mut h.vx, h.tvx, 0.1);
+            Part::approach_down_first(&mut h.vy, h.tvy, 0.1);
             h.t70 += 1;
             if h.t70 > 20 {
                 h.t70 = 0;

@@ -33,6 +33,17 @@ pub struct Profile {
     pub bonus_purchases: i32,
     /// `+0xb4`: how many pets the pet screen lets you choose (3).
     pub pet_slots: i32,
+    /// Storybook pages owned and the last one read (remaster port,
+    /// `docs/remaster-port/story-and-autofeed.md`). Save key `story`.
+    pub story: crate::story::StoryBook,
+    /// remaster: C51 the pets chosen on the remaster's pet screen, in the
+    /// order they were picked (its `selected_pets`); the level adds them in
+    /// this order. Empty under the Deluxe rules (they use `chosen`).
+    pub picks: Vec<i32>,
+    /// remaster: C43 final-boss relief points (0–21): one per loss after
+    /// dealing more than 1000 damage; each point past the first takes
+    /// 125 HP off Cyrax (`docs/remaster-port/remaster-rules-screens.md`).
+    pub relief: i32,
 }
 
 impl Default for Profile {
@@ -47,6 +58,9 @@ impl Default for Profile {
             chosen: [false; PET_COUNT],
             bonus_purchases: 0,
             pet_slots: 3,
+            story: Default::default(),
+            picks: Vec::new(),
+            relief: 0,
         }
     }
 }
@@ -69,6 +83,56 @@ impl Profile {
     /// appears`)? TODO(spec): bonus rounds and Virtual Tank.
     pub fn needs_pet_screen(&self) -> bool {
         self.pet_count() > 3 && self.tank != 5
+    }
+
+    /// How many pets a level can take: `pet_slots`, which the pet screen
+    /// caps at 4 (`PetsScreen` ctor; the remaster's `pet_limit`). The 6th
+    /// bonus purchase raises `pet_slots` to 7 for the Virtual Tank only.
+    pub fn adventure_pet_limit(&self) -> i32 {
+        self.pet_slots.min(4)
+    }
+
+    /// remaster: C50 the pet screen opens whenever a pet is earned, except
+    /// for the final battle (`main.gd _choose_pets_then_play`).
+    pub fn needs_pet_screen_remaster(&self) -> bool {
+        self.pet_count() > 0 && self.tank != 5
+    }
+
+    /// The pets the next level starts with: Deluxe's [`Profile::level_pets`],
+    /// or (remaster) the picks in order, the final battle taking none.
+    pub fn level_pets_for(&self, remaster: bool) -> Vec<i32> {
+        if !remaster {
+            return self.level_pets();
+        }
+        if self.tank == 5 {
+            return Vec::new();
+        }
+        self.picks
+            .iter()
+            .copied()
+            .filter(|&id| (0..PET_COUNT as i32).contains(&id) && self.pets[id as usize])
+            .collect()
+    }
+
+    /// [`Profile::finish_level`] under `remaster` rules: the same, except
+    /// that 4-5 leads to tank 4's bonus round before the final battle
+    /// (remaster `Profiles.complete_stage`: `bonus_tank` 4).
+    pub fn finish_level_rules(&mut self, tank: i32, level: i32, remaster: bool) -> i32 {
+        let id = self.finish_level(tank, level);
+        if remaster && (tank, level) == (4, 5) {
+            // remaster: C50 the tank-4 bonus round (level 6), then 5-1.
+            (self.tank, self.level) = (4, 6);
+        }
+        id
+    }
+
+    /// remaster: C43 the final battle was lost after dealing `damage` to
+    /// Cyrax: more than 1000 earns a relief point, up to 21
+    /// (`Profiles.record_final_boss_loss`).
+    pub fn record_final_boss_loss(&mut self, damage: f64) {
+        if damage > 1000.0 {
+            self.relief = (self.relief + 1).min(21);
+        }
     }
 
     /// Number of owned pets (`+0x18`).
@@ -123,7 +187,7 @@ impl Profile {
         format!(
             "# OpenInsaniquarium adventure save.\n\
              tank={}\nlevel={}\npets={}\nshells={}\ntimes_beaten={}\ncompleted={}\n\
-             chosen={}\nbonus_purchases={}\npet_slots={}\n",
+             chosen={}\nbonus_purchases={}\npet_slots={}\nstory={}\npicks={}\nrelief={}\n",
             self.tank,
             self.level,
             bits(&self.pets),
@@ -133,6 +197,9 @@ impl Profile {
             bits(&self.chosen),
             self.bonus_purchases,
             self.pet_slots,
+            self.story.to_text(),
+            self.picks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+            self.relief,
         )
     }
 
@@ -160,6 +227,15 @@ impl Profile {
                 "chosen" => bits(v, &mut p.chosen),
                 "bonus_purchases" => p.bonus_purchases = int.unwrap_or(0).max(0),
                 "pet_slots" => p.pet_slots = int.unwrap_or(3).clamp(3, PET_COUNT as i32),
+                "story" => p.story = crate::story::StoryBook::parse(v),
+                "picks" => {
+                    p.picks = v
+                        .split(',')
+                        .filter_map(|x| x.trim().parse().ok())
+                        .filter(|id| (0..PET_COUNT as i32).contains(id))
+                        .collect()
+                }
+                "relief" => p.relief = int.unwrap_or(0).clamp(0, 21),
                 _ => {}
             }
         }
@@ -189,6 +265,10 @@ mod tests {
         p.chosen[2] = true;
         p.bonus_purchases = 2;
         p.pet_slots = 4;
+        p.story.mask = 0x21;
+        p.story.last = 5;
+        p.picks = vec![4, 0, 2];
+        p.relief = 3;
         assert_eq!(Profile::parse(&p.to_text()), Some(p));
         assert_eq!(Profile::parse("junk"), None);
     }
@@ -219,5 +299,22 @@ mod tests {
         assert_eq!((p.tank, p.level), (5, 1));
         assert_eq!(p.finish_level(5, 1), PRESTO);
         assert!(p.completed && p.shells == 5000);
+    }
+
+    #[test]
+    fn remaster_tank_4_has_its_bonus_round() {
+        let mut p = Profile {
+            tank: 4,
+            level: 5,
+            ..Profile::default()
+        };
+        assert_eq!(p.finish_level_rules(4, 5, true), BOSS_REVEAL);
+        assert_eq!((p.tank, p.level), (4, 6));
+        assert!(p.is_bonus_round());
+        p.advance();
+        assert_eq!((p.tank, p.level), (5, 1));
+        let mut d = Profile { tank: 4, level: 5, ..Profile::default() };
+        d.finish_level_rules(4, 5, false);
+        assert_eq!((d.tank, d.level), (5, 1));
     }
 }

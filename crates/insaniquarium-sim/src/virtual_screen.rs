@@ -1,7 +1,12 @@
 //! The Virtual Tank screen (`virtual_view.gd`, spec §1.2, §3, §5): the
 //! tank (a [`Board`] in Virtual Tank mode), its menubar and feed bar, the
-//! store, the fish screen and their dialogs, and the bridge from board
-//! meals to the persistent [`VirtualTank`].
+//! store, the fish, pets and tank-setup screens and their dialogs, and the
+//! bridge from board meals to the persistent [`VirtualTank`].
+//!
+//! Text entry (naming a fish when buying it, renaming it on the fish
+//! screen) arrives as [`VtInput::Char`] / [`VtInput::Backspace`] /
+//! [`VtInput::Enter`] events from the app, applied in order at the start of
+//! a tick like every other input, so it is as deterministic as clicks.
 //!
 //! Flow: the tank screen runs the board each tick; STORE and FISH open
 //! sub-screens that pause it (`VV 779`); BACK leaves (the app saves). The
@@ -13,15 +18,26 @@ use sexy_core::rand::MtRand;
 use crate::board::Board;
 use crate::fish::Fish;
 use crate::guppycruncher::Guppycruncher;
+use crate::profile::PET_COUNT;
 use crate::sound::{Played, Sound};
 use crate::starcatcher::Starcatcher;
-use crate::virtual_tank::{BuyError, MAX_FEEDERS, MAX_PELLETS, Species, VirtualTank, VtFish};
+use crate::virtual_tank::{
+    BuyError, FEEDS_PER_DAY, GodotRng, MAX_FEEDERS, MAX_PELLETS, NAME_MAX, PET_LIMIT, Species,
+    VirtualTank, VtFish, clean_name,
+};
 use crate::vt_store::{self, OfferKind, Stock};
 
-/// Feed-bar stars / larvæ allowed at once (like the feeders, `VV 300`).
-pub const MAX_FEED_ITEMS: usize = 4;
-/// Feeder carnivores at once. remaster: the remaster has no such food.
-pub const MAX_FEEDER_CARNIVORES: usize = 2;
+/// Feed-bar foods (options 1–7) enter at this y (`VV 309`: `max(top, 120)`),
+/// sink this far a tick (`VM FOOD_FALL`) and are gone once they reach the
+/// tank floor (`VM BOUNDS` bottom, `VV 793`).
+pub const FOOD_TOP: f64 = 120.0;
+pub const FOOD_FALL: f64 = 0.65;
+pub const FOOD_FLOOR: f64 = 399.0;
+/// A fish steering to its food moves this far a tick along each axis
+/// (scaled by the unit vector, `VM step_feeding`), and eats it within
+/// [`FOOD_REACH`] px.
+pub const FOOD_STEER: (f64, f64) = (0.55, 0.45);
+pub const FOOD_REACH: f64 = 24.0;
 /// Clicks above this y aren't on the tank (`VV 820`; 113 with the feed bar).
 pub const TANK_TOP: i32 = 68;
 pub const TANK_TOP_FEED_BAR: i32 = 113;
@@ -41,6 +57,10 @@ pub enum VtView {
     Tank,
     Store,
     Fish,
+    /// "Add/Remove Pets" (`VV _build_pets`, spec §5.6).
+    Pets,
+    /// "Tank Setup" (`VV _build_setup`, spec §5.6).
+    Setup,
 }
 
 /// The menubar's six bays (`VV BAY_X`).
@@ -48,10 +68,9 @@ pub enum VtView {
 pub enum VtButton {
     Store,
     Fish,
-    /// Phase 5: not built yet (no-op).
     Pets,
     Feed,
-    /// Phase 5: not built yet (no-op).
+    /// Tank Setup.
     Tank,
     Back,
 }
@@ -77,9 +96,9 @@ impl VtButton {
         }
     }
 
-    /// Built yet?
+    /// Built yet? (All six are.)
     pub fn enabled(self) -> bool {
-        !matches!(self, VtButton::Pets | VtButton::Tank)
+        true
     }
 }
 
@@ -92,8 +111,11 @@ pub enum VtDialog {
     NotEnoughShells(usize),
     /// "Fishtank is Full".
     TankFull,
-    /// "Confirm Purchase" for a store slot (fish too: no name entry yet).
+    /// "Confirm Purchase" for a store slot's upgrade or backdrop.
     ConfirmBuy(usize),
+    /// "Name Your Fish" for a store slot's fish (`VV _name_new_fish`): the
+    /// typed name is [`VirtualScreen::text`]; OK buys.
+    NameFish(usize),
     /// "Sell Fish?" for a fish id.
     SellFish(u32),
 }
@@ -101,7 +123,10 @@ pub enum VtDialog {
 impl VtDialog {
     /// Two buttons (OK/Cancel-style) or one.
     pub fn two_buttons(&self) -> bool {
-        matches!(self, VtDialog::ConfirmBuy(_) | VtDialog::SellFish(_))
+        matches!(
+            self,
+            VtDialog::ConfirmBuy(_) | VtDialog::NameFish(_) | VtDialog::SellFish(_)
+        )
     }
 }
 
@@ -128,9 +153,140 @@ pub enum VtInput {
     FishSell,
     FishHideAll,
     FishReturn,
+    /// Fish screen: Rename (`VV _begin_rename`): edit the selected fish's
+    /// name; Enter keeps it, any other fish-screen input drops the edit.
+    FishRename,
+    /// Text entry: a typed character, Backspace, Enter (`text_submitted`).
+    Char(char),
+    Backspace,
+    Enter,
+    /// Pets screen: the pet bubble under the mouse (the info card), a
+    /// click on pet `id`'s bubble, Return to Tank.
+    PetHover(Option<i32>),
+    PetToggle(i32),
+    PetsReturn,
+    /// Tank Setup: what the mouse is over (the help line), a click on
+    /// checkbox `i` ([`SETUP_CHECKS`]), the buttons.
+    SetupHover(Option<SetupSpot>),
+    SetupCheck(usize),
+    SetupScreensaver,
+    SetupPrev,
+    SetupSell,
+    SetupNext,
+    SetupReturn,
     /// The dialog's OK / Yes (first button) and Cancel / No.
     DialogOk,
     DialogCancel,
+}
+
+/// Tank Setup's five checkboxes (`VV SETUP_CHECKS`), in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetupCheck {
+    ShowNames,
+    ShowBubbulator,
+    AlienAttractor,
+    AllowShellDrops,
+    AlwaysShowHungry,
+}
+
+pub const SETUP_CHECKS: [SetupCheck; 5] = [
+    SetupCheck::ShowNames,
+    SetupCheck::ShowBubbulator,
+    SetupCheck::AlienAttractor,
+    SetupCheck::AllowShellDrops,
+    SetupCheck::AlwaysShowHungry,
+];
+
+impl SetupCheck {
+    /// The checkbox label (a short UI label, as the original's).
+    pub fn label(self) -> &'static str {
+        match self {
+            SetupCheck::ShowNames => "Show Fish Names",
+            SetupCheck::ShowBubbulator => "Show Bubbulator",
+            SetupCheck::AlienAttractor => "Enable Alien Attractor",
+            SetupCheck::AllowShellDrops => "Allow Fish To Drop Shells",
+            SetupCheck::AlwaysShowHungry => "Always Show When Fish Are Hungry",
+        }
+    }
+
+    /// `VV _check_enabled`: the upgrade ones only once bought.
+    pub fn enabled(self, tank: &VirtualTank) -> bool {
+        match self {
+            SetupCheck::ShowBubbulator => tank.upgrades.bubbulator,
+            SetupCheck::AlienAttractor => tank.upgrades.alien_attractor,
+            _ => true,
+        }
+    }
+
+    pub fn get(self, tank: &VirtualTank) -> bool {
+        let s = &tank.settings;
+        match self {
+            SetupCheck::ShowNames => s.show_names,
+            SetupCheck::ShowBubbulator => s.show_bubbulator,
+            SetupCheck::AlienAttractor => s.alien_attractor,
+            SetupCheck::AllowShellDrops => s.allow_shell_drops,
+            SetupCheck::AlwaysShowHungry => s.always_show_hungry,
+        }
+    }
+
+    fn flip(self, tank: &mut VirtualTank) {
+        let s = &mut tank.settings;
+        let v = match self {
+            SetupCheck::ShowNames => &mut s.show_names,
+            SetupCheck::ShowBubbulator => &mut s.show_bubbulator,
+            SetupCheck::AlienAttractor => &mut s.alien_attractor,
+            SetupCheck::AllowShellDrops => &mut s.allow_shell_drops,
+            SetupCheck::AlwaysShowHungry => &mut s.always_show_hungry,
+        };
+        *v ^= true;
+    }
+}
+
+/// What the mouse is over on Tank Setup (the app hit-tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetupSpot {
+    Check(usize),
+    Screensaver,
+    Prev,
+    Sell,
+    Next,
+}
+
+/// Which help line Tank Setup shows (`VV _setup_help`). The texts are the
+/// original's and are not in this repo: the app reads them from the
+/// install (`vt_text.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetupHelp {
+    /// Pointing at nothing.
+    Welcome,
+    /// A checkbox (greyed ones too).
+    Check(SetupCheck),
+    Screensaver,
+    Sell,
+    /// Prev or Next.
+    Backdrop,
+}
+
+/// `VV _setup_help` for a pointer spot.
+pub fn setup_help(spot: Option<SetupSpot>) -> SetupHelp {
+    match spot {
+        Some(SetupSpot::Check(i)) if i < SETUP_CHECKS.len() => SetupHelp::Check(SETUP_CHECKS[i]),
+        Some(SetupSpot::Screensaver) => SetupHelp::Screensaver,
+        Some(SetupSpot::Sell) => SetupHelp::Sell,
+        Some(SetupSpot::Prev | SetupSpot::Next) => SetupHelp::Backdrop,
+        _ => SetupHelp::Welcome,
+    }
+}
+
+/// What the pets screen's info card shows (`VV _draw_pets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PetCard {
+    /// The hovered owned pet, else the first displayed one.
+    Pet(i32),
+    /// "Choose N more pet(s)" / "to display in your tank".
+    Choose(usize),
+    /// "Your tank is full of pets."
+    Full,
 }
 
 /// What a step asks the game to do.
@@ -151,6 +307,19 @@ pub struct VtDrop {
     pub age: i32,
 }
 
+/// A feed-bar food for options 1–7 (`VV _foods`, spec §3.3 path 3): not a
+/// board object but a point that sinks on its own; the record of a fish
+/// that eats `kind` steers to it and eats it (`VM step_feeding`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VtFood {
+    pub x: f64,
+    pub y: f64,
+    /// 1 with the Food Upgrade, else 0 (fixed when dropped).
+    pub nutrition: i32,
+    /// The feed-bar option (1 = star, 2 = beetle, 3 = carnivore, 4–7).
+    pub kind: i32,
+}
+
 /// A rising "+N" after collecting shells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Popup {
@@ -166,8 +335,13 @@ pub const POPUP_TICKS: i32 = 43;
 #[derive(Debug, Clone)]
 pub struct VirtualScreen {
     pub board: Board,
-    /// The VT's own stream: shell-drop baselines, bios, feed-bar x.
+    /// The port's stream: bios, and the seeds below.
     pub rng: MtRand,
+    /// The remaster's view stream `_rng` (Godot's generator): shell-drop
+    /// baselines and the feed-bar x.
+    pub vt_rng: GodotRng,
+    /// Feed-bar foods 1–7 in the water.
+    pub foods: Vec<VtFood>,
     pub day: i64,
     pub view: VtView,
     pub dialog: Option<VtDialog>,
@@ -184,6 +358,18 @@ pub struct VirtualScreen {
     pub selected: usize,
     /// Ticks shown (all views).
     pub ticks: u32,
+    /// The text being typed (the name dialog or a rename), at most
+    /// [`NAME_MAX`] characters.
+    pub text: String,
+    /// Fish screen: the Rename line edit is open on the selected fish.
+    pub renaming: bool,
+    /// The profile's earned pets and the display limit ([`Self::set_pets`]).
+    pub pets_owned: [bool; PET_COUNT],
+    pub pet_limit: usize,
+    /// Pets screen: the owned pet under the mouse.
+    pub pet_hover: Option<i32>,
+    /// Tank Setup: what the mouse is over.
+    pub setup_hover: Option<SetupSpot>,
     pub hint: i32,
     /// Persistent state changed: the app should save.
     pub dirty: bool,
@@ -195,16 +381,21 @@ impl VirtualScreen {
     /// when the tank is empty.
     pub fn new(tank: &mut VirtualTank, mut rng: MtRand, day: i64) -> Self {
         tank.reconcile_all(day);
-        let mut board = Board::new(MtRand::new(rng.next_u31()), MtRand::new(rng.next_u31()));
+        let seed = rng.next_u31();
+        let mut board = Board::new(MtRand::new(seed), MtRand::new(rng.next_u31()));
         board.virtual_mode = true;
         board.max_food = MAX_PELLETS as i32;
         board.wave_kind = 0;
+        // The lights are the view's, not the twin board's: the board's own
+        // stream starts with the fish spawns (`VV _nb_ensure`).
         for x in &mut board.light_x {
-            *x = board.rng.next_range(640) as f32;
+            *x = board.global_rng.next_range(640) as f32;
         }
         let mut s = VirtualScreen {
             board,
             rng,
+            vt_rng: GodotRng::new(u64::from(seed)),
+            foods: Vec::new(),
             day,
             view: VtView::Tank,
             dialog: tank.fish.is_empty().then_some(VtDialog::Welcome),
@@ -217,6 +408,12 @@ impl VirtualScreen {
             thanks: 0,
             selected: 0,
             ticks: 0,
+            text: String::new(),
+            renaming: false,
+            pets_owned: [false; PET_COUNT],
+            pet_limit: PET_LIMIT,
+            pet_hover: None,
+            setup_hover: None,
             hint: 0,
             dirty: true,
         };
@@ -246,15 +443,25 @@ impl VirtualScreen {
                 }
             }
             sp => {
+                // The species' bought spawner (`NT spawn_bought_*`): x and y
+                // draws, the constructor, the splash-speed and damping-timer
+                // draws; `VV _nb_ensure` then puts the twin on its record
+                // with vy 0.
+                let sx = b.rng.next_range(520) as i32 + 20;
+                let sy = b.rng.next_range(265) as i32 + 105;
                 let mut fish = match sp {
-                    Species::Carnivore => Fish::new_carnivore(x, y, &mut b.rng),
-                    Species::Ultravore => Fish::new_ultravore(x, y, &mut b.rng),
-                    Species::Breeder => Fish::new_breeder(x, y, &mut b.rng),
-                    Species::Beetlemuncher => Fish::new_beetlemuncher(x, y, &mut b.rng),
+                    Species::Carnivore => Fish::new_carnivore(sx, sy, &mut b.rng),
+                    Species::Ultravore => Fish::new_ultravore(sx, sy, &mut b.rng),
+                    Species::Breeder => Fish::new_breeder(sx, sy, &mut b.rng),
+                    Species::Beetlemuncher => Fish::new_beetlemuncher(sx, sy, &mut b.rng),
                     // Guppies, and the virtual-only species on placeholder
                     // guppy bodies (spec §3.9).
-                    _ => Fish::new(x, y, &mut b.rng),
+                    _ => Fish::new(sx, sy, &mut b.rng),
                 };
+                b.rng.next_range(5);
+                fish.vy_damp_timer = b.rng.next_range(10) as i32 + 45;
+                (fish.x, fish.y, fish.vy) = (f64::from(x), f64::from(y), 0.0);
+                (fish.widget_x, fish.widget_y) = (x, y);
                 fish.vt_id = f.id;
                 fish.announces = false;
                 if sp.grows() {
@@ -268,6 +475,94 @@ impl VirtualScreen {
                     _ => b.guppies.push(fish),
                 }
             }
+        }
+    }
+
+    /// Rebuild the twin board's bodies on a board stream seeded `seed` (the
+    /// remaster seeds `_nb` with `randi()`, `VV 1068`; its tests fix that
+    /// with `seed(82)`): every record's body, then the displayed pets.
+    pub fn reseed_twin(&mut self, tank: &VirtualTank, seed: u32) {
+        let b = &mut self.board;
+        b.rng = MtRand::new(seed);
+        for l in [
+            &mut b.guppies,
+            &mut b.carnivores,
+            &mut b.ultravores,
+            &mut b.breeders,
+            &mut b.beetlemunchers,
+            &mut b.feeders,
+            &mut b.feeder_carnivores,
+        ] {
+            l.clear();
+        }
+        b.starcatchers.clear();
+        b.guppycrunchers.clear();
+        for f in &tank.fish {
+            self.spawn(f);
+        }
+        self.respawn_pets(tank);
+    }
+
+    /// The profile's pets (`PR earned_pets`) and display limit
+    /// ([`crate::virtual_tank::pet_limit`]); puts the displayed, owned pets
+    /// in the tank. The game calls this on entering.
+    pub fn set_pets(&mut self, tank: &VirtualTank, owned: [bool; PET_COUNT], limit: usize) {
+        self.pets_owned = owned;
+        self.pet_limit = limit;
+        self.respawn_pets(tank);
+    }
+
+    fn respawn_pets(&mut self, tank: &VirtualTank) {
+        let ids: Vec<i32> = tank
+            .pets
+            .iter()
+            .copied()
+            .filter(|&id| self.owns_pet(id))
+            .collect();
+        self.board.vt_set_pets(&ids);
+    }
+
+    pub fn owns_pet(&self, id: i32) -> bool {
+        usize::try_from(id)
+            .ok()
+            .and_then(|i| self.pets_owned.get(i))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The pets screen's info card (`VV _draw_pets`): the hovered owned
+    /// pet, else the first displayed one, else how many more may go in.
+    pub fn pet_card(&self, tank: &VirtualTank) -> PetCard {
+        if let Some(id) = self.pet_hover.filter(|&id| self.owns_pet(id)) {
+            return PetCard::Pet(id);
+        }
+        if let Some(&id) = tank.pets.first() {
+            return PetCard::Pet(id);
+        }
+        let left = self.pet_limit.saturating_sub(tank.pets.len());
+        if left > 0 {
+            PetCard::Choose(left)
+        } else {
+            PetCard::Full
+        }
+    }
+
+    /// Tank Setup's help line for the current pointer spot.
+    pub fn setup_help(&self) -> SetupHelp {
+        setup_help(self.setup_hover)
+    }
+
+    /// Text entry into [`Self::text`] (a `LineEdit` with `max_length` 32:
+    /// control characters are ignored).
+    fn type_text(&mut self, i: VtInput) {
+        match i {
+            VtInput::Char(c) if !c.is_control() && self.text.chars().count() < NAME_MAX => {
+                self.text.push(c);
+            }
+            VtInput::Backspace => {
+                self.text.pop();
+            }
+            _ => {}
         }
     }
 
@@ -337,6 +632,12 @@ impl VirtualScreen {
             }
             self.dirty = true;
         }
+        // The thank-you counts down before this tick's inputs, so a purchase
+        // shows it for the full 108 ticks (`VV 755` runs ahead of the next
+        // purchase; remaster: C47, T3551).
+        if self.thanks > 0 {
+            self.thanks -= 1;
+        }
         let mut out = VtOut::Stay;
         for &i in inputs {
             if self.input(tank, shells, i) == VtOut::Leave {
@@ -347,9 +648,6 @@ impl VirtualScreen {
             self.dirty = true;
             return out;
         }
-        if self.thanks > 0 {
-            self.thanks -= 1;
-        }
         if self.view == VtView::Store {
             self.hover_ticks += 1;
         }
@@ -357,10 +655,11 @@ impl VirtualScreen {
         if self.view != VtView::Tank || self.dialog.is_some() {
             return out;
         }
+        // The hint counts down on later ticks only (`VV 782–785`; remaster:
+        // C20, T3519).
         if self.ticks == HINT_AT && *shells == 0 {
             self.hint = HINT_TICKS;
-        }
-        if self.hint > 0 {
+        } else if self.hint > 0 {
             self.hint -= 1;
         }
         self.board.update();
@@ -371,9 +670,10 @@ impl VirtualScreen {
             let stage = f.stage;
             if let Some(reward) = f.feed(self.day, nutrition) {
                 self.dirty = true;
-                let (x, y, grew) = (f.x, f.y, f.stage != stage);
+                let ((x, y), grew) = (f.centre(), f.stage != stage);
                 if reward > 0 {
-                    // The Starcatcher's 5 shells drop at (x + 5, y − 12).
+                    // The Starcatcher's 5 shells drop at (x + 5, y − 12) from
+                    // its centre (`VV 1180`; remaster: C46).
                     self.drops.push(VtDrop {
                         x: f64::from(x + 5),
                         y: f64::from(y - 12),
@@ -393,7 +693,7 @@ impl VirtualScreen {
                 (f.x, f.y) = (x, y);
             }
         }
-        for e in tank.tick_drops(&mut self.rng) {
+        for e in tank.tick_drops(&mut self.vt_rng) {
             self.drops.push(VtDrop {
                 x: f64::from(e.x),
                 y: f64::from(e.y),
@@ -402,6 +702,14 @@ impl VirtualScreen {
                 age: 0,
             });
         }
+        // Feed-bar foods sink (`VM step` 433–434), fish steer to them and
+        // eat (`VM step_feeding`), and those on the floor are gone (`VV
+        // 793`).
+        for fd in &mut self.foods {
+            fd.y = (fd.y + FOOD_FALL).min(FOOD_FLOOR);
+        }
+        self.step_feeding(tank);
+        self.foods.retain(|fd| fd.y < FOOD_FLOOR);
         // Shells fall 0.8 px a tick to y 372 and stay; larvæ rise 1 px a
         // tick and vanish above y 64 (`VV 788–800`).
         self.drops.retain_mut(|d| {
@@ -420,6 +728,120 @@ impl VirtualScreen {
             p.age < POPUP_TICKS
         });
         out
+    }
+
+    /// `VM step_feeding`: every record with meals left today and a food of
+    /// its option in the water moves toward the nearest one (0.55 / 0.45
+    /// px along the unit vector; the remaster moves the record and
+    /// teleports its twin, here the body moves and the record follows),
+    /// and eats it when it was within 24 px: the meal is credited with the
+    /// food's nutrition and the Starcatcher's 5-shell reward drops at its
+    /// centre + (5, −12). A food nobody accepts sinks on.
+    fn step_feeding(&mut self, tank: &mut VirtualTank) {
+        for k in 0..tank.fish.len() {
+            if self.foods.is_empty() {
+                break;
+            }
+            let f = &tank.fish[k];
+            if f.feeds_today >= FEEDS_PER_DAY {
+                continue;
+            }
+            let (id, kind, half) = (f.id, f.food_option(), f64::from(f.species.half_size()));
+            let Some((bx, by)) = self.body_pos(id) else {
+                continue;
+            };
+            let (cx, cy) = (bx + half, by + half);
+            let mut target = None;
+            let mut best = f64::INFINITY;
+            for (i, fd) in self.foods.iter().enumerate() {
+                if fd.kind != kind {
+                    continue;
+                }
+                let d2 = (fd.x - cx).powi(2) + (fd.y - cy).powi(2);
+                if d2 < best {
+                    (best, target) = (d2, Some(i));
+                }
+            }
+            let Some(t) = target else { continue };
+            let fd = self.foods[t];
+            let dist = best.sqrt().max(1.0);
+            let (nx, ny) = (
+                bx + (fd.x - cx) / dist * FOOD_STEER.0,
+                by + (fd.y - cy) / dist * FOOD_STEER.1,
+            );
+            self.set_body_pos(id, nx, ny);
+            let f = &mut tank.fish[k];
+            (f.x, f.y) = (nx as i32, ny as i32);
+            if best > FOOD_REACH * FOOD_REACH {
+                continue;
+            }
+            let stage = f.stage;
+            let Some(reward) = f.feed(self.day, fd.nutrition) else {
+                continue;
+            };
+            let grew = f.stage != stage;
+            self.foods.remove(t);
+            self.dirty = true;
+            if reward > 0 {
+                self.drops.push(VtDrop {
+                    x: nx + half + 5.0,
+                    y: ny + half - 12.0,
+                    shells: reward,
+                    larva: false,
+                    age: 0,
+                });
+            }
+            if grew {
+                self.grow_body(id, stage + 1);
+            }
+        }
+    }
+
+    /// Record `id`'s body top-left, unrounded.
+    fn body_pos(&self, id: u32) -> Option<(f64, f64)> {
+        let b = &self.board;
+        b.guppies
+            .iter()
+            .chain(&b.carnivores)
+            .chain(&b.ultravores)
+            .chain(&b.breeders)
+            .chain(&b.beetlemunchers)
+            .find(|f| f.vt_id == id)
+            .map(|f| (f.x, f.y))
+            .or_else(|| {
+                b.starcatchers
+                    .iter()
+                    .find(|s| s.vt_id == id)
+                    .map(|s| (s.x, s.y))
+            })
+            .or_else(|| {
+                b.guppycrunchers
+                    .iter()
+                    .find(|g| g.vt_id == id)
+                    .map(|g| (g.x, g.y))
+            })
+    }
+
+    /// Move record `id`'s body to top-left `(x, y)` (`VV _nb_step`'s
+    /// `fedmove` teleport; the drawn position is the integer part).
+    fn set_body_pos(&mut self, id: u32, x: f64, y: f64) {
+        let (wx, wy) = (x as i32, y as i32);
+        let b = &mut self.board;
+        if let Some(f) = b
+            .guppies
+            .iter_mut()
+            .chain(&mut b.carnivores)
+            .chain(&mut b.ultravores)
+            .chain(&mut b.breeders)
+            .chain(&mut b.beetlemunchers)
+            .find(|f| f.vt_id == id)
+        {
+            (f.x, f.y, f.widget_x, f.widget_y) = (x, y, wx, wy);
+        } else if let Some(s) = b.starcatchers.iter_mut().find(|s| s.vt_id == id) {
+            (s.x, s.y, s.widget_x, s.widget_y) = (x, y, wx, wy);
+        } else if let Some(g) = b.guppycrunchers.iter_mut().find(|g| g.vt_id == id) {
+            (g.x, g.y, g.widget_x, g.widget_y) = (x, y, wx, wy);
+        }
     }
 
     fn grow_body(&mut self, id: u32, stage: i32) {
@@ -448,11 +870,26 @@ impl VirtualScreen {
 
     fn input(&mut self, tank: &mut VirtualTank, shells: &mut i32, i: VtInput) -> VtOut {
         if let Some(d) = self.dialog.clone() {
+            let naming = matches!(d, VtDialog::NameFish(_));
             match i {
-                VtInput::DialogOk => {
+                VtInput::Char(_) | VtInput::Backspace if naming => self.type_text(i),
+                VtInput::DialogOk | VtInput::Enter if naming || i == VtInput::DialogOk => {
                     self.dialog = None;
                     match d {
                         VtDialog::ConfirmBuy(slot) => self.buy(tank, shells, slot),
+                        VtDialog::NameFish(slot) => {
+                            // `VV _name_new_fish`: buy, then a non-blank
+                            // typed name (trimmed) replaces the default.
+                            let before = tank.fish.len();
+                            self.buy(tank, shells, slot);
+                            if tank.fish.len() > before
+                                && let Some(name) = clean_name(&self.text)
+                                && let Some(f) = tank.fish.last_mut()
+                            {
+                                f.name = name;
+                            }
+                            self.text.clear();
+                        }
                         VtDialog::SellFish(id) if tank.sell(id, shells) => {
                             self.despawn(id);
                             self.sound(Sound::Buy);
@@ -461,10 +898,45 @@ impl VirtualScreen {
                         _ => {}
                     }
                 }
-                VtInput::DialogCancel => self.dialog = None,
+                VtInput::DialogCancel => {
+                    self.dialog = None;
+                    self.text.clear();
+                }
                 _ => {}
             }
             return VtOut::Stay;
+        }
+        // The fish screen's Rename edit takes the keys; anything else on the
+        // fish screen rebuilds it and drops the edit (`VV _show_screen`).
+        if self.renaming {
+            match i {
+                VtInput::Char(_) | VtInput::Backspace => {
+                    self.type_text(i);
+                    return VtOut::Stay;
+                }
+                VtInput::Enter => {
+                    // `text_submitted`: a non-blank name (trimmed) is kept.
+                    self.renaming = false;
+                    if let Some(name) = clean_name(&self.text)
+                        && let Some(f) = tank.fish.get_mut(self.selected)
+                    {
+                        f.name = name;
+                    }
+                    self.text.clear();
+                    self.dirty = true;
+                    return VtOut::Stay;
+                }
+                VtInput::DialogCancel => {
+                    self.renaming = false;
+                    self.text.clear();
+                    return VtOut::Stay;
+                }
+                VtInput::FishRename | VtInput::StoreHover(_) => return VtOut::Stay,
+                _ => {
+                    self.renaming = false;
+                    self.text.clear();
+                }
+            }
         }
         match (self.view, i) {
             (VtView::Tank, VtInput::Bar(b)) => match b {
@@ -481,10 +953,17 @@ impl VirtualScreen {
                 }
                 VtButton::Feed => self.feed_bar ^= true,
                 VtButton::Back => return VtOut::Leave,
-                VtButton::Pets | VtButton::Tank => {}
+                VtButton::Pets => {
+                    self.view = VtView::Pets;
+                    self.pet_hover = None;
+                }
+                VtButton::Tank => {
+                    self.view = VtView::Setup;
+                    self.setup_hover = None;
+                }
             },
             (VtView::Tank, VtInput::Click { x, y }) => self.click(tank, shells, x, y),
-            (VtView::Tank, VtInput::Feed(o)) if self.feed_bar => self.feed(o),
+            (VtView::Tank, VtInput::Feed(o)) if self.feed_bar => self.drop_special(tank, o),
             (VtView::Tank, VtInput::FeedClose) => self.feed_bar = false,
             (VtView::Store, VtInput::StoreHover(h)) => {
                 if h != self.hover {
@@ -497,7 +976,9 @@ impl VirtualScreen {
                 self.view = VtView::Tank;
                 self.stock = None;
             }
-            (VtView::Fish, VtInput::FishSelect(k)) if k < FISH_SLOTS => self.selected = k,
+            // An empty slot changes nothing (`VV _build_fish_setup`; remaster:
+            // C48, T3589).
+            (VtView::Fish, VtInput::FishSelect(k)) if k < tank.fish.len() => self.selected = k,
             (VtView::Fish, VtInput::FishHide) => {
                 if let Some(f) = tank.fish.get_mut(self.selected) {
                     f.hidden ^= true;
@@ -517,6 +998,62 @@ impl VirtualScreen {
                 self.dirty = true;
             }
             (VtView::Fish, VtInput::FishReturn) => {
+                self.view = VtView::Tank;
+                self.dirty = true;
+            }
+            (VtView::Fish, VtInput::FishRename) => {
+                if let Some(f) = tank.fish.get(self.selected) {
+                    // The edit opens on the current name.
+                    self.text = f.name.chars().take(NAME_MAX).collect();
+                    self.renaming = true;
+                }
+            }
+            (VtView::Pets, VtInput::PetHover(h)) => self.pet_hover = h,
+            (VtView::Pets, VtInput::PetToggle(id)) if self.owns_pet(id) => {
+                // remaster: a click when the tank is full of pets does
+                // nothing (no sound).
+                if tank.toggle_pet(id, self.pet_limit) {
+                    self.dirty = true;
+                }
+            }
+            (VtView::Pets, VtInput::PetsReturn) => {
+                self.view = VtView::Tank;
+                self.respawn_pets(tank);
+                self.dirty = true;
+            }
+            (VtView::Setup, VtInput::SetupHover(h)) => self.setup_hover = h,
+            (VtView::Setup, VtInput::SetupCheck(k)) => {
+                if let Some(c) = SETUP_CHECKS.get(k).copied()
+                    && c.enabled(tank)
+                {
+                    c.flip(tank);
+                    self.dirty = true;
+                }
+            }
+            (VtView::Setup, VtInput::SetupScreensaver) => {
+                // remaster: only the flag (spec §1.2); no OS screensaver.
+                tank.settings.screensaver ^= true;
+                self.dirty = true;
+            }
+            (VtView::Setup, VtInput::SetupPrev) => {
+                tank.cycle_backdrop(-1);
+                self.dirty = true;
+            }
+            (VtView::Setup, VtInput::SetupNext) => {
+                tank.cycle_backdrop(1);
+                self.dirty = true;
+            }
+            (VtView::Setup, VtInput::SetupSell) => {
+                // remaster: no confirmation, and the BUY sound plays even
+                // when the sale is refused (`VV _build_setup`). Deluxe asks
+                // "Are you sure that you want to sell this backdrop?" and
+                // refuses the last one with "Not Allowed" (exe strings).
+                let id = tank.selected_backdrop;
+                tank.sell_backdrop(id, shells);
+                self.sound(Sound::Buy);
+                self.dirty = true;
+            }
+            (VtView::Setup, VtInput::SetupReturn) => {
                 self.view = VtView::Tank;
                 self.dirty = true;
             }
@@ -544,8 +1081,9 @@ impl VirtualScreen {
         if let Some(k) = hit {
             let d = self.drops.remove(k);
             *shells = (*shells + d.shells).min(9_999_999);
+            // At the drop's top-left, left-aligned (`VV 826`; remaster: C48).
             self.popups.push(Popup {
-                x: d.x as i32 + 16,
+                x: d.x as i32,
                 y: d.y as i32,
                 shells: d.shells,
                 age: 0,
@@ -562,17 +1100,26 @@ impl VirtualScreen {
         }
     }
 
-    /// A feed-bar food (`VV _drop_special`), at `x = 60 + r·440`.
-    fn feed(&mut self, option: i32) {
-        let x = 60 + self.rng.next_range(440) as i32;
-        let b = &mut self.board;
-        match option {
-            0 if b.feeders.len() < MAX_FEEDERS => b.vt_add_feeder(x),
-            1 if b.coins.len() < MAX_FEED_ITEMS => b.vt_add_star(x),
-            2 if b.larvae.len() < MAX_FEED_ITEMS => b.vt_add_larva(x),
-            3 if b.feeder_carnivores.len() < MAX_FEEDER_CARNIVORES => b.vt_add_feeder_carnivore(x),
-            _ => {}
+    /// A feed-bar food (`VV _drop_special` 293–310): option 0 is a feeder
+    /// guppy at `x = 60 + r·440` (at most 4); options 1–7 a [`VtFood`] at
+    /// `x = 71 + r·475` (inside the tank with 40 px margins), y 120, with
+    /// no limit. DROPFOOD either way.
+    pub fn drop_special(&mut self, tank: &VirtualTank, option: i32) {
+        if option == 0 {
+            if self.board.feeders.len() < MAX_FEEDERS {
+                let x = 60.0 + f64::from(self.vt_rng.randf()) * 440.0;
+                self.board.vt_add_feeder(x);
+            }
+            return;
         }
+        let x = 31.0 + 40.0 + f64::from(self.vt_rng.randf()) * (555.0 - 80.0);
+        self.foods.push(VtFood {
+            x,
+            y: FOOD_TOP,
+            nutrition: i32::from(tank.upgrades.food_upgrade),
+            kind: option,
+        });
+        self.board.vt_play_drop();
     }
 
     /// A store slot clicked (`VV _buy`): sold → nothing; too poor → buzzer
@@ -591,6 +1138,9 @@ impl VirtualScreen {
         } else if matches!(offer.kind, OfferKind::Fish(_)) && tank.fish.len() >= tank.capacity() {
             self.sound(Sound::Buzzer);
             self.dialog = Some(VtDialog::TankFull);
+        } else if matches!(offer.kind, OfferKind::Fish(_)) {
+            self.text.clear();
+            self.dialog = Some(VtDialog::NameFish(slot));
         } else {
             self.dialog = Some(VtDialog::ConfirmBuy(slot));
         }
@@ -808,7 +1358,7 @@ mod tests {
         s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
         shells = 125;
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
-        assert_eq!(s.dialog, Some(VtDialog::ConfirmBuy(0)));
+        assert_eq!(s.dialog, Some(VtDialog::NameFish(0)));
         s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
         assert_eq!((t.fish.len(), shells), (1, 100));
         assert!(t.sold(DAY, 0));
@@ -817,7 +1367,7 @@ mod tests {
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
         assert!(s.dialog.is_none());
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY + 1);
-        assert_eq!(s.dialog, Some(VtDialog::ConfirmBuy(0)));
+        assert_eq!(s.dialog, Some(VtDialog::NameFish(0)));
         s.step(&mut t, &mut shells, &[VtInput::DialogCancel], DAY + 1);
         // The fish is in the tank on return; selling refunds it.
         s.step(&mut t, &mut shells, &[VtInput::StoreBack], DAY + 1);
@@ -887,6 +1437,252 @@ mod tests {
         assert_eq!(fed.len(), ids.len(), "fed: {fed:?}");
     }
 
+    fn typed(s: &str) -> Vec<VtInput> {
+        s.chars().map(VtInput::Char).collect()
+    }
+
+    /// T3551/T3561–T3564: buying a fish asks for its name; OK buys and a
+    /// non-blank typed name, trimmed, replaces the default.
+    #[test]
+    fn naming_a_fish_when_buying_it() {
+        for (input, want) in [
+            ("Bubbles", "Bubbles"),
+            ("  Finn  ", "Finn"),
+            ("", "Guppy"),
+            ("   ", "Guppy"),
+        ] {
+            let mut t = VirtualTank::new(12_345);
+            let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
+            s.dialog = None;
+            let mut shells = 1000;
+            s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+            s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
+            assert_eq!(s.dialog, Some(VtDialog::NameFish(0)));
+            // Keys typed while the dialog is up go into the name; the tank
+            // and other inputs wait.
+            s.step(&mut t, &mut shells, &typed(input), DAY);
+            assert_eq!(s.text, input);
+            s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
+            assert_eq!((t.fish.len(), shells), (1, 975));
+            assert_eq!(t.fish[0].name, want);
+            assert!(t.sold(DAY, 0));
+            assert!(s.thanks > 0, "thanks for shopping");
+        }
+        // Enter is OK; Backspace edits; Cancel buys nothing; 32 at most.
+        let mut t = VirtualTank::new(12_345);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
+        s.dialog = None;
+        let mut shells = 1000;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(1)], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::DialogCancel], DAY);
+        assert_eq!((t.fish.len(), shells), (0, 1000));
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(1)], DAY);
+        assert!(s.text.is_empty(), "a new dialog starts empty");
+        let mut keys = typed(&"x".repeat(40));
+        keys.push(VtInput::Backspace);
+        keys.extend(typed("yz"));
+        keys.push(VtInput::Enter);
+        s.step(&mut t, &mut shells, &keys, DAY);
+        assert_eq!(t.fish[0].name, format!("{}y", "x".repeat(31)), "32 at most");
+        assert_eq!(t.fish[0].species, Species::Carnivore);
+        // Upgrades and backdrops still just confirm.
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(2)], DAY);
+        assert!(matches!(
+            s.dialog,
+            Some(VtDialog::ConfirmBuy(2) | VtDialog::NotEnoughShells(2))
+        ));
+    }
+
+    /// T3592–T3594: Rename on the fish screen; Enter keeps a non-blank,
+    /// trimmed name; leaving the edit drops it.
+    #[test]
+    fn renaming_on_the_fish_screen() {
+        for (input, want) in [
+            (" Nemo ", "Nemo"),
+            ("   ", "Guppy"),
+            (
+                "A name that is exactly 32 chars!",
+                "A name that is exactly 32 chars!",
+            ),
+        ] {
+            let mut t = VirtualTank::new(1);
+            buy(&mut t, Species::Guppy);
+            let mut s = VirtualScreen::new(&mut t, MtRand::new(2), DAY);
+            let mut shells = 0;
+            s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Fish)], DAY);
+            s.step(&mut t, &mut shells, &[VtInput::FishRename], DAY);
+            assert!(s.renaming);
+            assert_eq!(s.text, "Guppy", "the edit opens on the name");
+            let mut keys = vec![VtInput::Backspace; 5];
+            keys.extend(typed(input));
+            keys.push(VtInput::Enter);
+            s.step(&mut t, &mut shells, &keys, DAY);
+            assert!(!s.renaming);
+            assert_eq!(t.fish[0].name, want);
+        }
+        // Another button drops the edit unchanged.
+        let mut t = VirtualTank::new(1);
+        buy(&mut t, Species::Guppy);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(2), DAY);
+        let mut shells = 0;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Fish)], DAY);
+        let mut keys = vec![VtInput::FishRename];
+        keys.extend(typed("Zed"));
+        keys.push(VtInput::FishHide);
+        keys.push(VtInput::Enter);
+        s.step(&mut t, &mut shells, &keys, DAY);
+        assert_eq!(t.fish[0].name, "Guppy");
+        assert!(t.fish[0].hidden, "the button still acts");
+        // The name survives the save.
+        t.fish[0].name = "Nemo".into();
+        assert_eq!(VirtualTank::from_text(&t.to_text(), 0).fish[0].name, "Nemo");
+    }
+
+    fn owned(ids: &[i32]) -> [bool; PET_COUNT] {
+        let mut o = [false; PET_COUNT];
+        for &i in ids {
+            o[i as usize] = true;
+        }
+        o
+    }
+
+    /// T3602–T3607, T2541: the pets screen toggles owned pets in and out
+    /// up to the limit, the card follows the hover, and the chosen pets
+    /// swim in the tank afterwards.
+    #[test]
+    fn pets_screen_and_pets_in_the_tank() {
+        let mut t = VirtualTank::new(1);
+        buy(&mut t, Species::Guppy);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(2), DAY);
+        s.set_pets(&t, owned(&[0, 2, 3, 4, 19]), 3);
+        let mut shells = 0;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Pets)], DAY);
+        assert_eq!(s.view, VtView::Pets);
+        assert_eq!(s.pet_card(&t), PetCard::Choose(3));
+        // An unowned pet can't be clicked in.
+        s.step(&mut t, &mut shells, &[VtInput::PetToggle(1)], DAY);
+        assert!(t.pets.is_empty());
+        for id in [0, 2, 3, 4] {
+            s.step(&mut t, &mut shells, &[VtInput::PetToggle(id)], DAY);
+        }
+        assert_eq!(t.pets, vec![0, 2, 3], "the limit is 3");
+        assert_eq!(s.pet_card(&t), PetCard::Pet(0), "the first displayed");
+        s.step(&mut t, &mut shells, &[VtInput::PetHover(Some(4))], DAY);
+        assert_eq!(s.pet_card(&t), PetCard::Pet(4), "the hovered one");
+        s.step(&mut t, &mut shells, &[VtInput::PetHover(Some(1))], DAY);
+        assert_eq!(s.pet_card(&t), PetCard::Pet(0), "unowned isn't shown");
+        s.step(&mut t, &mut shells, &[VtInput::PetToggle(2)], DAY);
+        assert_eq!(t.pets, vec![0, 3]);
+        s.step(&mut t, &mut shells, &[VtInput::PetToggle(19)], DAY);
+        assert_eq!(t.pets, vec![0, 3, 19]);
+        s.pet_hover = None;
+        t.pets.clear();
+        assert_eq!(s.pet_card(&t), PetCard::Choose(3));
+        t.pets = vec![0, 3, 19];
+        // The sim paused on this screen: no pets yet on the board.
+        assert!(s.board.pets.is_empty() && s.board.fish_pets.is_empty());
+        s.step(&mut t, &mut shells, &[VtInput::PetsReturn], DAY);
+        assert_eq!(s.view, VtView::Tank);
+        assert_eq!(s.board.pets.len(), 1, "Stinky");
+        assert_eq!(s.board.fish_pets.len(), 2, "Prego, Presto");
+        let x0 = s.board.pets[0].x;
+        for _ in 0..600 {
+            s.step(&mut t, &mut shells, &[], DAY);
+        }
+        assert_ne!(s.board.pets[0].x, x0, "Stinky moves");
+        // The 7-pet limit.
+        t.pets.clear();
+        s.set_pets(&t, [true; PET_COUNT], crate::virtual_tank::pet_limit(6));
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Pets)], DAY);
+        let all: Vec<VtInput> = (0..10).map(VtInput::PetToggle).collect();
+        s.step(&mut t, &mut shells, &all, DAY);
+        assert_eq!(t.pets.len(), 7);
+        assert_eq!(s.pet_card(&t), PetCard::Pet(0));
+        s.pet_hover = None;
+        assert_eq!(crate::virtual_tank::pet_limit(5), 3);
+        s.step(&mut t, &mut shells, &[VtInput::PetsReturn], DAY);
+        assert_eq!(s.board.pets.len() + s.board.fish_pets.len(), 7);
+        // Saved and back.
+        let back = VirtualTank::from_text(&t.to_text(), 0);
+        assert_eq!(back.pets, t.pets);
+    }
+
+    /// T3608–T3616, T3619–T3629: Tank Setup's checkboxes, Screensaver,
+    /// Prev/Next, Sell, Return and help lines.
+    #[test]
+    fn tank_setup_screen() {
+        let mut t = VirtualTank::new(1);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(2), DAY);
+        s.dialog = None;
+        let mut shells = 0;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Tank)], DAY);
+        assert_eq!(s.view, VtView::Setup);
+        // Greyed until bought: Show Bubbulator, Enable Alien Attractor.
+        for k in [1, 2] {
+            s.step(&mut t, &mut shells, &[VtInput::SetupCheck(k)], DAY);
+            assert!(!SETUP_CHECKS[k].get(&t) && !SETUP_CHECKS[k].enabled(&t));
+        }
+        t.upgrades.bubbulator = true;
+        t.upgrades.alien_attractor = true;
+        for (k, c) in SETUP_CHECKS.into_iter().enumerate() {
+            let v = c.get(&t);
+            s.step(&mut t, &mut shells, &[VtInput::SetupCheck(k)], DAY);
+            assert_eq!(c.get(&t), !v, "{c:?}");
+            s.step(&mut t, &mut shells, &[VtInput::SetupCheck(k)], DAY);
+            assert_eq!(c.get(&t), v, "{c:?}");
+        }
+        s.step(&mut t, &mut shells, &[VtInput::SetupScreensaver], DAY);
+        assert!(t.settings.screensaver);
+        s.step(&mut t, &mut shells, &[VtInput::SetupScreensaver], DAY);
+        assert!(!t.settings.screensaver);
+        // Prev / Next wrap through the owned backdrops.
+        t.owned_backdrops = vec![0, 2, 4];
+        t.selected_backdrop = 2;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            s.step(&mut t, &mut shells, &[VtInput::SetupNext], DAY);
+            seen.push(t.selected_backdrop);
+        }
+        assert_eq!(seen, [4, 0, 2, 4]);
+        seen.clear();
+        for _ in 0..4 {
+            s.step(&mut t, &mut shells, &[VtInput::SetupPrev], DAY);
+            seen.push(t.selected_backdrop);
+        }
+        assert_eq!(seen, [2, 0, 4, 2]);
+        // Sell the shown one: +10000, back to the first owned.
+        s.step(&mut t, &mut shells, &[VtInput::SetupSell], DAY);
+        assert_eq!((shells, t.selected_backdrop), (10_000, 0));
+        assert_eq!(t.owned_backdrops, vec![0, 4]);
+        assert!(s.board.sounds.iter().any(|p| p.sound == Sound::Buy));
+        // Help lines by pointer spot.
+        for (spot, help) in [
+            (None, SetupHelp::Welcome),
+            (
+                Some(SetupSpot::Check(0)),
+                SetupHelp::Check(SetupCheck::ShowNames),
+            ),
+            (
+                Some(SetupSpot::Check(4)),
+                SetupHelp::Check(SetupCheck::AlwaysShowHungry),
+            ),
+            (Some(SetupSpot::Screensaver), SetupHelp::Screensaver),
+            (Some(SetupSpot::Sell), SetupHelp::Sell),
+            (Some(SetupSpot::Prev), SetupHelp::Backdrop),
+            (Some(SetupSpot::Next), SetupHelp::Backdrop),
+        ] {
+            s.step(&mut t, &mut shells, &[VtInput::SetupHover(spot)], DAY);
+            assert_eq!(s.setup_help(), help);
+        }
+        let ticks = s.board.tick;
+        s.step(&mut t, &mut shells, &[VtInput::SetupReturn], DAY);
+        assert_eq!(s.view, VtView::Tank);
+        assert_eq!(s.board.tick, ticks + 1, "the tank runs again");
+        let back = VirtualTank::from_text(&t.to_text(), 0);
+        assert_eq!(back.settings, t.settings);
+    }
+
     /// Random play for several thousand ticks: clicks everywhere, every
     /// button, store purchases and sales, day changes. Nothing panics, the
     /// records and bodies stay in step, and the save text round-trips.
@@ -894,6 +1690,7 @@ mod tests {
     fn random_play_smoke() {
         let mut t = VirtualTank::new(31337);
         let mut s = VirtualScreen::new(&mut t, MtRand::new(4), DAY);
+        s.set_pets(&t, [true; PET_COUNT], 7);
         let mut r = MtRand::new(99);
         let mut shells = 60_000;
         let mut day = DAY;
@@ -916,6 +1713,22 @@ mod tests {
                 51..=60 => inputs.push(VtInput::DialogOk),
                 61..=63 => inputs.push(VtInput::DialogCancel),
                 64 => inputs.push(VtInput::FeedClose),
+                65 => inputs.push(VtInput::PetToggle(r.next_range(25) as i32)),
+                66 => inputs.push(VtInput::PetsReturn),
+                67 => inputs.push(VtInput::SetupCheck(r.next_range(6) as usize)),
+                68 => inputs.push(
+                    [
+                        VtInput::SetupPrev,
+                        VtInput::SetupNext,
+                        VtInput::SetupSell,
+                        VtInput::SetupScreensaver,
+                        VtInput::SetupReturn,
+                        VtInput::FishRename,
+                        VtInput::Enter,
+                        VtInput::Backspace,
+                    ][r.next_range(8) as usize],
+                ),
+                69..=72 => inputs.push(VtInput::Char(char::from(b'a' + r.next_range(26) as u8))),
                 _ => {}
             }
             if tick % 3000 == 2999 {
@@ -924,10 +1737,14 @@ mod tests {
             if s.step(&mut t, &mut shells, &inputs, day) == VtOut::Leave {
                 // Back at the menu; come straight back in.
                 s = VirtualScreen::new(&mut t, MtRand::new(tick), day);
+                s.set_pets(&t, [true; PET_COUNT], 7);
                 s.dialog = None;
             }
             assert!(t.fish.len() <= t.capacity());
             assert!(shells >= 0);
+            assert!(t.pets.len() <= 7);
+            assert!(s.text.chars().count() <= NAME_MAX);
+            assert!(t.fish.iter().all(|f| !f.name.trim().is_empty()));
             for f in &t.fish {
                 assert!(s.body(f.id).is_some(), "fish {} has no body", f.id);
                 assert!((0..=6).contains(&f.mood) && (0..=3).contains(&f.feeds_today));
