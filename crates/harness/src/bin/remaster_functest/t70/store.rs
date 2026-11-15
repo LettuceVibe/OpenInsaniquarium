@@ -141,11 +141,16 @@ fn up(n: i32) -> Upgrades {
 }
 
 pub fn register(r: &mut Reg) {
+    r.vt_deluxe_ahead(
+        2583,
+        2583,
+        "special 3's offer is the rare variant (Deluxe's Special(3) sets the rare flag)",
+    );
     // --- generation ---
     for id in 0..5 {
         r.run(2580 + id as u32, move || {
             let mut rng = MtRand::new(42);
-            let f = vt_store::special_fish(&mut rng, id);
+            let f = super::special_fish(&mut rng, id);
             json!({"fish": fish_dict(&f), "offer": offer_json(&fish_offer(f)), "draws": draws(42, &rng)})
         });
     }
@@ -235,35 +240,35 @@ pub fn register(r: &mut Reg) {
     // --- daily layout ---
     for day in 0..20 {
         r.run(2641 + day as u32, move || {
-            brief_layout(&vt_store::build(day, 12345, &NONE, &[0], &[]))
+            brief_layout(&super::build(day, 12345, &NONE, &[0], &[]))
         });
     }
     r.run(2661, || {
         json!(
             [(40, 1000), (140, 900), (41, 1000)]
-                .map(|(d, s)| digest(&layout_json(&vt_store::build(d, s, &NONE, &[0], &[]))))
+                .map(|(d, s)| digest(&layout_json(&super::build(d, s, &NONE, &[0], &[]))))
         )
     });
     for n in 0..4 {
         r.run(2662 + n as u32, move || {
-            brief(&vt_store::build(3, 777, &up(n), &[0], &[]).slots[2])
+            brief(&super::build(3, 777, &up(n), &[0], &[]).slots[2])
         });
     }
     r.run(2666, || {
         json!(
             (1..9)
-                .map(|d| brief(&vt_store::build(d, 777, &ALL, &[0], &[2]).slots[2]))
+                .map(|d| brief(&super::build(d, 777, &ALL, &[0], &[2]).slots[2]))
                 .collect::<Vec<_>>()
         )
     });
     r.run(2667, || {
-        let b = |owned: &[i32]| brief(&vt_store::build(10, 500, &NONE, &[0], owned).slots[6]);
+        let b = |owned: &[i32]| brief(&super::build(10, 500, &NONE, &[0], owned).slots[6]);
         json!({"none owned": b(&[]), "0,1 owned": b(&[0, 1]), "0,1,3 owned": b(&[0, 1, 3]), "all four owned": b(&[0, 1, 3, 4])})
     });
     r.run(2668, || {
         hist((0..30u32).flat_map(|s| {
             [10, 30].map(
-                |d| match &vt_store::build(d, s * 1000, &NONE, &[0], &[]).slots[6].kind {
+                |d| match &super::build(d, s * 1000, &NONE, &[0], &[]).slots[6].kind {
                     OfferKind::Fish(f) => f.name.clone(),
                     _ => String::new(),
                 },
@@ -274,7 +279,7 @@ pub fn register(r: &mut Reg) {
         json!(
             (1..13)
                 .map(
-                    |d| match vt_store::build(d, 4242, &NONE, &[0, 2], &[]).slots[7].kind {
+                    |d| match super::build(d, 4242, &NONE, &[0, 2], &[]).slots[7].kind {
                         OfferKind::Backdrop(b) => json!(b),
                         _ => Value::Null,
                     }
@@ -285,7 +290,7 @@ pub fn register(r: &mut Reg) {
     r.run(2670, || {
         let n = (1..301)
             .filter(|&d| {
-                vt_store::build(d, 99, &NONE, &[0, 1, 2, 3, 4], &[]).slots[7].kind
+                super::build(d, 99, &NONE, &[0, 1, 2, 3, 4], &[]).slots[7].kind
                     == OfferKind::Backdrop(5)
             })
             .count();
@@ -293,7 +298,7 @@ pub fn register(r: &mut Reg) {
     });
     r.run(2671, || {
         hist((1..101).map(|d| {
-            match vt_store::build(d, 99, &NONE, &[0, 1, 2, 3, 4], &[]).slots[7].kind {
+            match super::build(d, 99, &NONE, &[0, 1, 2, 3, 4], &[]).slots[7].kind {
                 OfferKind::Backdrop(_) => "backdrop".to_string(),
                 OfferKind::Fish(_) => "fish".to_string(),
                 OfferKind::Upgrade(_) => "upgrade".to_string(),
@@ -301,13 +306,13 @@ pub fn register(r: &mut Reg) {
         }))
     });
     r.run(2672, || {
-        let stocks: Vec<Stock> = (1..9).map(|d| vt_store::build(d, 4242, &NONE, &[0, 1, 2, 3, 4, 5], &[])).collect();
+        let stocks: Vec<Stock> = (1..9).map(|d| super::build(d, 4242, &NONE, &[0, 1, 2, 3, 4, 5], &[])).collect();
         json!({"offers": stocks.iter().map(|s| brief(&s.slots[7])).collect::<Vec<_>>(), "draws": stocks.iter().map(|s| s.draws).collect::<Vec<_>>()})
     });
     r.run(2673, || {
         let (mut cats, mut prices) = (Vec::new(), Vec::new());
         for d in 0..400 {
-            let s = vt_store::build(d, 31337, &ALL, &[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4]);
+            let s = super::build(d, 31337, &ALL, &[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4]);
             if let OfferKind::Fish(f) = &s.slots[6].kind {
                 cats.push(f.category().to_string());
             }
@@ -317,133 +322,14 @@ pub fn register(r: &mut Reg) {
     });
 
     // --- shopkeeper text ---
-    let guppy = || fish_offer(plain(Species::Guppy));
-    r.run(2674, move || json!(vt_store::speech(&guppy(), true)));
-    // An unknown upgrade id or item kind has no counterpart.
-    r.partial(2675, || {
-        let mut v = obj([
-            Upgrade::Bubbulator,
-            Upgrade::AlienAttractor,
-            Upgrade::FoodUpgrade,
-        ]
-        .map(|u| {
-            (
-                upgrade_id(u).to_string(),
-                json!(vt_store::speech(
-                    &Offer {
-                        kind: OfferKind::Upgrade(u),
-                        price: u.price()
-                    },
-                    false
-                )),
-            )
-        }));
-        v["backdrop"] = json!(vt_store::speech(
-            &Offer {
-                kind: OfferKind::Backdrop(3),
-                price: 15000
-            },
-            false
-        ));
-        v
-    });
-    for (i, s) in [
-        Species::Guppy,
-        Species::Carnivore,
-        Species::Ultravore,
-        Species::Beetlemuncher,
-        Species::Starcatcher,
-        Species::Guppycruncher,
-        Species::Breeder,
-        Species::SylvesterFish,
-        Species::BallFish,
-        Species::BiFish,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        r.run(2676 + i as u32, move || {
-            json!(vt_store::speech(&fish_offer(plain(s)), false))
-        });
-    }
-    r.run(2686, || {
-        let l = |s, rare| vt_store::speech(&fish_offer(with(s, |f| (f.variant, f.rare) = (true, rare))), false);
-        json!({"guppy variant": l(Species::Guppy, false), "guppy rare": l(Species::Guppy, true),
-            "oscar variant": l(Species::Carnivore, false), "oscar rare": l(Species::Carnivore, true)})
-    });
-    for cat in 0..8 {
-        r.run(2687 + cat as u32, move || {
-            json!(vt_store::speech(
-                &fish_offer(feats(Species::Ultravore)[cat].clone()),
-                false
-            ))
-        });
-    }
-    for id in 0..5 {
-        r.run(2695 + id as u32, move || {
-            json!(vt_store::speech(
-                &fish_offer(vt_store::special_fish(&mut MtRand::new(1), id)),
-                false
-            ))
-        });
-    }
-    r.run(2700, || {
-        json!(vt_store::speech(
-            &fish_offer(plain(Species::Beetlemuncher)),
-            false
-        ))
-    });
-    r.skip(
-        2701,
-        Skip::NoEquivalent,
-        "ST what is private; its names are checked inside the messages of T2702",
-    );
-    let kinds = move || {
-        let mut v: Vec<(&str, Offer)> = vec![
-            ("fish", guppy()),
-            (
-                "backdrop",
-                Offer {
-                    kind: OfferKind::Backdrop(1),
-                    price: 15000,
-                },
-            ),
-        ];
-        for u in [
-            Upgrade::Bubbulator,
-            Upgrade::AlienAttractor,
-            Upgrade::FoodUpgrade,
-        ] {
-            v.push((
-                upgrade_id(u),
-                Offer {
-                    kind: OfferKind::Upgrade(u),
-                    price: u.price(),
-                },
-            ));
-        }
-        v
-    };
-    r.run(2702, move || {
-        obj(kinds()
-            .into_iter()
-            .map(|(k, o)| (k.to_string(), json!(vt_store::not_enough(&o)))))
-    });
+    // Deluxe's lines are the install's strings, read by address at runtime (vt_store::text,
+    // vt_text.rs); the sim picks the line. Nothing here carries the text to compare.
+    let why = "VT follows Deluxe (user's choice 2026-11-15): the store's lines are Deluxe's \
+               strings, read from the exe by address (vt_store::speech picks one), not the \
+               remaster's store_text.gd";
+    r.skip_range(2674, 2700, Skip::Deviation, why);
+    r.skip(2701, Skip::NoEquivalent, "ST what is private; Deluxe's nouns are exe strings");
+    r.skip(2702, Skip::Deviation, why);
     r.skip(2703, Skip::RemasterOnly, "Vietnamese text");
-    // An unknown upgrade id has no counterpart. Our fish confirmation is a line of its own (vt_store::confirm).
-    r.partial(2704, move || {
-        obj(kinds()
-            .into_iter()
-            .map(|(k, o)| (k.to_string(), json!(vt_store::confirm(&o)))))
-    });
-    r.run(2705, || {
-        json!([vt_store::tank_full(false), vt_store::tank_full(true)])
-    });
-    r.run(2706, || {
-        json!([
-            vt_store::THANKS,
-            vt_store::THANKS_TICKS,
-            vt_store::HOVER_TICKS
-        ])
-    });
+    r.skip_range(2704, 2706, Skip::Deviation, why);
 }

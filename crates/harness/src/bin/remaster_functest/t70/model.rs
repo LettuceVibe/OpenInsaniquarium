@@ -25,7 +25,7 @@ fn mood_text(l: MoodLabel) -> String {
     texts().mood(l).to_string()
 }
 use insaniquarium_sim::vt_bio;
-use insaniquarium_sim::vt_store::{self, FishOffer, Offer, OfferKind, Upgrade};
+use insaniquarium_sim::vt_store::{FishOffer, Offer, OfferKind, Upgrade};
 use serde_json::{Value, json};
 use sexy_core::rand::MtRand;
 
@@ -271,7 +271,7 @@ pub fn register(r: &mut Reg) {
         t.owned_backdrops = vec![0, 3];
         vfish(&mut t, Species::Guppy, |f| f.sid = 0);
         vfish(&mut t, Species::Carnivore, |_| {});
-        let s = vt_store::build(110, t.store_seed, &t.upgrades, &t.owned_backdrops, &t.owned_specials());
+        let s = super::build(110, t.store_seed, &t.upgrades, &t.owned_backdrops, &t.owned_specials());
         let name = match &s.slots[6].kind {
             OfferKind::Fish(f) => f.name.clone(),
             _ => String::new(),
@@ -323,27 +323,13 @@ pub fn register(r: &mut Reg) {
         }))
     });
 
-    // --- names (backdrop 6 "Tank 5" and an unknown species have no counterpart) ---
-    r.partial(2505, || {
-        let mut v = obj([
-            Upgrade::Bubbulator,
-            Upgrade::AlienAttractor,
-            Upgrade::FoodUpgrade,
-        ]
-        .map(|u| {
-            (
-                super::store::upgrade_id(u).to_string(),
-                json!(upgrade_offer(u).name()),
-            )
-        }));
-        for b in 0..6 {
-            v[format!("backdrop {b}")] = json!(backdrop_offer(b).name());
-        }
-        for s in KEYS {
-            v[s.key()] = json!(fish_offer(FishOffer::plain(s)).name());
-        }
-        v
-    });
+    // --- names ---
+    r.skip(
+        2505,
+        Skip::Deviation,
+        "VT follows Deluxe (user's choice 2026-11-15): Deluxe has no offer names (the remaster's \
+         VM offer_name); the store shows art and Meryl's lines",
+    );
 
     // --- new fish ---
     r.skip(2506, Skip::NoEquivalent, "records have no velocity (motion is the Board's); ids, positions and thresholds are compared in T2507/T2508");
@@ -358,7 +344,7 @@ pub fn register(r: &mut Reg) {
     r.run(2508, || {
         let mut t = vstate();
         t.next_id = 4;
-        let o = fish_offer(vt_store::special_fish(&mut MtRand::new(1), 0));
+        let o = fish_offer(super::special_fish(&mut MtRand::new(1), 0));
         let OfferKind::Fish(f) = &o.kind else {
             unreachable!()
         };

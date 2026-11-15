@@ -1,22 +1,171 @@
-//! The Virtual Tank's daily store stock ("The Fish Emporium"): 8 slots
-//! rebuilt from `(store seed + day)` every time the store opens, so the
-//! stock is stable for a day and changes at local midnight.
+//! The Virtual Tank's store stock (Deluxe's Fish Emporium,
+//! `Sexy::StoreScreen`): 8 slots built from the profile's store seed and
+//! the stock day. The stock day is fixed for a run of the game (the app
+//! passes it in), so the stock and the sold flags stay the same until the
+//! next launch on a later day.
 //!
-//! Spec: `docs/remaster-port/virtual-tank.md` §4 (`remaster`: a port of
-//! `shell/virtual_store.gd` `build` and its helpers, draw for draw; the
-//! RNG is `NativeRand` = [`MtRand`]'s 31-bit output). The original's own
-//! generator and seed formula are not reversed (§8.12), so the stock
-//! won't match the original's for the same profile and day.
+//! Spec: `docs/re/screens/virtual-tank-store.md` (all `static`): "Stock
+//! day and seed", "Generator", "Specials", "Speech lines", "Buying". The
+//! store's own MTRand (the store stream) is the generator here; the fish
+//! constructors' app-stream draws belong to the fish package and are not
+//! made (spec "Open questions").
+//!
+//! The store's texts are the original's and are not in this repository:
+//! this module names them by their address in `Insaniquarium.exe`
+//! ([`text`]), and the app reads them from the player's install.
 
 use sexy_core::rand::MtRand;
 
 use crate::virtual_tank::{BACKDROP_PRICE, Species, Upgrades};
 
-/// Store slots: 0..=2 the left column (Guppy, Carnivore, primary), 3..=6
+/// Store slots: 0..=2 the left column (Guppy, Carnivore, featured), 3..=6
 /// the top row, 7 the right plate (backdrop).
 pub const SLOTS: usize = 8;
 
-/// Upgrades, in the order the primary slot offers them (`VM UPGRADES`).
+/// Addresses of the store's strings in the reference `Insaniquarium.exe`
+/// (spec "Speech lines", "Buying", "Specials"). The app looks them up
+/// (`vt_text.rs`); nothing here carries the text.
+pub mod text {
+    /// Speech: sold, Bubbulator, backdrop, Alien Attractor, Food Upgrade.
+    pub const SOLD_OUT: u32 = 0x005a_1f70;
+    pub const BUBBULATOR: u32 = 0x005a_1f34;
+    pub const BACKDROP: u32 = 0x005a_1efc;
+    pub const ALIEN_ATTRACTOR: u32 = 0x005a_1ea8;
+    pub const FOOD_UPGRADE: u32 = 0x005a_1e74;
+    /// Special 2's own line.
+    pub const SPECIAL_2: u32 = 0x005a_1e3c;
+    /// "%s" formats for a named fish: the name ends in '.' / doesn't.
+    pub const NAMED_DOT: u32 = 0x005a_1e30;
+    pub const NAMED: u32 = 0x005a_1e24;
+    /// By category 0..=8 (7 and 8 share one).
+    pub const BY_CATEGORY: [u32; 9] = [
+        0x005a_1e00,
+        0x005a_1de0,
+        0x005a_1db4,
+        0x005a_1d94,
+        0x005a_1d54,
+        0x005a_1d20,
+        0x005a_1cfc,
+        0x005a_1cb8,
+        0x005a_1cb8,
+    ];
+    pub const RARE: u32 = 0x005a_1c90;
+    pub const GUPPY_VARIANT: u32 = 0x005a_1c48;
+    pub const GUPPY: u32 = 0x005a_1c0c;
+    pub const OSCAR: u32 = 0x005a_1bcc;
+    pub const ULTRA: u32 = 0x005a_1aec;
+    pub const PENTA: u32 = 0x005a_1b98;
+    pub const GRUBBER: u32 = 0x005a_1b64;
+    pub const BREEDER: u32 = 0x005a_1b18;
+    pub const SYLVESTER: u32 = 0x005a_1a88;
+    pub const BALLFISH: u32 = 0x005a_1abc;
+    pub const BIFISH: u32 = 0x005a_1a4c;
+    pub const OTHER_FISH: u32 = 0x005a_1a08;
+    /// The thank-you line.
+    pub const THANKS: u32 = 0x005a_577c;
+    /// Dialog 0xe "not enough shells": header, body format, and the nouns
+    /// (fish, Bubbulator, backdrop, Alien Attractor, Food Upgrade).
+    pub const NOT_ENOUGH_TITLE: u32 = 0x005a_27ec;
+    pub const NOT_ENOUGH: u32 = 0x005a_5970;
+    pub const NOUN_FISH: u32 = 0x005a_5a08;
+    pub const NOUN_BUBBULATOR: u32 = 0x005a_59f8;
+    pub const NOUN_BACKDROP: u32 = 0x005a_59e8;
+    pub const NOUN_ALIEN_ATTRACTOR: u32 = 0x005a_59d4;
+    pub const NOUN_FOOD_UPGRADE: u32 = 0x005a_59c4;
+    /// Dialog 0xe "tank full": header, body without / with the Bubbulator.
+    pub const TANK_FULL_TITLE: u32 = 0x005a_58c8;
+    pub const TANK_FULL: u32 = 0x005a_58e0;
+    pub const TANK_FULL_BUBBULATOR: u32 = 0x005a_5878;
+    /// Dialog 0x23 confirm: header, and the bodies (Bubbulator, backdrop,
+    /// Alien Attractor, Food Upgrade).
+    pub const CONFIRM_TITLE: u32 = 0x005a_92f4;
+    pub const CONFIRM_BUBBULATOR: u32 = 0x005a_5828;
+    pub const CONFIRM_BACKDROP: u32 = 0x005a_57a8;
+    pub const CONFIRM_ALIEN_ATTRACTOR: u32 = 0x005a_57fc;
+    pub const CONFIRM_FOOD_UPGRADE: u32 = 0x005a_57d0;
+    /// FishNamingDialog: header, prompt, the money-back note.
+    pub const NAME_TITLE: u32 = 0x005a_73f8;
+    pub const NAME_PROMPT: u32 = 0x005a_5850;
+    pub const NAME_NOTE: u32 = 0x005a_7408;
+    /// Dialog 0xe for a blank name.
+    pub const INVALID_NAME_TITLE: u32 = 0x005a_90dc;
+    pub const INVALID_NAME: u32 = 0x005a_90ec;
+    /// The preset names of specials 0..=4 (`MakeSpecial`).
+    pub const SPECIAL_NAMES: [u32; 5] = [
+        0x005a_5774,
+        0x005a_576c,
+        0x005a_5764,
+        0x005a_5758,
+        0x005a_5750,
+    ];
+
+    /// The naming eggs' names (only their hashes are used here; the app's
+    /// test checks them against the install).
+    pub const EGG_MUSICAL_NAME: u32 = 0x005a_8c2c;
+    pub const EGG_SPECIAL5_NAME: u32 = 0x0059_dbc0;
+
+    /// Every address above, for the app's lookup table.
+    pub const ALL: &[u32] = &[
+        SOLD_OUT,
+        BUBBULATOR,
+        BACKDROP,
+        ALIEN_ATTRACTOR,
+        FOOD_UPGRADE,
+        SPECIAL_2,
+        NAMED_DOT,
+        NAMED,
+        0x005a_1e00,
+        0x005a_1de0,
+        0x005a_1db4,
+        0x005a_1d94,
+        0x005a_1d54,
+        0x005a_1d20,
+        0x005a_1cfc,
+        0x005a_1cb8,
+        RARE,
+        GUPPY_VARIANT,
+        GUPPY,
+        OSCAR,
+        ULTRA,
+        PENTA,
+        GRUBBER,
+        BREEDER,
+        SYLVESTER,
+        BALLFISH,
+        BIFISH,
+        OTHER_FISH,
+        THANKS,
+        NOT_ENOUGH_TITLE,
+        NOT_ENOUGH,
+        NOUN_FISH,
+        NOUN_BUBBULATOR,
+        NOUN_BACKDROP,
+        NOUN_ALIEN_ATTRACTOR,
+        NOUN_FOOD_UPGRADE,
+        TANK_FULL_TITLE,
+        TANK_FULL,
+        TANK_FULL_BUBBULATOR,
+        CONFIRM_TITLE,
+        CONFIRM_BUBBULATOR,
+        CONFIRM_BACKDROP,
+        CONFIRM_ALIEN_ATTRACTOR,
+        CONFIRM_FOOD_UPGRADE,
+        NAME_TITLE,
+        NAME_PROMPT,
+        NAME_NOTE,
+        INVALID_NAME_TITLE,
+        INVALID_NAME,
+        0x005a_5774,
+        0x005a_576c,
+        0x005a_5764,
+        0x005a_5758,
+        0x005a_5750,
+        EGG_MUSICAL_NAME,
+        EGG_SPECIAL5_NAME,
+    ];
+}
+
+/// The featured slot's upgrades, in the order it offers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Upgrade {
     Bubbulator,
@@ -32,17 +181,9 @@ impl Upgrade {
             Upgrade::FoodUpgrade => 20_000,
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Upgrade::Bubbulator => "Bubbulator",
-            Upgrade::AlienAttractor => "Alien Attractor",
-            Upgrade::FoodUpgrade => "Food Upgrade",
-        }
-    }
 }
 
-/// A fish for sale (`VS _new_fish` + `offer`).
+/// A fish for sale.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FishOffer {
     pub species: Species,
@@ -55,12 +196,18 @@ pub struct FishOffer {
     pub f110: bool,
     pub ff5: bool,
     pub f0: i32,
-    /// Named special id (0..4), −1 otherwise.
+    /// Special id (0..=5), −1 otherwise.
     pub sid: i32,
-    /// The special's name, else empty.
+    /// The fish's name (`+0xb0`): empty for a random fish; a special's
+    /// preset name once the screen has filled it in from the install
+    /// ([`crate::virtual_screen::VirtualScreen::special_names`]).
     pub name: String,
-    /// Explicit colours (0xRRGGBB) of a named special.
+    /// Explicit colours (0xRRGGBB) `+0x1d8`, `+0x1e8`, `+0x1f8` of a
+    /// special.
     pub colors: Vec<u32>,
+    /// BiFish draw form `+0x230` (0 or 1, `MakeFish`): which BILATERUS row
+    /// its store icon uses. 0 for every other fish.
+    pub draw_form: i32,
 }
 
 impl FishOffer {
@@ -79,10 +226,12 @@ impl FishOffer {
             sid: -1,
             name: String::new(),
             colors: Vec::new(),
+            draw_form: 0,
         }
     }
 
-    /// `VS category`: 9 none, 0..6 one feature, 7 several, 8 named.
+    /// `Category` (`0x00501060`): 8 special, else the one set feature
+    /// 0..=6, 7 for several, 9 for none.
     pub fn category(&self) -> i32 {
         if self.sid >= 0 {
             return 8;
@@ -106,7 +255,7 @@ impl FishOffer {
         if n > 1 { 7 } else { c }
     }
 
-    /// `VS price`.
+    /// `Price` (`0x00519730`).
     pub fn price(&self) -> i32 {
         match self.category() {
             0 | 3 | 6 => 30_000,
@@ -115,24 +264,36 @@ impl FishOffer {
             8 => 50_000,
             _ => {
                 let base = match self.species {
-                    Species::Guppy if self.variant => 500 + if self.rare { 2000 } else { 0 },
+                    Species::Guppy if self.variant => {
+                        if self.rare {
+                            2500
+                        } else {
+                            500
+                        }
+                    }
                     Species::Guppy => 25,
-                    Species::Carnivore if self.variant => 1000 + if self.rare { 4000 } else { 0 },
+                    Species::Carnivore if self.variant => {
+                        if self.rare {
+                            5000
+                        } else {
+                            1000
+                        }
+                    }
                     Species::Carnivore => 100,
-                    Species::Ultravore => 10_000,
+                    Species::Ultravore | Species::BiFish => 10_000,
                     Species::Beetlemuncher => 3500,
-                    Species::Starcatcher => 2500,
-                    Species::Guppycruncher => 2500,
+                    Species::Starcatcher | Species::Guppycruncher => 2500,
                     Species::Breeder => 5000,
                     Species::SylvesterFish => 15_000,
                     Species::BallFish => 20_000,
-                    Species::BiFish => 10_000,
                 };
-                (base / 5 * 5).max(10)
+                let p = base / 5 * 5;
+                if p <= 0 { 10 } else { p }
             }
         }
     }
 
+    /// Feature reset (`0x00519700`).
     fn reset_features(&mut self) {
         self.f0 = 0;
         self.fc = false;
@@ -142,7 +303,7 @@ impl FishOffer {
         self.ff6 = false;
     }
 
-    /// `VS _valid`.
+    /// `Valid` (`0x00519650`).
     fn valid(&self) -> bool {
         let s = self.species;
         !(self.f104 && !eligible(1, s)
@@ -173,33 +334,37 @@ impl Offer {
             kind: OfferKind::Fish(f),
         }
     }
+}
 
-    /// `VM offer_name`.
-    pub fn name(&self) -> String {
-        match &self.kind {
-            OfferKind::Upgrade(u) => u.name().to_string(),
-            OfferKind::Backdrop(b) => format!(
-                "Backdrop: {}",
-                crate::virtual_tank::BACKDROP_NAMES[(*b).clamp(0, 5) as usize]
-            ),
-            OfferKind::Fish(f) if !f.name.is_empty() => f.name.clone(),
-            OfferKind::Fish(f) => f.species.name().to_string(),
+/// The day's stock, in slot order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Stock {
+    pub slots: Vec<Offer>,
+    /// How many numbers the build drew from the store stream.
+    pub draws: u32,
+}
+
+impl Stock {
+    /// Gives each special offer its preset name, `names[sid]` (Deluxe's
+    /// strings, read from the exe by the app: `text::SPECIAL_NAMES`).
+    pub fn name_specials(&mut self, names: &[String; 5]) {
+        for o in &mut self.slots {
+            if let OfferKind::Fish(f) = &mut o.kind
+                && let Some(n) = usize::try_from(f.sid).ok().and_then(|i| names.get(i))
+            {
+                f.name = n.clone();
+            }
         }
     }
 }
 
-/// The day's stock (`VS build`'s left + top + backdrop, in slot order).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Stock {
-    pub slots: Vec<Offer>,
-    /// How many numbers the build drew from its generator (`VS
-    /// last_draws`).
-    pub draws: u32,
-}
-
-/// `VS schedule(i)`: the feature category of the day's second top slot.
+/// The forced feature schedule (`Schedule(forced)`'s 100-entry table,
+/// indexed by the stock day mod 100).
 pub fn schedule(i: i64) -> i32 {
-    let i = i.rem_euclid(100);
+    let i = i % 100;
+    // A negative day gives a negative remainder (signed 64-bit `%`); the
+    // table has no such entry, so fold it as the unsigned index would.
+    let i = if i < 0 { i + 100 } else { i };
     if i % 10 == 0 {
         return if (i / 10) % 2 == 1 { 8 } else { 7 };
     }
@@ -220,7 +385,7 @@ pub fn schedule(i: i64) -> i32 {
     }
 }
 
-/// `VS _eligible(cap, cls)`.
+/// `Eligible(cap, type)` (`0x005195e0`).
 fn eligible(cap: i32, s: Species) -> bool {
     use Species::*;
     match cap {
@@ -232,7 +397,7 @@ fn eligible(cap: i32, s: Species) -> bool {
     }
 }
 
-/// `VS WEIGHTS`.
+/// `MakeFish`'s cumulative type weights.
 const WEIGHTS: [(u32, Species); 8] = [
     (26, Species::Starcatcher),
     (25, Species::Guppycruncher),
@@ -244,7 +409,7 @@ const WEIGHTS: [(u32, Species); 8] = [
     (3, Species::SylvesterFish),
 ];
 
-/// `VS EFFECT_WEIGHTS`.
+/// `Schedule(0)`'s cumulative feature weights.
 const EFFECT_WEIGHTS: [(u32, i32); 8] = [
     (48, 5),
     (20, 1),
@@ -256,28 +421,29 @@ const EFFECT_WEIGHTS: [(u32, i32); 8] = [
     (2, 7),
 ];
 
-/// `NativeRand.next()`.
+/// `store.rng.Next()`.
 fn next(r: &mut MtRand) -> u32 {
     r.next_u31()
 }
 
-/// `VS _variant`: 2 draws.
+/// `Variant(fish, allowRare)` (`0x00519890`): 2 draws (the store always
+/// allows rare).
 fn variant(r: &mut MtRand, f: &mut FishOffer) {
     f.rare = next(r).is_multiple_of(30);
     f.seed = (next(r) % 1000) as i32;
     f.variant = true;
 }
 
-/// `VS make_fish(r, mode, excl, cap)`.
+/// `MakeFish(mode, excl, cap)` (`0x0051b260`).
 fn make_fish(r: &mut MtRand, mode: i32, excl: Option<Species>, cap: i32) -> FishOffer {
-    if mode != 0 && next(r) % 100 < 76 {
+    if mode != 0 && next(r) % 100 <= 75 {
         let s = if next(r) & 1 == 0 {
             Species::Guppy
         } else {
             Species::Carnivore
         };
         let mut f = FishOffer::plain(s);
-        if next(r) % 100 < 76 {
+        if next(r) % 100 <= 75 {
             variant(r, &mut f);
         }
         return f;
@@ -300,26 +466,26 @@ fn make_fish(r: &mut MtRand, mode: i32, excl: Option<Species>, cap: i32) -> Fish
         if Some(s) == excl || !eligible(cap, s) {
             continue;
         }
+        let mut f = FishOffer::plain(s);
         if s == Species::BiFish {
-            next(r);
+            f.draw_form = (next(r) & 1) as i32;
         }
-        return FishOffer::plain(s);
+        return f;
     }
     make_fish(r, mode, None, 9)
 }
 
-/// `VS special_fish`: the five named specials.
+/// `MakeSpecial(id)` (`0x0052b800`) for ids 0..=4. The preset name is the
+/// install's (`text::SPECIAL_NAMES`), filled in by the screen.
 pub fn special_fish(r: &mut MtRand, id: i32) -> FishOffer {
-    let (name, s) = match id {
-        0 => ("Rocky", Species::Guppy),
-        1 => ("Ludwig", Species::Carnivore),
-        2 => ("Cookie", Species::Beetlemuncher),
-        3 => ("Johnny V.", Species::Carnivore),
-        _ => ("Kilgore", Species::Ultravore),
+    let s = match id {
+        0 => Species::Guppy,
+        1 | 3 => Species::Carnivore,
+        2 => Species::Beetlemuncher,
+        _ => Species::Ultravore,
     };
     let mut f = FishOffer::plain(s);
     f.sid = id;
-    f.name = name.to_string();
     match id {
         0 => {
             f.f104 = true;
@@ -334,8 +500,10 @@ pub fn special_fish(r: &mut MtRand, id: i32) -> FishOffer {
         }
         2 => f.f0 = 6,
         3 => {
+            // `vfunc+0x168(N()%1000, rare = 1)`: a rare variant.
             f.f0 = 3;
             f.variant = true;
+            f.rare = true;
             f.seed = (next(r) % 1000) as i32;
         }
         _ => {
@@ -346,6 +514,7 @@ pub fn special_fish(r: &mut MtRand, id: i32) -> FishOffer {
     f
 }
 
+/// `Schedule(forced)` (`0x00519a00`).
 fn effect_type(r: &mut MtRand, day: i64, forced: bool) -> i32 {
     if forced {
         return schedule(day);
@@ -361,10 +530,13 @@ fn effect_type(r: &mut MtRand, day: i64, forced: bool) -> i32 {
     5
 }
 
+/// The food-345 helper (`0x005199a0`).
 fn loc_345(r: &mut MtRand, f: &mut FishOffer) {
     f.f0 = [3, 4, 5][(next(r) % 3) as usize];
 }
 
+/// `Food1000` (`0x005198f0`): Ultra re-rolls on 1005; Oscar, Grubber and
+/// BiFish re-roll on 1000; Sylvester ends on 1000.
 fn loc_1000(r: &mut MtRand, f: &mut FishOffer) {
     use Species::*;
     let s = f.species;
@@ -390,6 +562,7 @@ fn loc_1000(r: &mut MtRand, f: &mut FishOffer) {
     }
 }
 
+/// `Combo` (`0x00519be0`), with its own 100-try validity loop.
 fn combo(r: &mut MtRand, f: &mut FishOffer) {
     for _ in 0..100 {
         match next(r) % 7 {
@@ -421,10 +594,13 @@ fn combo(r: &mut MtRand, f: &mut FishOffer) {
     }
 }
 
-/// `VS add_features`.
+/// `AddFeatures(fish, forced)` (`0x00519d30`): from the 51st try on the
+/// schedule is drawn, not forced.
 fn add_features(r: &mut MtRand, f: &mut FishOffer, day: i64, mut forced: bool) {
-    let mut it = 0;
-    while it < 100 {
+    for t in 0..100 {
+        if t >= 50 {
+            forced = false;
+        }
         match effect_type(r, day, forced) {
             0 => f.fc = true,
             1 => f.f104 = true,
@@ -439,49 +615,60 @@ fn add_features(r: &mut MtRand, f: &mut FishOffer, day: i64, mut forced: bool) {
             return;
         }
         f.reset_features();
-        if it > 49 {
-            forced = false;
-        }
-        it += 1;
     }
 }
 
-/// `VS build(day, seed, upgrades, owned_backdrops, owned_special)`.
+/// The store stream's seed for a stock day (`Generate`):
+/// `(u32)(low32(day) + store seed)`, no mask.
+pub fn stock_seed(day: i64, store_seed: u32) -> u32 {
+    (day as u32).wrapping_add(store_seed)
+}
+
+/// `Generate(0)` (`0x0052fea0`): the slot generators in order (slots 0/1,
+/// 3/4, 5/6, then 2 and 7). `tank_specials` are the special ids of the
+/// fish now in the tank (`Special()`'s exclusions; a sold special comes
+/// back).
 pub fn build(
     day: i64,
     store_seed: u32,
     upgrades: &Upgrades,
     owned_backdrops: &[i32],
-    owned_special: &[i32],
+    tank_specials: &[i32],
 ) -> Stock {
-    let seed = ((i64::from(store_seed) + day) & 0x7FFF_FFFF) as u32;
+    let seed = stock_seed(day, store_seed);
     let r = &mut MtRand::new(seed);
-    let mut left = vec![
+    // 1. Slots 0 and 1: a plain guppy and Oscar.
+    let left = [
         Offer::fish(FishOffer::plain(Species::Guppy)),
         Offer::fish(FishOffer::plain(Species::Carnivore)),
     ];
+    // 2. Slots 3 and 4: variants.
     let mut g = FishOffer::plain(Species::Guppy);
     let mut o = FishOffer::plain(Species::Carnivore);
     variant(r, &mut g);
     variant(r, &mut o);
-    let mut top = vec![Offer::fish(g), Offer::fish(o)];
+    // 3. Slots 5 and 6.
     let first = make_fish(r, 0, None, 9);
     let sel = schedule(day);
-    let cand: Vec<i32> = [0, 1, 3, 4]
-        .into_iter()
-        .filter(|id| !owned_special.contains(id))
-        .collect();
-    let second = if sel == 8 && !cand.is_empty() {
-        let k = (next(r) % cand.len() as u32) as usize;
-        special_fish(r, cand[k])
-    } else {
+    let mut second = None;
+    if sel == 8 {
+        // `Special()` (`0x0052fb80`): ids 0..=5 less {2, 5} and the tank's.
+        let cand: Vec<i32> = [0, 1, 3, 4]
+            .into_iter()
+            .filter(|id| !tank_specials.contains(id))
+            .collect();
+        if !cand.is_empty() {
+            let k = (next(r) % cand.len() as u32) as usize;
+            second = Some(special_fish(r, cand[k]));
+        }
+    }
+    let second = second.unwrap_or_else(|| {
         let mut s = make_fish(r, 1, Some(first.species), sel);
         add_features(r, &mut s, day, true);
         s
-    };
-    top.push(Offer::fish(first));
-    top.push(Offer::fish(second));
-    let primary = [
+    });
+    // 4. Slot 2 (featured) and slot 7 (backdrop).
+    let featured = [
         Upgrade::Bubbulator,
         Upgrade::AlienAttractor,
         Upgrade::FoodUpgrade,
@@ -493,7 +680,7 @@ pub fn build(
         price: u.price(),
     })
     .unwrap_or_else(|| {
-        if !owned_special.contains(&2) {
+        if !tank_specials.contains(&2) {
             Offer::fish(special_fish(r, 2))
         } else {
             let mut pf = make_fish(r, 0, None, 9);
@@ -510,22 +697,31 @@ pub fn build(
             cands.push(id);
         }
     }
-    let secondary = if cands.is_empty() {
+    let backdrop = if cands.is_empty() {
         let mut sf = make_fish(r, 1, None, 9);
         if next(r) & 1 == 0 {
             add_features(r, &mut sf, day, false);
         }
         Offer::fish(sf)
     } else {
+        // Picked by the day (signed 64-bit remainder), not by a draw.
+        let n = cands.len() as i64;
+        let k = day % n;
         Offer {
-            kind: OfferKind::Backdrop(cands[day.rem_euclid(cands.len() as i64) as usize]),
+            kind: OfferKind::Backdrop(cands[(if k < 0 { k + n } else { k }) as usize]),
             price: BACKDROP_PRICE,
         }
     };
-    left.push(primary);
-    let mut slots = left;
-    slots.extend(top);
-    slots.push(secondary);
+    let slots = vec![
+        left[0].clone(),
+        left[1].clone(),
+        featured,
+        Offer::fish(g),
+        Offer::fish(o),
+        Offer::fish(first),
+        Offer::fish(second),
+        backdrop,
+    ];
     // Count the draws by replaying a fresh generator up to this one.
     let mut f = MtRand::new(seed);
     let mut draws = 0;
@@ -536,128 +732,166 @@ pub fn build(
     Stock { slots, draws }
 }
 
-/// "Thanks for shopping at the Fish Emporium!" and how long it shows.
-pub const THANKS: &str = "Thanks for shopping at\nthe Fish Emporium!";
+/// How long the thank-you shows (`Buy`: `thanks = 108`), at most: a hover
+/// cancels it and mouse moves cut it by [`THANKS_MOVE_CUT`].
 pub const THANKS_TICKS: i32 = 108;
-/// Ticks of hovering a slot before the shopkeeper speaks.
+pub const THANKS_MOVE_CUT: i32 = 3;
+/// The speech shows once the hover is more than this many ticks old.
 pub const HOVER_TICKS: i32 = 15;
+/// Longest name the naming dialog takes, in pixels of
+/// `FONT_JUNGLEFEVER15OUTLINE` (the app measures; `+0xf4`).
+pub const NAME_MAX_PX: i32 = 170;
 
-/// `ST BY_CATEGORY`.
-const BY_CATEGORY: [&str; 9] = [
-    "You've never seen\na fish like this!",
-    "This fish is a\nvoracious eater.",
-    "This fish goes\nfrom 0 to 60\nin 1.3 seconds!",
-    "This fish is\na musical genius!",
-    "This fish is\n\"forwardly challenged\"\nbut it's great otherwise!",
-    "This fish has\ndeveloped a taste\nfor exotic food!",
-    "This fish has a\nvery special diet.",
-    "This fish is extremely \nrare.  We hardly ever\nget them in stock.",
-    "This fish is extremely \nrare.  We hardly ever\nget them in stock.",
-];
+/// What Meryl says: a string of the install, or a `%s` format of it with
+/// a fish's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreText {
+    At(u32),
+    Format(u32, String),
+}
 
-/// The shopkeeper's line for a slot (`ST item`/`fish`, spec §4.7).
-pub fn speech(offer: &Offer, sold: bool) -> String {
+/// `Line(button)` (`0x0051b9e0`) and `FishLine` (`0x0051b790`).
+pub fn speech(offer: &Offer, sold: bool) -> StoreText {
+    use text::*;
     if sold {
-        return "Sorry, this is sold out.\nCheck back tomorrow!".into();
+        return StoreText::At(SOLD_OUT);
     }
     let f = match &offer.kind {
-        OfferKind::Backdrop(_) => {
-            return "Keep your fish happy\nwith this beautiful\nnew backdrop!".into();
-        }
-        OfferKind::Upgrade(Upgrade::Bubbulator) => {
-            return "Want to keep more fish\nin your tank?  Buy\nThe Bubbulator!".into();
-        }
-        OfferKind::Upgrade(Upgrade::AlienAttractor) => {
-            return "Need more excitement\nin your tank?  Buy\nthe alien attractor!\nTrust me.  It's safe!"
-                .into();
-        }
-        OfferKind::Upgrade(Upgrade::FoodUpgrade) => {
-            return "Your fish will\ngrow faster with\nthis food upgrade!".into();
-        }
+        OfferKind::Backdrop(_) => return StoreText::At(BACKDROP),
+        OfferKind::Upgrade(Upgrade::Bubbulator) => return StoreText::At(BUBBULATOR),
+        OfferKind::Upgrade(Upgrade::AlienAttractor) => return StoreText::At(ALIEN_ATTRACTOR),
+        OfferKind::Upgrade(Upgrade::FoodUpgrade) => return StoreText::At(FOOD_UPGRADE),
         OfferKind::Fish(f) => f,
     };
     if !f.name.is_empty() {
         if f.sid == 2 {
-            return "This is Cookie.\nCookie will feed\nyour more exotic fish.".into();
+            return StoreText::At(SPECIAL_2);
         }
-        return if f.name.ends_with('.') {
-            format!("This is {}", f.name)
+        let fmt = if f.name.ends_with('.') {
+            NAMED_DOT
         } else {
-            format!("This is {}.", f.name)
+            NAMED
         };
+        return StoreText::Format(fmt, f.name.clone());
     }
     let cat = f.category();
     if cat < 9 {
-        return BY_CATEGORY[cat as usize].into();
+        return StoreText::At(BY_CATEGORY[cat as usize]);
     }
-    match f.species {
-        Species::Guppy if !f.variant => {
-            "These adorable little\nfish are a mainstay\nof any aquarium!"
-        }
-        Species::Guppy if f.rare => "This one's pretty\ncool, isn't it?",
-        Species::Guppy => {
-            "Choose from a dazzling\narray of colors.  C'mon!\nyou know you want one!"
-        }
-        Species::Carnivore if f.variant && f.rare => "This one's pretty\ncool, isn't it?",
-        Species::Carnivore => "Specially trained not\nto eat store-bought\nguppies.  I promise!",
-        Species::Ultravore => "Many regard this\nto be the\nSUV of fish!",
-        Species::Starcatcher => "Isn't this little guy\njust the cutest?\nAnswer: Yes.",
-        Species::Guppycruncher => "It won't eat\nyour guppies, but\nwatch your fingers!",
-        Species::Breeder => {
-            "Take care of this fish,\nand she'll give you a\nbaby fish at\nno extra charge!"
-        }
-        Species::SylvesterFish => "Don't worry.  This\n\"fish\" has been\ndomesticated.",
-        Species::BallFish => "Some people think\nthis fish looks\nlike a ball.",
-        Species::BiFish => "This \"fish\" may look\ndead, but he is actually\nquite lively!",
-        _ => "All of our fish come\nwith a free plastic bag!\nTake one home today!",
-    }
-    .into()
+    StoreText::At(match f.species {
+        Species::Guppy if !f.variant => GUPPY,
+        Species::Guppy if f.rare => RARE,
+        Species::Guppy => GUPPY_VARIANT,
+        Species::Carnivore if f.variant && f.rare => RARE,
+        Species::Carnivore => OSCAR,
+        Species::Ultravore => ULTRA,
+        Species::Starcatcher => PENTA,
+        Species::Guppycruncher => GRUBBER,
+        Species::Breeder => BREEDER,
+        Species::SylvesterFish => SYLVESTER,
+        Species::BallFish => BALLFISH,
+        Species::BiFish => BIFISH,
+        Species::Beetlemuncher => OTHER_FISH,
+    })
 }
 
-/// `ST what`.
-fn what(o: &Offer) -> &'static str {
+/// Dialog 0xe "not enough shells": the body format and its noun.
+pub fn not_enough(o: &Offer) -> (u32, u32) {
+    use text::*;
+    let noun = match o.kind {
+        OfferKind::Fish(_) => NOUN_FISH,
+        OfferKind::Backdrop(_) => NOUN_BACKDROP,
+        OfferKind::Upgrade(Upgrade::Bubbulator) => NOUN_BUBBULATOR,
+        OfferKind::Upgrade(Upgrade::AlienAttractor) => NOUN_ALIEN_ATTRACTOR,
+        OfferKind::Upgrade(Upgrade::FoodUpgrade) => NOUN_FOOD_UPGRADE,
+    };
+    (NOT_ENOUGH, noun)
+}
+
+/// The confirm dialog's body for kinds 2–5 (a fish opens the naming
+/// dialog instead).
+pub fn confirm(o: &Offer) -> Option<u32> {
+    use text::*;
     match o.kind {
-        OfferKind::Fish(_) => "this fish",
-        OfferKind::Backdrop(_) => "this backdrop",
-        OfferKind::Upgrade(Upgrade::Bubbulator) => "the Bubbulator",
-        OfferKind::Upgrade(Upgrade::AlienAttractor) => "the Alien Attractor",
-        OfferKind::Upgrade(Upgrade::FoodUpgrade) => "this upgrade",
+        OfferKind::Backdrop(_) => Some(CONFIRM_BACKDROP),
+        OfferKind::Upgrade(Upgrade::Bubbulator) => Some(CONFIRM_BUBBULATOR),
+        OfferKind::Upgrade(Upgrade::AlienAttractor) => Some(CONFIRM_ALIEN_ATTRACTOR),
+        OfferKind::Upgrade(Upgrade::FoodUpgrade) => Some(CONFIRM_FOOD_UPGRADE),
+        OfferKind::Fish(_) => None,
     }
 }
 
-/// "Not Enough Shells" (`ST not_enough`).
-pub fn not_enough(o: &Offer) -> String {
-    format!(
-        "Sorry, but you need more Shells to purchase {}.\n\nKeep playing to earn more!",
-        what(o)
-    )
-}
-
-/// The "Name Your Fish" dialog's prompt line (`VV _name_new_fish`).
-pub const NAME_PROMPT: &str = "Please choose a name for your fish.";
-
-/// "Confirm Purchase" (`ST confirm`). Fish have no question: buying one
-/// opens "Name Your Fish" instead (remaster: C47, T2704).
-pub fn confirm(o: &Offer) -> String {
-    match &o.kind {
-        OfferKind::Backdrop(_) => "Would you like to\nbuy this backdrop?".into(),
-        OfferKind::Upgrade(Upgrade::Bubbulator) => "Would you like to\nbuy The Bubbulator?".into(),
-        OfferKind::Upgrade(Upgrade::AlienAttractor) => {
-            "Would you like to\nbuy the Alien Attractor?".into()
-        }
-        OfferKind::Upgrade(Upgrade::FoodUpgrade) => {
-            "Would you like to\nupgrade your fish food?".into()
-        }
-        OfferKind::Fish(_) => String::new(),
-    }
-}
-
-/// "Fishtank is Full" (`ST tank_full`).
-pub fn tank_full(bubbulator_owned: bool) -> &'static str {
+/// The tank-full dialog's body.
+pub fn tank_full(bubbulator_owned: bool) -> u32 {
     if bubbulator_owned {
-        "You'll need to free up some room in your tank before you can buy another fish."
+        text::TANK_FULL_BUBBULATOR
     } else {
-        "You'll need to free up some room in your tank before you can buy another fish.  You can either buy a bubbulator or sell a fish back to us."
+        text::TANK_FULL
+    }
+}
+
+/// The naming easter eggs (`0x0054cc70`), compared without case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameEgg {
+    None,
+    /// The 12-character name (`0x5a8c2c`): the fish becomes musical.
+    Musical,
+    /// The 5-character name (`0x59dbc0`): a plain guppy becomes special 5.
+    Special5,
+}
+
+/// FNV-1a 64 of the lowercased names, so the names stay out of the repo.
+const EGG_MUSICAL: u64 = 0x5687_5333_91b9_4893;
+const EGG_SPECIAL5: u64 = 0xc979_890d_962e_0856;
+
+fn fnv1a(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Which egg a (trimmed) name is.
+pub fn name_egg(name: &str) -> NameEgg {
+    let h = fnv1a(name.bytes().map(|b| b.to_ascii_lowercase()));
+    match h {
+        EGG_MUSICAL if name.len() == 12 => NameEgg::Musical,
+        EGG_SPECIAL5 if name.len() == 5 => NameEgg::Special5,
+        _ => NameEgg::None,
+    }
+}
+
+/// Apply the naming eggs to a bought fish's offer: `tank_has_5` = a
+/// special 5 already lives in the tank.
+pub fn apply_name_egg(f: &mut FishOffer, name: &str, tank_has_5: bool) {
+    apply_egg(f, name_egg(name), tank_has_5);
+}
+
+/// The eggs' effects (`0x0054cc70`).
+pub fn apply_egg(f: &mut FishOffer, egg: NameEgg, tank_has_5: bool) {
+    match egg {
+        NameEgg::Musical => f.f110 = true,
+        NameEgg::Special5
+            if f.species == Species::Guppy && !f.variant && f.sid < 0 && !tank_has_5 =>
+        {
+            f.sid = 5;
+            f.variant = true;
+            f.colors = vec![0xFFFFFF, 0xFF0000, 0xFFFFFF];
+            f.f110 = true;
+        }
+        _ => {}
+    }
+}
+
+/// Meryl's blink (`IMAGE_MERYLBLINK`, anim "once": frames 0,1,2,1,0 with
+/// delays 3,2,3,1,1, then none): the cel for anim time `t`, if any.
+pub fn blink_cel(t: i32) -> Option<i32> {
+    match t {
+        0..=2 => Some(0),
+        3..=4 => Some(1),
+        5..=7 => Some(2),
+        8 => Some(1),
+        9 => Some(0),
+        _ => None,
     }
 }
 
@@ -666,7 +900,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schedule_matches_the_remaster() {
+    fn schedule_table() {
         let got: Vec<i32> = (0..20).map(schedule).collect();
         assert_eq!(
             got,
@@ -676,14 +910,26 @@ mod tests {
     }
 
     #[test]
+    fn seed_is_day_plus_store_seed_unmasked() {
+        assert_eq!(stock_seed(20_406, 1_234_567), 1_254_973);
+        // No 31-bit mask: the sum wraps at 32 bits.
+        assert_eq!(stock_seed(10, 0x7FFF_FFFF), 0x8000_0009);
+        assert_eq!(stock_seed(-1, 5), 4);
+        let up = Upgrades::default();
+        let a = build(10, 0x7FFF_FFFF, &up, &[0], &[]);
+        let mut r = MtRand::new(0x8000_0009);
+        let mut g = FishOffer::plain(Species::Guppy);
+        variant(&mut r, &mut g);
+        assert_eq!(a.slots[3].kind, OfferKind::Fish(g));
+    }
+
+    #[test]
     fn stock_is_fixed_for_a_seed_and_day() {
         let up = Upgrades::default();
         let a = build(20_406, 1_234_567, &up, &[0], &[]);
         let b = build(20_406, 1_234_567, &up, &[0], &[]);
         assert_eq!(a, b);
         assert_eq!(a.slots.len(), SLOTS);
-        // Fixed slots: plain Guppy 25 and Carnivore 100, the first missing
-        // upgrade, colour variants on top, a backdrop on the right.
         assert_eq!(a.slots[0], Offer::fish(FishOffer::plain(Species::Guppy)));
         assert_eq!(a.slots[0].price, 25);
         assert_eq!(a.slots[1].price, 100);
@@ -695,7 +941,6 @@ mod tests {
             assert!(f.variant && f.species == s);
         }
         assert!(matches!(a.slots[7].kind, OfferKind::Backdrop(1..=5)));
-        // Another day (or seed) differs somewhere.
         let days: std::collections::HashSet<Stock> = (20_400..20_420)
             .map(|d| build(d, 1_234_567, &up, &[0], &[]))
             .collect();
@@ -711,37 +956,145 @@ mod tests {
             food_upgrade: true,
         };
         let s = build(55, 99, &all, &[0, 1, 2, 3, 4, 5], &[]);
-        // Cookie replaces the upgrades; no backdrop left → a fish.
+        // Special 2 replaces the upgrades; no backdrop left → a fish.
         let OfferKind::Fish(c) = &s.slots[2].kind else {
             panic!()
         };
-        assert_eq!(
-            (c.sid, c.name.as_str(), s.slots[2].price),
-            (2, "Cookie", 50_000)
-        );
+        assert_eq!((c.sid, c.f0, s.slots[2].price), (2, 6, 50_000));
         assert!(matches!(s.slots[7].kind, OfferKind::Fish(_)));
         let s = build(55, 99, &all, &[0, 1, 2, 3, 4, 5], &[2]);
         let OfferKind::Fish(f) = &s.slots[2].kind else {
             panic!()
         };
         assert_ne!(f.sid, 2);
-        // A schedule-8 day (i % 100 == 10) offers a named special.
+        // A schedule-8 day (i % 100 == 10) offers a special.
         let s = build(10, 3, &Upgrades::default(), &[0], &[]);
         let OfferKind::Fish(f) = &s.slots[6].kind else {
             panic!()
         };
         assert!([0, 1, 3, 4].contains(&f.sid), "{f:?}");
         assert_eq!(s.slots[6].price, 50_000);
-        // Every generated offer is valid and priced from the table.
         for day in 0..300 {
             for o in build(day, 4242, &Upgrades::default(), &[0], &[]).slots {
                 if let OfferKind::Fish(f) = &o.kind {
                     assert!(f.valid(), "day {day}: {f:?}");
                     assert_eq!(o.price, f.price());
                     assert!(o.price >= 10);
+                    assert!(f.species == Species::BiFish || f.draw_form == 0);
                 }
             }
         }
+    }
+
+    #[test]
+    fn special_3_is_a_rare_variant() {
+        let f = special_fish(&mut MtRand::new(1), 3);
+        assert!(f.variant && f.rare && f.f0 == 3 && f.species == Species::Carnivore);
+        assert!(f.name.is_empty(), "the preset name comes from the install");
+    }
+
+    #[test]
+    fn bifish_keeps_its_draw_form() {
+        // Some stock somewhere has a BiFish of each form.
+        let mut forms = [false; 2];
+        for day in 0..3000 {
+            for o in build(day, 77, &Upgrades::default(), &[0], &[]).slots {
+                if let OfferKind::Fish(f) = &o.kind
+                    && f.species == Species::BiFish
+                {
+                    forms[f.draw_form as usize] = true;
+                }
+            }
+        }
+        assert_eq!(forms, [true, true]);
+    }
+
+    #[test]
+    fn speech_lines_by_address() {
+        let g = Offer::fish(FishOffer::plain(Species::Guppy));
+        assert_eq!(speech(&g, true), StoreText::At(text::SOLD_OUT));
+        assert_eq!(speech(&g, false), StoreText::At(text::GUPPY));
+        let mut s = special_fish(&mut MtRand::new(1), 3);
+        s.name = "Ab C.".into();
+        assert_eq!(
+            speech(&Offer::fish(s.clone()), false),
+            StoreText::Format(text::NAMED_DOT, "Ab C.".into())
+        );
+        s.name = "Abc".into();
+        assert_eq!(
+            speech(&Offer::fish(s), false),
+            StoreText::Format(text::NAMED, "Abc".into())
+        );
+        let mut c = special_fish(&mut MtRand::new(1), 2);
+        assert_eq!(
+            speech(&Offer::fish(c.clone()), false),
+            StoreText::At(text::BY_CATEGORY[8])
+        );
+        c.name = "x".into();
+        assert_eq!(speech(&Offer::fish(c), false), StoreText::At(text::SPECIAL_2));
+        let up = Offer {
+            kind: OfferKind::Upgrade(Upgrade::FoodUpgrade),
+            price: 1,
+        };
+        assert_eq!(speech(&up, false), StoreText::At(text::FOOD_UPGRADE));
+        assert_eq!(not_enough(&up), (text::NOT_ENOUGH, text::NOUN_FOOD_UPGRADE));
+        assert_eq!(confirm(&up), Some(text::CONFIRM_FOOD_UPGRADE));
+        assert_eq!(confirm(&g), None);
+    }
+
+    #[test]
+    fn name_eggs() {
+        assert_eq!(name_egg("Bob"), NameEgg::None);
+        assert_eq!(name_egg(""), NameEgg::None);
+        // Only hashes are committed; the case-insensitive match is checked
+        // against the hash of the lowercased name.
+        assert_eq!(
+            fnv1a("ABC".bytes().map(|b| b.to_ascii_lowercase())),
+            fnv1a("abc".bytes())
+        );
+        let mut f = FishOffer::plain(Species::Guppy);
+        apply_name_egg(&mut f, "Bob", false);
+        assert_eq!(f, FishOffer::plain(Species::Guppy));
+        // The musical egg on any fish; special 5 only on a plain guppy
+        // while the tank has none.
+        let mut o = FishOffer::plain(Species::Carnivore);
+        apply_egg(&mut o, NameEgg::Musical, false);
+        assert!(o.f110 && o.sid == -1);
+        apply_egg(&mut o, NameEgg::Special5, false);
+        assert_eq!(o.sid, -1);
+        apply_egg(&mut f, NameEgg::Special5, true);
+        assert_eq!(f.sid, -1);
+        apply_egg(&mut f, NameEgg::Special5, false);
+        assert_eq!(
+            (f.sid, f.variant, f.f110, f.colors.clone()),
+            (5, true, true, vec![0xFFFFFF, 0xFF0000, 0xFFFFFF])
+        );
+        let mut v = FishOffer::plain(Species::Guppy);
+        v.variant = true;
+        apply_egg(&mut v, NameEgg::Special5, false);
+        assert_eq!(v.sid, -1, "not on a variant");
+    }
+
+    #[test]
+    fn blink_plays_once() {
+        let cels: Vec<Option<i32>> = (0..12).map(blink_cel).collect();
+        assert_eq!(
+            cels,
+            [
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(2),
+                Some(1),
+                Some(0),
+                None,
+                None
+            ]
+        );
     }
 
     #[test]

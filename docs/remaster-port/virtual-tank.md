@@ -2,7 +2,8 @@
 
 > **Note (2026-11-15):** the port's Virtual Tank now follows Deluxe 1.1 as documented in
 > `docs/re/**` (mainly `docs/re/sim/virtual-tank-sim.md`, whose §Port status lists what still
-> differs, and `docs/re/screens/virtual-tank-screens.md`), whatever the Remastered toggle says. The
+> differs, `docs/re/screens/virtual-tank-screens.md` and the Fish Emporium's
+> `docs/re/screens/virtual-tank-store.md`), whatever the Remastered toggle says. The
 > remaster's rules below are historical: they record what the remaster does, not what the port
 > does.
 

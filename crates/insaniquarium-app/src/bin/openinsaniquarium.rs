@@ -304,6 +304,14 @@ fn main() {
         None => vt_save::file(),
     };
     game.virtual_tank = vt_save::load(vt_path.as_deref(), global.next_u31());
+    // The store's specials' names (from the exe) and its stock day, fixed
+    // for this run (`virtual-tank-store.md` "Stock day and seed").
+    let vt_texts = insaniquarium_app::vt_text::VtTexts::load(data.root());
+    game.vt_special_names = vt_texts.special_names();
+    game.vt_store_day = Some(vt_save::store_day_at_launch(
+        vt_save::last_day_file().as_deref(),
+        vt_save::today(),
+    ));
     if args.iter().any(|a| a == "--virtual") {
         let rng = MtRand::new(global.next_u31());
         game.open_virtual_at(rng, vt_save::today(), vt_save::unix_now());
@@ -356,7 +364,7 @@ fn main() {
             menu_inputs: Vec::new(),
             options_inputs: Vec::new(),
             vt_inputs: Vec::new(),
-            vt_texts: insaniquarium_app::vt_text::VtTexts::load(data.root()),
+            vt_texts,
             vt_press: None,
             vt_path,
             vt_save_wait: 0,
@@ -606,12 +614,13 @@ struct Prefs {
 fn vt_keys(
     mut keys: MessageReader<bevy::input::keyboard::KeyboardInput>,
     mut sim: ResMut<Sim>,
+    hud: Res<Hud>,
 ) {
     use bevy::input::ButtonState;
     use bevy::input::keyboard::Key;
-    let typing = match &sim.game.screen {
-        Screen::Virtual(v) => v.dialog.as_ref().is_some_and(VtDialog::takes_text),
-        _ => false,
+    let (typing, mut text) = match &sim.game.screen {
+        Screen::Virtual(v) => (v.dialog.as_ref().is_some_and(VtDialog::takes_text), v.text.clone()),
+        _ => (false, String::new()),
     };
     for k in keys.read() {
         if !typing || k.state != ButtonState::Pressed {
@@ -624,10 +633,21 @@ fn vt_keys(
             _ => None,
         };
         if let Some(i) = input {
+            if i == VtInput::Backspace {
+                text.pop();
+            }
             sim.vt_inputs.push(i);
         } else if let Some(t) = &k.text {
-            let chars: Vec<VtInput> = t.chars().map(VtInput::Char).collect();
-            sim.vt_inputs.extend(chars);
+            // The edit box also stops at 170 px of its font (Deluxe
+            // `+0xf4`); the sim checks the characters and the count.
+            for c in t.chars() {
+                let mut next = text.clone();
+                next.push(c);
+                if hud.0.vt_name_fits(&next) {
+                    text = next;
+                    sim.vt_inputs.push(VtInput::Char(c));
+                }
+            }
         }
     }
 }
@@ -751,6 +771,8 @@ const ALL_SOUNDS: &[Sound] = &[
     Sound::Interfer,
     Sound::Missle,
     Sound::Unleash,
+    // The Virtual Tank store's buttons.
+    Sound::ButtonClick,
 ];
 
 #[derive(Resource)]
@@ -832,6 +854,7 @@ fn save_virtual(sim: &mut Sim) {
     }
     sim.game.vt_dirty = false;
     sim.vt_save_wait = 36;
+    vt_save::note_last_day(vt_save::last_day_file().as_deref(), vt_save::today());
     if let Some(p) = sim.vt_path.as_deref()
         && let Err(e) = vt_save::save_atomic(p, &sim.game.virtual_tank.to_text())
     {
@@ -1235,6 +1258,7 @@ fn mouse(
     }
     let Ok(w) = window.single() else { return };
     let (k, ox, oy) = canvas_fit(&layout, w);
+    let prev_pos = cursor.pos;
     cursor.pos = w
         .cursor_position()
         .map(|p| layout.view().to_game((p.x - ox) / k, (p.y - oy) / k));
@@ -1376,9 +1400,11 @@ fn mouse(
             } else {
                 match v.view {
                     VtView::Store => {
-                        let h = vt::store_slot_at(x, y);
-                        if h != v.hover {
-                            inputs.push(VtInput::StoreHover(h));
+                        // Every mouse move in the store (Deluxe: the buttons'
+                        // enter/leave and the store's MouseMove, which speeds
+                        // up the thank-you).
+                        if prev_pos != cursor.pos {
+                            inputs.push(VtInput::StoreHover(vt::store_slot_at(x, y)));
                         }
                     }
                     VtView::Pets => {

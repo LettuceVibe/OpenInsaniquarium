@@ -10,6 +10,39 @@ use std::path::{Path, PathBuf};
 use insaniquarium_sim::virtual_tank::{VirtualTank, day_number};
 
 pub const VT_FILE: &str = "virtual-tank.txt";
+/// The last day the game saw (Deluxe's registry value `ldinfo`), shared
+/// by every player: `<config dir>/openinsaniquarium/vt-last-day.txt`.
+pub const LAST_DAY_FILE: &str = "vt-last-day.txt";
+
+/// `<config dir>/openinsaniquarium/vt-last-day.txt`.
+pub fn last_day_file() -> Option<PathBuf> {
+    crate::setup::config_file().map(|p| p.with_file_name(LAST_DAY_FILE))
+}
+
+fn read_last_day(path: &Path) -> Option<i64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Record that `today` was seen: the file keeps the latest day.
+pub fn note_last_day(path: Option<&Path>, today: i64) {
+    let Some(p) = path else { return };
+    if read_last_day(p).is_some_and(|d| d >= today) {
+        return;
+    }
+    if let Err(e) = save_atomic(p, &format!("{today}\n")) {
+        eprintln!("couldn't save {}: {e}", p.display());
+    }
+}
+
+/// The store's stock day for this run (Deluxe `app+0x748`, written once
+/// at launch as `max(real day, ldinfo)`; `virtual-tank-store.md` "Stock
+/// day and seed"): winding the clock back never brings back an old
+/// stock. Records the day seen.
+pub fn store_day_at_launch(path: Option<&Path>, today: i64) -> i64 {
+    let day = path.and_then(read_last_day).map_or(today, |d| d.max(today));
+    note_last_day(path, day);
+    day
+}
 
 /// `<config dir>/openinsaniquarium/virtual-tank.txt`.
 pub fn file() -> Option<PathBuf> {
@@ -111,6 +144,22 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().any(|l| l == "version=2"), "{text}");
         assert_eq!(load(Some(&path), 1), t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_day_never_goes_back() {
+        let dir = std::env::temp_dir().join(format!("oi-vt-day-{}", std::process::id()));
+        let path = dir.join(LAST_DAY_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(store_day_at_launch(Some(&path), 100), 100);
+        // The clock wound back: still day 100.
+        assert_eq!(store_day_at_launch(Some(&path), 90), 100);
+        // A later day moves it on, and noting an earlier one doesn't.
+        note_last_day(Some(&path), 120);
+        note_last_day(Some(&path), 110);
+        assert_eq!(store_day_at_launch(Some(&path), 105), 120);
+        assert_eq!(store_day_at_launch(None, 7), 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

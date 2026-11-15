@@ -74,6 +74,7 @@ impl Rig {
     /// [`Rig::open_with`] before the rig's `board()`: the hidden board isn't made yet.
     pub fn open_unbuilt(mut t: VirtualTank, shells: i32, keep_welcome: bool) -> Rig {
         let mut s = VirtualScreen::new(&mut t, MtRand::new(82), DAY);
+        s.special_names = crate::reg::deluxe_special_names().clone();
         s.board.rules = crate::reg::RULES;
         s.vt_rng = GodotRng::new(82);
         if !keep_welcome && s.dialog == Some(VtDialog::Welcome) {
@@ -184,25 +185,34 @@ impl Rig {
         self.s.stock.as_ref().expect("store open").slots[slot].clone()
     }
 
-    /// (title, body) of the open dialog: titles are the app's (`vt_layout.rs`), bodies
-    /// the sim's store texts.
+    /// (title, body) of the open dialog: titles are the app's (`vt_layout.rs`). The store's
+    /// texts are Deluxe's, read from the exe by address at runtime: here only their
+    /// addresses (as `@0x...`), which no remaster text matches.
     pub fn dlg_info(&self) -> (String, String) {
         let Some(d) = &self.s.dialog else {
             return (String::new(), String::new());
         };
         let off = |s: usize| self.s.stock.as_ref().and_then(|st| st.slots.get(s));
+        let at = |a: u32| format!("@{a:#x}");
         let body = match d {
             VtDialog::Welcome | VtDialog::SellFish(_) => String::new(),
-            VtDialog::NotEnoughShells(s) => off(*s).map(vt_store::not_enough).unwrap_or_default(),
-            VtDialog::TankFull => vt_store::tank_full(self.t.upgrades.bubbulator).into(),
-            VtDialog::ConfirmBuy(s) => off(*s).map(vt_store::confirm).unwrap_or_default(),
-            VtDialog::NameFish(_) => vt_store::NAME_PROMPT.into(),
+            VtDialog::NotEnoughShells(s) => off(*s)
+                .map(|o| {
+                    let (f, n) = vt_store::not_enough(o);
+                    format!("{} {}", at(f), at(n))
+                })
+                .unwrap_or_default(),
+            VtDialog::TankFull => at(vt_store::tank_full(self.t.upgrades.bubbulator)),
+            VtDialog::ConfirmBuy(s) => off(*s).and_then(vt_store::confirm).map(at).unwrap_or_default(),
+            VtDialog::NameFish(_) => at(vt_store::text::NAME_PROMPT),
+            VtDialog::InvalidName(_) => at(vt_store::text::INVALID_NAME),
             // Deluxe's dialogs: their texts are the exe's (the app's `vt_text.rs`).
             VtDialog::RenameFish(_) | VtDialog::SellBackdrop | VtDialog::Refusal(_) => {
                 String::new()
             }
         };
-        (vt_layout::dialog_title(d).into(), body)
+        let title = vt_layout::store_dialog_title(d).map_or_else(|| vt_layout::dialog_title(d).to_string(), at);
+        (title, body)
     }
 }
 

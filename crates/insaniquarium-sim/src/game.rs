@@ -285,6 +285,12 @@ pub struct Game {
     pub vt_baby_suffix: String,
     /// The Virtual Tank changed since the app last saved it.
     pub vt_dirty: bool,
+    /// The Virtual Tank store's stock day for this run (Deluxe
+    /// `app+0x748`: the app sets it once at launch to `max(real day, last
+    /// day seen)`); `None` uses the entry day.
+    pub vt_store_day: Option<i64>,
+    /// The store specials' preset names, read from the install by the app.
+    pub vt_special_names: [String; 5],
     /// The tank whose bonus round just ended: leaving its bonus screen
     /// opens Story Time (remaster `_open_story`).
     pub story_tank: Option<i32>,
@@ -358,6 +364,8 @@ impl Game {
             virtual_tank: VirtualTank::new(0),
             vt_baby_suffix: String::new(),
             vt_dirty: false,
+            vt_store_day: None,
+            vt_special_names: Default::default(),
             story_tank: None,
             roster,
             asked_name: false,
@@ -1023,6 +1031,9 @@ impl Game {
         let mut s = VirtualScreen::new_at(&mut self.virtual_tank, rng, day, now);
         s.baby_suffix = self.vt_baby_suffix.clone();
         s.board.rules = self.rules;
+        // The store's stock day (fixed per launch) and the specials' names.
+        s.store_day = self.vt_store_day.unwrap_or(day);
+        s.special_names = self.vt_special_names.clone();
         // The pets screen offers the profile's pets up to its pet limit
         // (`profile+0xb4`, `virtual-tank-screens.md#addremove-pets`).
         let limit = self.profile.pet_slots.max(0) as usize;

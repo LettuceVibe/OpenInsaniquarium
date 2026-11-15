@@ -8,6 +8,8 @@
 //! the addresses are committed, plus a hash of one string that tells the
 //! 1.1 build apart. A missing exe (or another build) leaves the long texts
 //! empty; short labels fall back to the captions the app already uses.
+//! The Fish Emporium's lines (`docs/re/screens/virtual-tank-store.md`) are
+//! read the same way, at the addresses in [`insaniquarium_sim::vt_store::text`].
 //!
 //! `std` + `insaniquarium_sim` only: the remaster functest harness includes
 //! this file by path.
@@ -17,6 +19,7 @@ use std::path::Path;
 
 use insaniquarium_sim::virtual_screen::{SetupCheck, SetupHelp};
 use insaniquarium_sim::virtual_tank::MoodLabel;
+use insaniquarium_sim::vt_store::{StoreText, text};
 
 /// A Virtual Tank game string, by the use the spec gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -369,6 +372,8 @@ pub struct VtTexts {
     hometowns: Vec<String>,
     special_hometowns: Vec<String>,
     interests: Vec<String>,
+    /// The store's strings by address (`vt_store::text::ALL`).
+    store: HashMap<u32, String>,
 }
 
 /// The bio tables: (pointer table VA, entry count).
@@ -488,8 +493,31 @@ impl VtTexts {
             t.hometowns = pe.table(HOMETOWN_TABLE);
             t.special_hometowns = pe.table(SPECIAL_HOMETOWN_TABLE);
             t.interests = pe.table(INTEREST_TABLE);
+            for &a in text::ALL {
+                if let Some(b) = pe.cstr(a) {
+                    t.store.insert(a, String::from_utf8_lossy(b).into_owned());
+                }
+            }
         }
         t
+    }
+
+    /// The store string at `addr` ("" when not found).
+    pub fn at(&self, addr: u32) -> &str {
+        self.store.get(&addr).map_or("", String::as_str)
+    }
+
+    /// A store line, formatted (`%s` → the fish's name).
+    pub fn store_text(&self, t: &StoreText) -> String {
+        match t {
+            StoreText::At(a) => self.at(*a).to_string(),
+            StoreText::Format(a, name) => self.at(*a).replacen("%s", name, 1),
+        }
+    }
+
+    /// The specials' preset names (ids 0..=4).
+    pub fn special_names(&self) -> [String; 5] {
+        text::SPECIAL_NAMES.map(|a| self.at(a).to_string())
     }
 
     /// From the install at `root`; empty when there's no exe.
@@ -660,5 +688,35 @@ mod tests {
         assert!(!t.special_hometown(5).is_empty() && !t.interest(330).is_empty());
         let notes = t.likes([0, 1, 2]);
         assert!(!notes.contains('%') && notes.contains(t.interest(1)), "{notes}");
+    }
+
+    /// With the reference install every store string is found, the
+    /// naming eggs match their names case-insensitively, and the formats
+    /// take a name.
+    #[test]
+    fn install_has_every_store_line() {
+        use insaniquarium_sim::vt_store::{NameEgg, name_egg};
+        let Some(data) = sexy_core::data_dir::test_data_dir() else {
+            return;
+        };
+        let t = VtTexts::load(data.root());
+        if t.store.is_empty() {
+            return; // another build of the game
+        }
+        for &a in text::ALL {
+            assert!(!t.at(a).is_empty(), "{a:#x}");
+        }
+        let musical = t.at(text::EGG_MUSICAL_NAME).to_string();
+        let five = t.at(text::EGG_SPECIAL5_NAME).to_string();
+        assert_eq!(musical.len(), 12);
+        assert_eq!(five.len(), 5);
+        assert_eq!(name_egg(&musical), NameEgg::Musical);
+        assert_eq!(name_egg(&musical.to_ascii_uppercase()), NameEgg::Musical);
+        assert_eq!(name_egg(&five), NameEgg::Special5);
+        assert_eq!(name_egg(&five.to_ascii_uppercase()), NameEgg::Special5);
+        let named = t.store_text(&StoreText::Format(text::NAMED, "Zed".into()));
+        assert!(named.contains("Zed") && !named.contains("%s"));
+        assert!(t.special_names().iter().all(|n| !n.is_empty()));
+        assert!(t.at(text::NOT_ENOUGH).contains("%s"));
     }
 }

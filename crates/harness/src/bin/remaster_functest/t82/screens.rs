@@ -64,6 +64,12 @@ fn fish_screen(t: VirtualTank, shells: i32) -> Rig {
 }
 
 pub fn register(r: &mut Reg) {
+    r.vt_deluxe_ahead(
+        3617,
+        3617,
+        "selling the selected backdrop selects the next owned one, wrapping (the remaster \
+         falls back to backdrop 0)",
+    );
     // --- fish screen ---
     r.run(3588, || {
         let g = fish_screen(three(), super::SHELLS);

@@ -614,6 +614,25 @@ The bonus store's 6th item ("7 pet limit") only increments `profile+0xb0` (`bonu
 - Music: the remaster's store song → (2, 0), remapped to (4, 45) (Layout).
 - Opening the store imports `scr%d.dat` shells (Function map; `sim/virtual-tank-sim.md`). The port has no equivalent.
 
+## Port deviations (after the Deluxe port, 2026-11-15)
+
+`static`
+
+The port (`vt_store.rs`, `virtual_screen.rs`, `vt_scene.rs`, `vt_layout.rs`, `vt_text.rs`) follows this spec. Where it still differs, and why:
+
+- **App-stream draws of the fish constructors** in the generator are not made (they belong to the fish package; see Open questions). The store stream is exact; the app stream after opening the store is not.
+- **Category 0's pulsing alpha** (`0x4d6d10`) on the store icon is not drawn: the pulse formula is not in this spec.
+- **Selling:** `VtFish::resale` applies the gold-capable flag (`+0x22a`, the record's `gold`: a full refund becomes half) to guppies, then the `+0x229` stage multipliers, taken as set on every guppy (Oscar and Gekko clear `+0x229`; for Ultra and BiFish it is unknown, so no multiplier). `Resale` itself only compares `now − d0 ≤ 86400`; a clock set behind the purchase is the reconcile's (`0x4d6780` clears the money-back flag, `sim/virtual-tank-sim.md`).
+- **Renaming** (Fish Setup, `0x68`) uses the same FishNamingDialog and OK as buying: 12 printable characters, a blank name refused with dialog `0xe`.
+- **Special 5** gets its id, variant, colours and `+0x110`; its `+0x1a8 = 1` is not applied (a growth field the VT sim package owns).
+- **BiFish draw form** is kept on the offer (the store icon), not on the fish record.
+- **Naming:** the 170-px limit is checked by the app as keys are typed; the sim checks 12 printable characters. The naming dialog is drawn with the port's generic VT dialog panel (the edit box and note positions are approximate).
+- **Mouse modality:** a modal dialog over the store is taken as a MouseLeave of the button under the mouse; store slot 50 (clear the stuck selection) is taken as any mouse move over the store outside an unsold button.
+- **Stock day:** `ldinfo` is the file `vt-last-day.txt` beside the settings, shared by every player; `ldaccum` is not modelled. The real day is passed in by the app at launch.
+- **Saving:** the port saves whenever the tank changed, not only when something was bought (same result).
+- **Screensaver shells** (`scr%d.dat` import on opening the store) are skipped: the port has no screensaver.
+- **Anim time units:** `IMAGE_MERYLBLINK`'s frame is taken from the blink timer in ticks; WriteWordWrapped's justification 0 is drawn centred (guess, as above).
+
 ## Open questions
 
 - Fish constructors' draw counts on the app stream (Fish::Init) and VT init `0x4d6720`'s global-stream draws belong to the fish package. They decide whether the app stream stays in sync with Deluxe.

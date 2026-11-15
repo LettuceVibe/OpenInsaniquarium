@@ -136,6 +136,29 @@ pub fn hist<I: IntoIterator<Item = String>>(it: I) -> Value {
     obj(m.into_iter().map(|(k, v)| (k, Value::from(v))))
 }
 
+/// `vt_store::build` with the specials' preset names filled in, as the store
+/// screen does (Deluxe's names, from the install's exe).
+pub fn build(
+    day: i64,
+    seed: u32,
+    up: &insaniquarium_sim::virtual_tank::Upgrades,
+    backdrops: &[i32],
+    specials: &[i32],
+) -> insaniquarium_sim::vt_store::Stock {
+    let mut s = insaniquarium_sim::vt_store::build(day, seed, up, backdrops, specials);
+    s.name_specials(crate::reg::deluxe_special_names());
+    s
+}
+
+/// `vt_store::special_fish` with its preset name (see [`build`]).
+pub fn special_fish(r: &mut MtRand, id: i32) -> insaniquarium_sim::vt_store::FishOffer {
+    let mut f = insaniquarium_sim::vt_store::special_fish(r, id);
+    if let Some(n) = usize::try_from(id).ok().and_then(|i| crate::reg::deluxe_special_names().get(i)) {
+        f.name = n.clone();
+    }
+    f
+}
+
 pub fn register(r: &mut Reg) {
     model::register(r);
     store::register(r);

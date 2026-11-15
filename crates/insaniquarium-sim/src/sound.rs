@@ -68,7 +68,8 @@ pub enum Sound {
     /// A Virtual Tank guppy is crowned (`0x115`).
     Crowned,
     /// `SOUND_BUTTONCLICK` (0x105): a button's mouse-down (Virtual Tank
-    /// screens, `virtual-tank-screens.md`).
+    /// screens, `virtual-tank-screens.md`; the store's buttons,
+    /// `virtual-tank-store.md` "Buying").
     ButtonClick,
 }
 

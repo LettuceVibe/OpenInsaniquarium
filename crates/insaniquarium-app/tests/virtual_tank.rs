@@ -173,13 +173,35 @@ fn renders_the_virtual_tank_screens() {
     }
     assert!(has_cel(&store, "IMAGE_STORESCREEN"));
     assert!(has_cel(&store, "IMAGE_SPEECHBUBBLE"));
+    // Deluxe's store art: the plates (slot 3 lit), animated item art.
+    assert!(has_cel(&store, "IMAGE_STORELEFTBUTTON"));
+    assert!(
+        store
+            .cels
+            .iter()
+            .any(|c| c.sheet == "IMAGE_STORETOPBUTTON" && c.col == 1 && c.x == 193),
+        "the hovered top plate uses its over cel"
+    );
+    assert!(has_cel(&store, "IMAGE_STORETOPHILIGHT"));
+    assert!(
+        store
+            .cels
+            .iter()
+            .any(|c| c.sheet == "IMAGE_STOREBACKDROPS" && (c.x, c.y) == (489, 339) && c.size.is_none()),
+        "the backdrop thumbnail, unscaled at the button"
+    );
     for s in 0..8 {
         game.step_virtual(&[VtInput::StoreBuy(s)], DAY);
-        if s == 0 {
-            let chars: Vec<VtInput> = "Bubbles".chars().map(VtInput::Char).collect();
+        let naming = matches!(&game.screen, Screen::Virtual(v)
+            if matches!(v.dialog, Some(insaniquarium_sim::virtual_screen::VtDialog::NameFish(_))));
+        if naming {
+            let name = if s == 0 { "Bubbles".to_string() } else { format!("Fish {s}") };
+            let chars: Vec<VtInput> = name.chars().map(VtInput::Char).collect();
             game.step_virtual(&chars, DAY);
-            let named = shot.save(&game, "04_name_your_fish", None);
-            assert!(named.texts.iter().any(|t| t.z == 100.0), "name dialog");
+            if s == 0 {
+                let named = shot.save(&game, "04_name_your_fish", None);
+                assert!(named.texts.iter().any(|t| t.z == 100.0), "name dialog");
+            }
         }
         game.step_virtual(&[VtInput::DialogOk], DAY);
     }

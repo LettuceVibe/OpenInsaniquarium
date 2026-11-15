@@ -114,8 +114,18 @@ pub const REMASTER_START_SHELLS: i32 = 200;
 /// Limit" (`VV PET_TANK_LIMIT`, `_pet_limit`; spec §5.6).
 pub const PET_LIMIT: usize = 3;
 pub const PET_LIMIT_BONUS: usize = 7;
-/// Longest fish name, in characters (the name line edits' `max_length`).
-pub const NAME_MAX: usize = 32;
+/// Longest fish name, in characters (Deluxe's FishNamingDialog edit box
+/// `+0xf0`; `docs/re/screens/virtual-tank-store.md` "Buying"). It also
+/// stops at [`crate::vt_store::NAME_MAX_PX`], which the app measures.
+pub const NAME_MAX: usize = 12;
+
+/// A character the naming edit box takes (`0x5302e0`: `isprint` or space).
+pub fn is_name_char(c: char) -> bool {
+    (' '..='~').contains(&c)
+}
+
+/// Shells never go above this (`AddShells`, `0x501200`).
+pub const SHELLS_MAX: i32 = 9_999_999;
 
 /// The pet display limit for a profile with `bonus_purchases` bonus-store
 /// purchases: the 6th item is the 7-pet limit (`PR BONUS_STORE`,
@@ -132,7 +142,8 @@ pub fn pet_limit(bonus_purchases: i32) -> usize {
 /// trimmed of surrounding whitespace; `None` when nothing is left (the
 /// name doesn't change).
 pub fn clean_name(typed: &str) -> Option<String> {
-    let t = typed.trim();
+    // Deluxe trims only these (`0x54d040`).
+    let t = typed.trim_matches([' ', '\t', '\r', '\n']);
     (!t.is_empty()).then(|| t.chars().take(NAME_MAX).collect())
 }
 
@@ -804,9 +815,14 @@ impl VtFish {
     /// Resale value (`0x004d68d0` and the class overrides, store spec
     /// §Selling): −1 = full refund while the money-back flag is set and
     /// within 24 h of purchase (a gold-capable guppy gets half instead),
-    /// else half the price; Breeder and BallFish ×2 at stage 1, ×3 at
-    /// stage 2; SylvesterFish ×3 at stage 2. The `+0x229` multiplier of
-    /// the guppy override is not modelled (no record field for it).
+    /// else half the price; a positive value then takes the class's stage
+    /// multiplier: guppies ×2/×3/×5 at stages 1/2/4 (the Fish override
+    /// `0x4df130` with `+0x229`, taken as set on every guppy: Oscar and
+    /// Gekko clear it, Ultra and BiFish are unknown so get none), Breeder
+    /// and BallFish ×2 at stage 1, ×3 at stage 2, SylvesterFish ×3 at
+    /// stage 2 (`virtual-tank-store.md` "Selling (fish and backdrops)").
+    /// The clock-behind case is the reconcile's (`0x4d6780` clears the
+    /// money-back flag); `Resale` itself only compares `now − d0 ≤ 86400`.
     pub fn resale(&self, now: i64) -> i32 {
         let full = self.money_back && now - self.born_time <= REFUND_SECONDS;
         let mut v = if full { -1 } else { self.purchase_price / 2 };
@@ -815,6 +831,9 @@ impl VtFish {
         }
         if v > 0 {
             v *= match (self.species, self.stage) {
+                (Species::Guppy, 1) => 2,
+                (Species::Guppy, 2) => 3,
+                (Species::Guppy, 4) => 5,
                 (Species::Breeder | Species::BallFish, 1) => 2,
                 (Species::Breeder | Species::BallFish, 2) => 3,
                 (Species::SylvesterFish, 2) => 3,
@@ -1127,7 +1146,7 @@ impl VirtualTank {
             return false;
         };
         let f = self.fish.remove(i);
-        *shells = (*shells + f.sell_value(now)).clamp(0, 9_999_999);
+        *shells = (*shells + f.sell_value(now)).clamp(0, SHELLS_MAX);
         for b in &mut self.fish {
             if b.parent == Some(id) {
                 b.parent = None;
@@ -1270,9 +1289,14 @@ impl VirtualTank {
         }
         self.owned_backdrops.retain(|&b| b != id);
         if self.selected_backdrop == id {
-            self.selected_backdrop = self.owned_backdrops[0];
+            // Deluxe (`0x00519470`): the next owned backdrop going
+            // forward, wrapping over 0..5.
+            self.selected_backdrop = (1..=6)
+                .map(|k| (id + k) % 6)
+                .find(|b| self.owned_backdrops.contains(b))
+                .unwrap_or(self.owned_backdrops[0]);
         }
-        *shells += BACKDROP_RESALE;
+        *shells = (*shells + BACKDROP_RESALE).clamp(0, SHELLS_MAX);
         true
     }
 
@@ -1977,10 +2001,75 @@ mod tests {
         );
         assert!(t.sell_backdrop(3, &mut shells));
         assert_eq!((t.selected_backdrop, shells), (0, BACKDROP_RESALE));
+        // Selling the selected one picks the next owned going forward,
+        // wrapping (Deluxe `0x00519470`).
+        t.owned_backdrops = vec![0, 2, 4];
+        t.selected_backdrop = 2;
+        assert!(t.sell_backdrop(2, &mut shells));
+        assert_eq!(t.selected_backdrop, 4);
+        t.owned_backdrops = vec![1, 2, 5];
+        t.selected_backdrop = 5;
+        assert!(t.sell_backdrop(5, &mut shells));
+        assert_eq!(t.selected_backdrop, 1);
+        t.owned_backdrops = vec![0];
+        t.selected_backdrop = 0;
         assert!(!t.sell_backdrop(0, &mut shells));
         // Sold slots last for the day.
         t.mark_sold(7, 3);
         assert!(t.sold(7, 3) && !t.sold(8, 3) && !t.sold(7, 2));
+    }
+
+    #[test]
+    fn resale_full_refund_for_a_day_then_half_by_stage() {
+        let mut t = VirtualTank::new(5);
+        let mut rng = MtRand::new(3);
+        let mut shells = 100_000;
+        let id = t
+            .buy(&offer(Species::Guppy, 25_000), &mut shells, 7, &mut rng)
+            .unwrap()
+            .unwrap();
+        let f = t.fish_mut(id).unwrap();
+        f.born_time = 50_000;
+        assert_eq!(f.resale(50_000), -1);
+        assert_eq!(f.sell_value(50_000 + REFUND_SECONDS), 25_000);
+        // A day later: half, times the guppy's stage multiplier.
+        let late = 50_001 + REFUND_SECONDS;
+        for (stage, v) in [(0, 12_500), (1, 25_000), (2, 37_500), (4, 62_500)] {
+            f.stage = stage;
+            assert_eq!(f.sell_value(late), v, "stage {stage}");
+        }
+        // The guarantee gone (the reconcile clears it a day on, or with the
+        // clock behind the purchase): half.
+        f.stage = 0;
+        f.money_back = false;
+        assert_eq!(f.sell_value(50_000), 12_500);
+        // A gold-capable guppy gets half instead of the full refund, then
+        // its stage multiplier.
+        (f.money_back, f.gold, f.stage) = (true, true, 2);
+        assert_eq!(f.sell_value(50_000), 37_500);
+        f.gold = false;
+        let mut per_class = |s: Species, stage: i32| {
+            let mut f = VirtualTank::new(1).new_fish(&FishOffer::plain(s), 1000, 0, &mut rng);
+            f.stage = stage;
+            f.sell_value(late)
+        };
+        assert_eq!(per_class(Species::Carnivore, 2), 500);
+        assert_eq!(per_class(Species::Breeder, 1), 1000);
+        assert_eq!(per_class(Species::BallFish, 2), 1500);
+        assert_eq!(per_class(Species::SylvesterFish, 2), 1500);
+        assert_eq!(per_class(Species::SylvesterFish, 1), 500);
+        // A 1-shell fish refunds its price (the resale is 0).
+        let f = VirtualTank::new(1).new_fish(&FishOffer::plain(Species::Guppy), 1, 0, &mut rng);
+        assert_eq!(f.sell_value(late), 1);
+    }
+
+    #[test]
+    fn names_are_12_printable_chars_trimmed() {
+        assert!(is_name_char(' ') && is_name_char('~') && is_name_char('a'));
+        assert!(!is_name_char('\t') && !is_name_char('é') && !is_name_char('\u{7f}'));
+        assert_eq!(clean_name("  Bob \t"), Some("Bob".into()));
+        assert_eq!(clean_name(" \r\n"), None);
+        assert_eq!(NAME_MAX, 12);
     }
 
     #[test]

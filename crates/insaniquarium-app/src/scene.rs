@@ -205,6 +205,9 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_BUBBULATOR_STORE",
     "IMAGE_AA_STORE",
     "IMAGE_STOREBACKDROPS",
+    "IMAGE_STORELEFTBUTTON",
+    "IMAGE_STORETOPBUTTON",
+    "IMAGE_STORERIGHTBUTTON",
     "IMAGE_PETBTNU",
     "IMAGE_HELPSHELL",
     // Virtual Tank as Deluxe draws it (`docs/re/screens/virtual-tank-screens.md`).
@@ -286,6 +289,8 @@ pub fn sheets(images: &GameImages, manifest: &Manifest) -> Sheets {
             "IMAGE_SMOKETINY" | "IMAGE_SMOKESMALL" | "IMAGE_SMOKEMISSILE" => (20, 1),
             "IMAGE_EXPLOSION" | "IMAGE_EXPLOSIONSMALL" | "IMAGE_EXPLOSIONTINY" => (10, 1),
             "IMAGE_CHOMP" => (5, 1),
+            // The store's item plates: normal and over cels side by side.
+            "IMAGE_STORELEFTBUTTON" | "IMAGE_STORETOPBUTTON" | "IMAGE_STORERIGHTBUTTON" => (2, 1),
             _ => (cols, rows),
         };
         let (cel, grid) = if ten_across {
@@ -404,6 +409,8 @@ pub struct Fonts {
     outline12: Option<ImageFont>,
     /// `FONT_JUNGLEFEVER10OUTLINE`: help-arrow captions and the tank label.
     small: Option<ImageFont>,
+    /// `FONT_BLAMBOTPRO8`: the Virtual Tank store's speech bubble.
+    blambot8: Option<ImageFont>,
     /// `FONT_CONTINUUMBOLD14OUTLINE` and `FONT_CONTINUUMBOLD14`: the
     /// message line (board.md#message-line).
     message_fonts: Option<[ImageFont; 2]>,
@@ -492,6 +499,7 @@ impl Fonts {
             tiny: font("data/Pix118.txt"),
             outline12: font("data/ContinuumBold12outline.txt"),
             small: font("data/JungleFever10outline.txt"),
+            blambot8: font("data/BlambotPro8.txt"),
             message_fonts: [
                 "data/ContinuumBold14outback.txt",
                 "data/ContinuumBold14.txt",
@@ -541,6 +549,7 @@ impl Fonts {
             tiny: None,
             outline12: None,
             small: None,
+            blambot8: None,
             message_fonts: None,
             message: None,
             tank_label: None,
@@ -740,7 +749,15 @@ impl Fonts {
         if self.round_labels.contains_key(&key) {
             return;
         }
-        let f = match font {
+        if let Some(f) = self.round_font(font) {
+            let img = f.render(key.1.as_bytes());
+            let ascent = f.ascent();
+            self.round_labels.insert(key, (Arc::new(img), ascent));
+        }
+    }
+
+    fn round_font(&self, font: RoundFont) -> Option<&ImageFont> {
+        match font {
             RoundFont::J17 => self.hatch_fonts.as_ref().map(|f| &f[0]),
             RoundFont::J12 => self.hatch_fonts.as_ref().map(|f| &f[2]),
             RoundFont::C14 => self.message_fonts.as_ref().map(|f| &f[1]),
@@ -750,11 +767,25 @@ impl Fonts {
             RoundFont::J15 => self.hatch_fonts.as_ref().map(|f| &f[1]),
             RoundFont::J10 => self.hatch_fonts.as_ref().map(|f| &f[3]),
             RoundFont::Tiny => self.tiny.as_ref(),
-        };
-        if let Some(f) = f {
-            let img = f.render(key.1.as_bytes());
-            self.round_labels.insert(key, (Arc::new(img), f.ascent()));
+            RoundFont::B8 => self.blambot8.as_ref(),
         }
+    }
+
+    /// The Virtual Tank texts read from the install (`vt_text.rs`).
+    pub fn vt_texts(&self) -> &crate::vt_text::VtTexts {
+        &self.vt_texts
+    }
+
+    /// Does a Virtual Tank name fit the naming edit box's 170 px
+    /// (`FONT_JUNGLEFEVER15OUTLINE`)? True without the font.
+    pub fn vt_name_fits(&self, name: &str) -> bool {
+        self.round_font(RoundFont::J15)
+            .is_none_or(|f| f.width(name.as_bytes()) <= insaniquarium_sim::vt_store::NAME_MAX_PX)
+    }
+
+    /// A label's pen width in `font` (0 without the font).
+    fn round_width(&self, font: RoundFont, text: &str) -> i32 {
+        self.round_font(font).map_or(0, |f| f.width(text.as_bytes()))
     }
 
     /// The ending crawl (`ending_screen.gd`): the blue screen, then each
@@ -1304,6 +1335,8 @@ enum RoundFont {
     J15,
     J10,
     Tiny,
+    /// `FONT_BLAMBOTPRO8` (the store's speech).
+    B8,
 }
 
 /// The ending's visible lines: font, text, centre x, glyph-top y, colour

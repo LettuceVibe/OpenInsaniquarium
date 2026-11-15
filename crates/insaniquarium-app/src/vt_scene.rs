@@ -1,7 +1,7 @@
 //! The Virtual Tank's screens: the tank with its top bar and food strip,
 //! Fish Setup, Add/Remove Pets and Tank Setup as Deluxe draws them
-//! (`docs/re/screens/virtual-tank-screens.md`), the store (remaster port,
-//! `docs/remaster-port/virtual-tank.md` §5) and the dialogs' texts. A child
+//! (`docs/re/screens/virtual-tank-screens.md`), the Fish Emporium
+//! (`docs/re/screens/virtual-tank-store.md`) and the dialogs' texts. A child
 //! module of `scene`, so it shares the cel helpers and the text caches.
 //!
 //! The layout constants are `vt_layout.rs`'s (also what the app hit-tests
@@ -17,7 +17,7 @@ use insaniquarium_sim::virtual_screen::{
 };
 use insaniquarium_sim::virtual_tank::{Species, VirtualTank, VtFish, purchase_date};
 use insaniquarium_sim::vt_bio;
-use insaniquarium_sim::vt_store::{self, OfferKind, Upgrade};
+use insaniquarium_sim::vt_store::{self, FishOffer, OfferKind, Upgrade};
 
 use crate::vt_text::{VtStr, VtTexts};
 
@@ -25,12 +25,15 @@ use crate::vt_text::{VtStr, VtTexts};
 
 pub use crate::vt_layout::{
     BACKDROP_PICTURE, FEED_CLOSE, FEED_STRIP, FISH_CARD, FISH_HIDE, FISH_HIDE_ALL, FISH_PREVIEW,
-    FISH_RENAME, FISH_RETURN, FISH_SELL, LEFT_ITEMS, LEFT_PRICE_Y, PETS_RETURN, PLATE_LEFT,
-    PLATE_RIGHT, PLATE_TOP, RIGHT_ITEM, SETUP_NEXT, SETUP_PREV, SETUP_RETURN, SETUP_SCREENSAVER,
-    SETUP_SELL, STORE_BACK, TANK_CHOOSER, TOP_X, TOP_Y, bay_at, bay_rect, button_at, buttons,
+    FISH_RENAME, FISH_RETURN, FISH_SELL, PETS_RETURN, SETUP_NEXT, SETUP_PREV, SETUP_RETURN,
+    SETUP_SCREENSAVER, SETUP_SELL, STORE_BACK, TANK_CHOOSER, bay_at, bay_rect, button_at, buttons,
     check_rect, dialog_frame, dialog_title, feed_option_rect, fish_slot_at, fish_slot_centre,
     fish_slot_rect, hits, inside, pet_at, pet_slot_centre, pet_slot_rect, setup_spot_at,
     store_slot_at, store_slot_rect, vt_backdrop_images,
+};
+pub use crate::vt_layout::{
+    MERYL_BLINK, SPEECH_BUBBLE, SPEECH_LINE, SPEECH_W, SPEECH_X, STORE_BUTTONS, STORE_SHELLS, speech_y,
+    store_dialog_title, store_highlight, store_plate, store_price_anchor, store_size_class,
 };
 
 /// A pet's `IMAGE_SCL_*` icon (10 cels across).
@@ -44,8 +47,8 @@ fn edit_line(text: &str) -> String {
 }
 
 /// A dialog's header, body and button labels; the panel and its buttons
-/// are [`dialog_frame`]'s. The store's texts are `vt_store`'s; every other
-/// dialog's are the exe's (`texts`).
+/// are [`dialog_frame`]'s. Every text is the exe's (`texts`): the store's
+/// by their addresses (`vt_store::text`, `virtual-tank-store.md` "Buying").
 pub fn dialog_text(
     d: &VtDialog,
     v: &VirtualScreen,
@@ -54,6 +57,8 @@ pub fn dialog_text(
 ) -> (String, String, Vec<String>) {
     let offer = |s: usize| v.stock.as_ref().and_then(|st| st.slots.get(s));
     let t = |s: VtStr| texts.get(s).to_string();
+    let store_title =
+        |d: &VtDialog| store_dialog_title(d).map_or_else(|| dialog_title(d).to_string(), |a| texts.at(a).to_string());
     let (title, body) = match d {
         // `VirtualDialog` (0x27): the intro and the three rows (their icons
         // and captions' pixel offsets weren't decoded).
@@ -68,22 +73,35 @@ pub fn dialog_text(
             .map(|s| texts.get(s))
             .join("\n\n"),
         ),
-        VtDialog::NotEnoughShells(s) => (
-            dialog_title(d).into(),
-            offer(*s).map(vt_store::not_enough).unwrap_or_default(),
-        ),
+        VtDialog::NotEnoughShells(s) => offer(*s)
+            .map(|o| {
+                let (body, noun) = vt_store::not_enough(o);
+                texts.at(body).replacen("%s", texts.at(noun), 1)
+            })
+            .map(|b| (store_title(d), b))
+            .unwrap_or_default(),
         VtDialog::TankFull => (
-            dialog_title(d).into(),
-            vt_store::tank_full(tank.upgrades.bubbulator).into(),
+            store_title(d),
+            texts.at(vt_store::tank_full(tank.upgrades.bubbulator)).into(),
         ),
-        // The line edit is drawn as a text line with a caret.
+        // The edit box is drawn as a text line with a caret, the money-back
+        // note under it.
         VtDialog::NameFish(_) => (
-            dialog_title(d).into(),
-            format!("{}\n\n{}", vt_store::NAME_PROMPT, edit_line(&v.text)),
+            store_title(d),
+            format!(
+                "{}\n\n{}\n\n{}",
+                texts.at(vt_store::text::NAME_PROMPT),
+                edit_line(&v.text),
+                texts.at(vt_store::text::NAME_NOTE)
+            ),
         ),
+        VtDialog::InvalidName(_) => (store_title(d), texts.at(vt_store::text::INVALID_NAME).into()),
         VtDialog::ConfirmBuy(s) => (
-            dialog_title(d).into(),
-            offer(*s).map(vt_store::confirm).unwrap_or_default(),
+            store_title(d),
+            offer(*s)
+                .and_then(vt_store::confirm)
+                .map(|a| texts.at(a).to_string())
+                .unwrap_or_default(),
         ),
         // FishNamingDialog: the prompt and the edit.
         VtDialog::RenameFish(_) => (
@@ -402,8 +420,9 @@ fn overlay(
     match v.view {
         VtView::Tank => tank_overlay(v, tank, shells, cursor, down, fonts, &mut pics, &mut labels),
         VtView::Store => {
-            // vti-store's (unchanged here but for the button call).
-            store_overlay(v, tank, shells, cursor, down, &mut pics, &mut labels);
+            // Behind the store's windows (the item plates fill them).
+            pics.push((Pic::Fill([10, 40, 70], 640, 480), 0, 0, -1.0));
+            store_overlay(v, tank, shells, cursor, down, fonts, &mut pics, &mut labels);
         }
         VtView::Fish => fish_overlay(v, tank, fonts, &mut labels),
         VtView::Pets => pics.push((Pic::Background(Bg::Pets), 0, 0, 5.0)),
@@ -956,7 +975,7 @@ pub(super) fn frame(
     let mut cels = Vec::new();
     match v.view {
         VtView::Tank => tank_cels_vt(v, tank, cursor, down, &mut cels),
-        VtView::Store => store_cels(v, tank, &mut cels),
+        VtView::Store => store_cels(v, tank, fonts, &mut cels),
         VtView::Fish => fish_screen_cels(v, tank, cursor, down, &mut cels),
         VtView::Pets => {
             if let Some(ps) = &v.pet_screen {
@@ -971,110 +990,6 @@ pub(super) fn frame(
     }
 }
 
-
-/// The store's texts and panels (vti-store's).
-fn store_overlay(
-    v: &VirtualScreen,
-    tank: &VirtualTank,
-    shells: i32,
-    cursor: Option<(i32, i32)>,
-    down: bool,
-    pics: &mut Vec<Placed>,
-    labels: &mut Vec<Label>,
-) {
-    // Behind the store's windows (the remaster's `storebg`).
-    pics.push((Pic::Fill([10, 40, 70], 640, 480), 0, 0, -1.0));
-    if let Some(stock) = &v.stock {
-        for (s, o) in stock.slots.iter().enumerate() {
-            let (px, py) = match s {
-                0..=2 => (68, LEFT_PRICE_Y[s]),
-                3..=6 => (TOP_X[s - 3], 155),
-                _ => (547, 433),
-            };
-            if tank.sold(v.day, s) {
-                labels.push(label(
-                    RoundFont::J10,
-                    "SOLD",
-                    (px, py - 5),
-                    H::Centre,
-                    V::Top,
-                    [255; 3],
-                    2.1,
-                ));
-            } else {
-                labels.push(label(
-                    RoundFont::J12,
-                    o.price.to_string(),
-                    (px - 12, py - 5),
-                    H::Left,
-                    V::Top,
-                    [178, 255, 102],
-                    2.1,
-                ));
-            }
-        }
-    }
-    // remaster: (290, 449) left-aligned on the remaster's `storebg`;
-    // centred in the original art's red counter box here.
-    labels.push(label(
-        RoundFont::J12,
-        shells.to_string(),
-        (281, 444),
-        H::Centre,
-        V::Mid,
-        [255, 242, 204],
-        2.1,
-    ));
-    // A refused purchase's reason, rising (`VV _draw_store` 1410).
-    for p in v.popups.iter().filter(|p| p.age < POPUP_TICKS) {
-        if let Some(r) = p.reason {
-            let rise = p.age * 30 * 28 / 1000;
-            labels.push(label(
-                RoundFont::J12,
-                r.to_string(),
-                (p.x, p.y - 12 - rise),
-                H::Left,
-                V::Top,
-                [255, 240, 120],
-                2.2,
-            ));
-        }
-    }
-    button(
-        STORE_BACK,
-        "IMAGE_MAINBUTTON",
-        "Back",
-        cursor,
-        down,
-        2.0,
-        pics,
-        labels,
-    );
-    // The shopkeeper (`VV _draw_speech` 1439–1463): ContinuumBold12
-    // black, centred on x 493.
-    if let Some(text) = v.speech(tank) {
-        let lines: Vec<&str> = text.split('\n').collect();
-        let n = lines.len();
-        let mut y = if n == 1 { 250 } else { 235 };
-        if n < 3 {
-            y += 10;
-        } else if n > 3 {
-            y -= 5;
-        }
-        for l in lines {
-            labels.push(label(
-                RoundFont::C12,
-                l,
-                (493, y),
-                H::Centre,
-                V::Top,
-                [0, 0, 0],
-                2.6,
-            ));
-            y += 15;
-        }
-    }
-}
 
 // -- Fish art ----------------------------------------------------------------
 
@@ -1577,121 +1492,257 @@ fn setup_cels(v: &VirtualScreen, tank: &VirtualTank, cels: &mut Vec<Cel>) {
     }
 }
 
-/// The store (`VV _draw_store` 1365–1413, spec §5.4).
-fn store_cels(v: &VirtualScreen, tank: &VirtualTank, cels: &mut Vec<Cel>) {
-    let Some(stock) = &v.stock else { return };
-    if let Some(s) = v.hover {
-        let (sheet, (x, y)) = match s {
-            0..=2 => ("IMAGE_STORELEFTHILIGHT", PLATE_LEFT[s]),
-            3..=6 => ("IMAGE_STORETOPHILIGHT", PLATE_TOP[s - 3]),
-            _ => ("IMAGE_STORERIGHTHILIGHT", PLATE_RIGHT),
-        };
-        cels.push(Cel::new(sheet, 0, 0, x, y, 0.5).additive());
-    }
-    for (s, o) in stock.slots.iter().enumerate() {
-        let (cx, cy) = match s {
-            0..=2 => LEFT_ITEMS[s],
-            3..=6 => (TOP_X[s - 3], TOP_Y),
-            _ => RIGHT_ITEM,
-        };
-        match &o.kind {
-            OfferKind::Fish(f) => {
-                // The offer as a record, for its colours.
-                let mut r =
-                    VirtualTank::new(1).new_fish(f, 0, 0, &mut sexy_core::rand::MtRand::new(1));
-                r.stage = 1;
-                icon_cels(&r, (cx, cy), 90, 2, 1.0, 255, cels);
-            }
-            OfferKind::Upgrade(u) => {
-                let (sheet, w, h) = match u {
-                    Upgrade::AlienAttractor => ("IMAGE_AA_STORE", 58, 68),
-                    // Food Upgrade reuses the Bubbulator's art (spec §5.4).
-                    _ => ("IMAGE_BUBBULATOR_STORE", 43, 67),
-                };
-                cels.push(Cel::new(sheet, 0, 0, cx - w / 2, cy - h / 2, 1.0));
-            }
-            OfferKind::Backdrop(id) => {
-                let mut c = Cel::new("IMAGE_STOREBACKDROPS", *id, 0, 484, 335, 1.0);
-                c.size = Some((132, 82));
-                cels.push(c);
-            }
-        }
-        if !tank.sold(v.day, s) {
-            let (px, py) = match s {
-                0..=2 => (68, LEFT_PRICE_Y[s]),
-                3..=6 => (TOP_X[s - 3], 155),
-                _ => (547, 433),
+// -- The Fish Emporium (Deluxe `StoreScreen`) ---------------------------------
+//
+// `docs/re/screens/virtual-tank-store.md` "Layout and drawing" and "Item
+// art": the buttons (plate + item art) under `IMAGE_STORESCREEN`, then the
+// overlay (prices, highlights, Meryl, the speech), then Back and the shell
+// counter on top.
+
+const STORE_PRICE: [u8; 3] = [110, 250, 110];
+const STORE_SOLD: [u8; 3] = [0xcc, 0xcc, 0xcc];
+const STORE_HILIGHT: [u8; 3] = [240, 255, 193];
+const STORE_SHELL_COUNT: [u8; 3] = [250, 155, 150];
+const STORE_BACK_LABEL: [u8; 3] = [255, 240, 0];
+/// The sold text (`0x5a7ca4`, a 4-character UI label).
+const SOLD: &str = "SOLD";
+
+/// Is store button `s` drawn over, down or selected (cel 1, the
+/// highlight)? Down implies over; a modal dialog takes the over.
+fn store_lit(v: &VirtualScreen, s: usize) -> bool {
+    v.store_selected == Some(s) || (v.store_over == Some(s) && v.dialog.is_none())
+}
+
+/// A fish's store icon (fish slot 79): its class's 80-px cel at the
+/// button-local offset of size class `k`, unscaled, swimming with the
+/// button's update counter `c`.
+fn store_fish_cels(o: &FishOffer, k: usize, (bx, by): (i32, i32), c: u32, z: f32, cels: &mut Vec<Cel>) {
+    let at = |t: [(i32, i32); 3]| (bx + t[k].0, by + t[k].1);
+    let col = ((c / 2) % 10) as i32;
+    match o.species {
+        Species::Guppy | Species::Carnivore if o.variant => {
+            let (x, y) = if o.species == Species::Guppy {
+                at([(19, 20), (10, 17), (19, 0)])
+            } else {
+                at([(17, 17), (7, 17), (17, 0)])
             };
-            let mut c = Cel::new("IMAGE_STORESHELL", 0, 0, px - 26, py - 5, 2.1);
-            c.size = Some((17, 16));
-            cels.push(c);
+            // The offer as a record, for its colours.
+            let r = VirtualTank::new(1).new_fish(o, 0, 0, &mut sexy_core::rand::MtRand::new(1));
+            variant_cels(&r, col, x, y, z, false, cels);
         }
-    }
-    cels.push(Cel::new("IMAGE_STORESCREEN", 0, 0, 0, 0, 1.5));
-    if v.speech(tank).is_some() {
-        cels.push(Cel::new("IMAGE_SPEECHBUBBLE", 0, 0, 390, 220, 2.5));
+        Species::Guppy => {
+            let (x, y) = at([(19, 20), (10, 17), (19, 0)]);
+            cels.push(Cel::new("IMAGE_SMALLSWIM", col, 0, x, y, z));
+        }
+        Species::Carnivore => {
+            let (x, y) = at([(17, 17), (7, 17), (17, 0)]);
+            cels.push(Cel::new("IMAGE_SMALLSWIM", col, 4, x, y, z));
+        }
+        Species::Ultravore => {
+            let (x, y) = at([(13, -22), (3, -22), (3, -42)]);
+            let mut cel = Cel::new("IMAGE_ULTRA", col, 0, x, y, z);
+            if o.sid == 4 {
+                cel = cel.tint(rgb(0xffaaff));
+            }
+            cels.push(cel);
+        }
+        Species::Beetlemuncher => {
+            let (x, y) = at([(23, 20), (15, 17), (20, 0)]);
+            cels.push(Cel::new("IMAGE_GEKKO", col, 0, x, y, z));
+        }
+        Species::Starcatcher => {
+            let (x, y) = at([(20, 17), (5, 17), (15, -5)]);
+            cels.push(Cel::new("IMAGE_STARCATCHER", col, 0, x, y, z));
+        }
+        Species::Guppycruncher => {
+            let (x, y) = at([(19, 17), (5, 13), (15, -5)]);
+            cels.push(Cel::new("IMAGE_GRUBBER", col, 0, x, y, z));
+        }
+        Species::Breeder => {
+            let (x, y) = at([(18, 20), (7, 20), (15, 0)]);
+            cels.push(Cel::new("IMAGE_BREEDER", col, 0, x, y, z));
+        }
+        Species::SylvesterFish => {
+            // Store fish are stage 0: the 160-px SYLV.
+            let (x, y) = at([(-20, 0), (-25, 0), (-20, -10)]);
+            cels.push(Cel::new("IMAGE_SYLV", col, 0, x, y, z));
+        }
+        Species::BallFish => {
+            let (x, y) = at([(35, 35), (20, 30), (30, 10)]);
+            cels.push(Cel::new("IMAGE_BALLS", ((c / 4) % 10) as i32, 0, x, y, z));
+        }
+        Species::BiFish => {
+            // The counter wraps at 20: form 0 swims c/2, form 1 ping-pongs.
+            let c = (c % 20) as i32;
+            let (col, row, right) = if o.draw_form == 0 {
+                (c / 2, 5, (15, 5))
+            } else {
+                ((c - 10).abs().min(9), 2, (15, 0))
+            };
+            let (x, y) = at([(15, 20), (5, 15), right]);
+            cels.push(Cel::new("IMAGE_BILATERUS", col, row, x, y, z));
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use insaniquarium_sim::virtual_screen::VtInput;
-
-    #[test]
-    fn layout_menu_box_is_the_bars() {
-        assert_eq!(crate::vt_layout::MENU_BOX, crate::menus::TANK_MENU_BUTTON);
+/// The store's cels: plates and item art (under `IMAGE_STORESCREEN`),
+/// then the overlay's shells, highlights, Meryl and the speech bubble.
+fn store_cels(v: &VirtualScreen, tank: &VirtualTank, fonts: &Fonts, cels: &mut Vec<Cel>) {
+    let Some(stock) = &v.stock else { return };
+    let c = v.store_ticks;
+    for (s, o) in stock.slots.iter().enumerate() {
+        let (bx, by, ..) = STORE_BUTTONS[s];
+        let lit = store_lit(v, s);
+        let sold = v.store_sold(tank, s);
+        let ((px, py), plate) = store_plate(s);
+        cels.push(Cel::new(plate, i32::from(lit), 0, bx + px, by + py, 0.8));
+        if !sold {
+            match &o.kind {
+                OfferKind::Fish(f) => store_fish_cels(f, store_size_class(s), (bx, by), c, 1.0, cels),
+                OfferKind::Upgrade(Upgrade::Bubbulator) => {
+                    cels.push(Cel::new("IMAGE_BUBBULATOR_STORE", 0, 0, bx + 35, by + 23, 1.0));
+                }
+                OfferKind::Upgrade(Upgrade::AlienAttractor) => {
+                    cels.push(Cel::new("IMAGE_AA_STORE", 0, 0, bx + 30, by + 20, 1.0));
+                }
+                OfferKind::Upgrade(Upgrade::FoodUpgrade) => {
+                    let col = ((c / 4) % 10) as i32;
+                    cels.push(Cel::new("IMAGE_FOOD", col, 2, bx + 40, by + 40, 1.0));
+                }
+                OfferKind::Backdrop(id) => {
+                    cels.push(Cel::new("IMAGE_STOREBACKDROPS", *id, 0, bx, by, 1.0));
+                    if lit {
+                        cels.push(
+                            Cel::new("IMAGE_STOREBACKDROPS", *id, 0, bx, by, 1.01)
+                                .tint([50, 50, 50])
+                                .additive(),
+                        );
+                    }
+                }
+            }
+        }
+        // Button slot 44: the shell left of the price, the highlight.
+        if !sold {
+            let (ax, ay) = store_price_anchor(s);
+            let w = fonts.round_width(RoundFont::C12o, &o.price.to_string());
+            let x = ax - w / 2 + 45;
+            cels.push(Cel::new("IMAGE_STORESHELL", 0, 0, bx + x - 20, by + ay + 3, 2.1));
+        }
+        if lit {
+            let ((hx, hy), sheet) = store_highlight(s);
+            cels.push(Cel::new(sheet, 0, 0, bx + hx, by + hy, 2.15).tint(STORE_HILIGHT));
+        }
     }
-
-    /// The Deluxe rects (`virtual-tank-screens.md`): the top bar's six
-    /// buttons, Fish Setup's column-major slots, the pet bubbles 20–23 and
-    /// Tank Setup's checkboxes.
-    #[test]
-    fn deluxe_layout() {
-        let xs: Vec<i32> = (0..6).map(|i| bay_rect(i).0).collect();
-        assert_eq!(xs, [70, 144, 216, 290, 364, 438]);
-        assert_eq!(bay_rect(0), (70, 2, 58, 60));
-        assert_eq!(bay_at(100, 30), Some(VtButton::Store));
-        assert_eq!(bay_at(135, 30), None, "between buttons");
-        assert_eq!(fish_slot_rect(0), (25, 41, 90, 83));
-        assert_eq!(fish_slot_rect(4), (25, 41 + 83 * 4, 90, 83));
-        assert_eq!(fish_slot_rect(5), (119, 41, 90, 83));
-        assert_eq!(fish_slot_rect(10), (425, 41, 90, 83));
-        assert_eq!(fish_slot_rect(19), (519, 41 + 83 * 4, 90, 83));
-        assert_eq!(fish_slot_at(30, 50), Some(0));
-        assert_eq!(pet_slot_rect(20).0, 226);
-        assert_eq!(pet_slot_rect(22).0, 323);
-        assert_eq!(check_rect(0), (340, 140, 46, 45));
-        assert_eq!(check_rect(4), (340, 320, 46, 45));
-        // The food strip's cells: from 300 − n·56/2, 56 apart.
-        assert_eq!(feed_option_rect(2, 0), (244, 67, 50, 50));
-        assert_eq!(feed_option_rect(2, 1), (300, 67, 50, 50));
-        assert_eq!(button_art(VtInput::FishHide), "IMAGE_LEFTBUTTON");
-        assert_eq!(button_art(VtInput::SetupSell), "IMAGE_CENTERBUTTON");
-        assert_eq!(button_art(VtInput::FishReturn), "IMAGE_DIALOGBUTTON");
+    cels.push(Cel::new("IMAGE_STORESCREEN", 0, 0, 0, 0, 1.5));
+    if let Some(cel) = v.blink_cel() {
+        cels.push(Cel::new("IMAGE_MERYLBLINK", cel, 0, MERYL_BLINK.0, MERYL_BLINK.1, 2.3));
     }
+    if v.speech(tank).is_some() {
+        cels.push(Cel::new("IMAGE_SPEECHBUBBLE", 0, 0, SPEECH_BUBBLE.0, SPEECH_BUBBLE.1, 2.5));
+    }
+}
 
-    /// No game text is compiled in: without the exe the dialogs' texts are
-    /// empty or the short fallback labels.
-    #[test]
-    fn dialog_texts_come_from_the_exe() {
-        let mut tank = VirtualTank::new(1);
-        let v = VirtualScreen::new(&mut tank, sexy_core::rand::MtRand::new(1), 20_000);
-        let none = VtTexts::default();
-        let (title, body, labels) = dialog_text(&VtDialog::Welcome, &v, &tank, &none);
-        assert!(title.is_empty());
-        assert!(body.trim().is_empty(), "{body:?}");
-        assert_eq!(labels, [none.get(VtStr::Ok)]);
-        let (_, body, labels) = dialog_text(&VtDialog::SellFish(1), &v, &tank, &none);
-        assert!(body.is_empty());
-        assert_eq!(labels.len(), 2);
-        // With the install, the welcome is the exe's.
-        if let Some(d) = sexy_core::data_dir::test_data_dir() {
-            let texts = VtTexts::load(d.root());
-            let (title, body, _) = dialog_text(&VtDialog::Welcome, &v, &tank, &texts);
-            assert!(!title.is_empty() && body.len() > 100);
-            let (_, body, _) = dialog_text(&VtDialog::SellBackdrop, &v, &tank, &texts);
-            assert!(body.contains("10000"), "{body}");
+/// Greedy word wrap of one line at `w` px.
+fn wrap_px(line: &str, w: i32, width: impl Fn(&str) -> i32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in line.split(' ') {
+        let try_line = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if !cur.is_empty() && width(&try_line) > w {
+            out.push(std::mem::replace(&mut cur, word.to_string()));
+        } else {
+            cur = try_line;
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// The store's text and its Back button: prices (or SOLD), the shell
+/// counter, Back, and Meryl's speech (word-wrapped in its rect).
+#[allow(clippy::too_many_arguments)]
+fn store_overlay(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    shells: i32,
+    cursor: Option<(i32, i32)>,
+    down: bool,
+    fonts: &Fonts,
+    pics: &mut Vec<Placed>,
+    labels: &mut Vec<Label>,
+) {
+    if let Some(stock) = &v.stock {
+        for (s, o) in stock.slots.iter().enumerate() {
+            let (bx, by, ..) = STORE_BUTTONS[s];
+            let (ax, ay) = store_price_anchor(s);
+            // `x = anchor − w/2 + 45` is the left edge: centre at anchor + 45.
+            let (text, colour, cx) = if v.store_sold(tank, s) {
+                (SOLD.to_string(), STORE_SOLD, ax + 40)
+            } else {
+                (o.price.to_string(), STORE_PRICE, ax + 45)
+            };
+            labels.push(label(RoundFont::C12o, text, (bx + cx, by + ay), H::Centre, V::Top, colour, 2.1));
+        }
+    }
+    // The counter: ContinuumBold12, right-justified in its rect.
+    let (sx, sy, sw, _) = STORE_SHELLS;
+    labels.push(label(
+        RoundFont::C12,
+        shells.to_string(),
+        (sx + sw, sy),
+        H::Right,
+        V::Top,
+        STORE_SHELL_COUNT,
+        2.7,
+    ));
+    // Back: a DIALOGBUTTON (up / over / down thirds), JF10 outline label.
+    let (bx, by, bw, bh) = STORE_BACK;
+    let over = v.dialog.is_none() && cursor.is_some_and(|c| inside(STORE_BACK, c));
+    let cel = match (over, down) {
+        (true, true) => 2,
+        (true, false) => 1,
+        _ => 0,
+    };
+    pics.push((
+        Pic::Boxed {
+            image: "IMAGE_DIALOGBUTTON",
+            cel,
+            cels: 3,
+            w: bw,
+            h: bh,
+        },
+        bx,
+        by,
+        2.7,
+    ));
+    labels.push(label(
+        RoundFont::J10,
+        "Back",
+        (bx + bw / 2, by + bh / 2),
+        H::Centre,
+        V::Mid,
+        STORE_BACK_LABEL,
+        2.71,
+    ));
+    // Meryl's speech: FONT_BLAMBOTPRO8, black, centred in (393, y, 200),
+    // 20 px a line.
+    if let Some(t) = v.speech(tank) {
+        let text = fonts.vt_texts.store_text(&t);
+        let nl = text.matches('\n').count();
+        let mut y = speech_y(nl);
+        for l in text.split('\n') {
+            for line in wrap_px(l, SPEECH_W, |s| fonts.round_width(RoundFont::B8, s)) {
+                labels.push(label(
+                    RoundFont::B8,
+                    line,
+                    (SPEECH_X + SPEECH_W / 2, y),
+                    H::Centre,
+                    V::Top,
+                    [0, 0, 0],
+                    2.6,
+                ));
+                y += SPEECH_LINE;
+            }
         }
     }
 }

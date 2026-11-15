@@ -31,9 +31,9 @@ use crate::sound::{Played, Sound};
 use crate::starcatcher::Starcatcher;
 use crate::virtual_tank::{
     AWAY_CLEAR_SECONDS, DropEvent, FEEDS_PER_DAY, GodotRng, HUNGER_UNSET, NAME_MAX, PET_LIMIT,
-    RECONCILE_TICKS, Species, VirtualTank, VtFish, clean_name, max_pellets, shells_of_kind,
+    RECONCILE_TICKS, Species, VirtualTank, VtFish, clean_name, is_name_char, max_pellets, shells_of_kind,
 };
-use crate::vt_store::{self, OfferKind, Stock};
+use crate::vt_store::{self, OfferKind, Stock, StoreText};
 
 /// Feed-bar foods (options 1–7) enter at this y (`VV 309`: `max(top, 120)`),
 /// sink this far a tick (`VM FOOD_FALL`) and are gone once they reach the
@@ -145,9 +145,15 @@ pub enum VtDialog {
     TankFull,
     /// "Confirm Purchase" for a store slot's upgrade or backdrop.
     ConfirmBuy(usize),
-    /// "Name Your Fish" for a store slot's fish (`VV _name_new_fish`): the
-    /// typed name is [`VirtualScreen::text`]; OK buys.
+    /// "Name Your Fish" for a store slot's fish (Deluxe FishNamingDialog):
+    /// the typed name is [`VirtualScreen::text`]; OK with a non-blank name
+    /// buys, a blank one opens [`VtDialog::InvalidName`].
     NameFish(usize),
+    /// Dialog 0xe over the naming dialog: the name was blank. OK goes back
+    /// to the naming dialog it covers (the store's or Fish Setup's
+    /// rename: both are FishNamingDialogs, `virtual-tank-store.md`
+    /// "Buying", Naming OK `0x0054eec0`).
+    InvalidName(Box<VtDialog>),
     /// Fish Setup's sell confirm for a fish id (dialog 0x24).
     SellFish(u32),
     /// Fish Setup's Rename: the modal FishNamingDialog on a fish id; the
@@ -454,7 +460,7 @@ pub struct VirtualScreen {
     pub stock: Option<Stock>,
     pub hover: Option<usize>,
     pub hover_ticks: i32,
-    /// "Thanks for shopping" countdown.
+    /// "Thanks for shopping" countdown (store `+0xba0`).
     pub thanks: i32,
     /// Fish Setup: the fish (record id) on each slot, by purchase time
     /// (`0x518cc0`); `None` = an empty, disabled slot.
@@ -469,6 +475,22 @@ pub struct VirtualScreen {
     /// Fish Setup: the slot icons' swim counter (`+0x12c`, one a widget
     /// update; the cel is `counter / 2 % 10`).
     pub fish_anim: u32,
+    /// The stock day (Deluxe `app+0x748`): fixed for the whole run. The
+    /// game sets it from the app's launch day, `max(real day, last day
+    /// seen)` (`docs/re/screens/virtual-tank-store.md` "Stock day and
+    /// seed"); it defaults to the entry day.
+    pub store_day: i64,
+    /// The specials' preset names (ids 0..=4), read from the install by
+    /// the app; empty without it.
+    pub special_names: [String; 5],
+    /// Meryl's blink timer (store `+0x1cc`, counts down; app stream).
+    pub blink: i32,
+    /// Store updates since it opened: the item buttons' animation counter.
+    pub store_ticks: u32,
+    /// The unsold item button the mouse is in (its MouseEnter/Leave), and
+    /// the selected one (`+0xbc`, a pending purchase).
+    pub store_over: Option<usize>,
+    pub store_selected: Option<usize>,
     /// Ticks shown (all views).
     pub ticks: u32,
     /// The text being typed (the name dialog or a rename), at most
@@ -558,6 +580,12 @@ impl VirtualScreen {
             sell_lock: false,
             info_fade: INFO_FADE,
             fish_anim: 0,
+            store_day: day,
+            special_names: Default::default(),
+            blink: 0,
+            store_ticks: 0,
+            store_over: None,
+            store_selected: None,
             ticks: 0,
             text: String::new(),
             pets_owned: [false; PET_COUNT],
@@ -976,11 +1004,12 @@ impl VirtualScreen {
         setup_help(self.setup_hover)
     }
 
-    /// Text entry into [`Self::text`] (a `LineEdit` with `max_length` 32:
-    /// control characters are ignored).
+    /// Text entry into [`Self::text`] (Deluxe's edit box: at most
+    /// [`NAME_MAX`] printable ASCII characters; the app also stops at
+    /// [`vt_store::NAME_MAX_PX`]).
     fn type_text(&mut self, i: VtInput) {
         match i {
-            VtInput::Char(c) if !c.is_control() && self.text.chars().count() < NAME_MAX => {
+            VtInput::Char(c) if is_name_char(c) && self.text.chars().count() < NAME_MAX => {
                 self.text.push(c);
             }
             VtInput::Backspace => {
@@ -1066,17 +1095,8 @@ impl VirtualScreen {
             // The fish reconcile on their own cadence (every 2048 board
             // ticks, on unpause, at each meal), not at midnight.
             self.day = day;
-            if let Some(s) = &mut self.stock {
-                // The stock changes at midnight even with the store open.
-                *s = Self::stock_for(tank, day);
-            }
+            // The stock day doesn't follow (it is fixed for the run).
             self.dirty = true;
-        }
-        // The thank-you counts down before this tick's inputs, so a purchase
-        // shows it for the full 108 ticks (`VV 755` runs ahead of the next
-        // purchase; remaster: C47, T3551).
-        if self.thanks > 0 {
-            self.thanks -= 1;
         }
         let mut out = VtOut::Stay;
         for &i in inputs {
@@ -1091,7 +1111,7 @@ impl VirtualScreen {
             return out;
         }
         if self.view == VtView::Store {
-            self.hover_ticks += 1;
+            self.store_update();
         }
         match self.view {
             // The screen drives the slot icons' counter and the Sell
@@ -1390,14 +1410,96 @@ impl VirtualScreen {
         }
     }
 
-    fn stock_for(tank: &VirtualTank, day: i64) -> Stock {
-        vt_store::build(
-            day,
+    /// `Generate(0)` on the stock day, with the specials' preset names.
+    fn stock_for(&self, tank: &VirtualTank) -> Stock {
+        let mut s = vt_store::build(
+            self.store_day,
             tank.store_seed,
             &tank.upgrades,
             &tank.owned_backdrops,
             &tank.owned_specials(),
-        )
+        );
+        s.name_specials(&self.special_names);
+        s
+    }
+
+    /// Was store slot `slot` sold on the stock day?
+    pub fn store_sold(&self, tank: &VirtualTank, slot: usize) -> bool {
+        tank.sold(self.store_day, slot)
+    }
+
+    /// `App::ShowStore` + the store ctor (`0x0052b2d0`): Meryl's first
+    /// blink delay is one app-stream draw; then the stock.
+    fn open_store(&mut self, tank: &VirtualTank) {
+        self.view = VtView::Store;
+        self.blink = self.board.rng.next_range(150) as i32 + 100;
+        self.stock = Some(self.stock_for(tank));
+        self.hover = None;
+        self.hover_ticks = 0;
+        self.thanks = 0;
+        self.store_ticks = 0;
+        self.store_over = None;
+        self.store_selected = None;
+    }
+
+    /// The store's Update (slot 22, `0x0051a1b0`), once a tick while it is
+    /// open (dialogs included): Meryl's blink, the hover age, the thanks.
+    fn store_update(&mut self) {
+        self.blink -= 1;
+        if self.blink <= 0 {
+            let r = self.board.rng.next_u31();
+            self.blink = if r.is_multiple_of(7) {
+                self.board.rng.next_range(15) as i32 + 15
+            } else {
+                self.board.rng.next_range(150) as i32 + 100
+            };
+        }
+        self.store_ticks += 1;
+        self.hover_ticks += 1;
+        if self.thanks != 0 {
+            if self.hover.is_some() {
+                self.thanks = 0;
+            } else {
+                self.thanks -= 1;
+            }
+        }
+    }
+
+    /// A mouse move in the store onto slot `p` (sold or not; `None` off
+    /// the slots): the item buttons' MouseEnter/Leave and the store's own
+    /// MouseMove (slot 52, `0x0051a120`). Sold buttons are mouse-invisible,
+    /// so the store itself gets the move over them.
+    fn store_mouse(&mut self, tank: &VirtualTank, p: Option<usize>) {
+        let visible = p.filter(|&s| !self.store_sold(tank, s));
+        if visible != self.store_over {
+            if self.store_over.is_some() {
+                self.hover = None;
+            }
+            if let Some(s) = visible {
+                self.hover = Some(s);
+                self.hover_ticks = 0;
+            }
+            self.store_over = visible;
+        }
+        if visible.is_none() {
+            // Store slot 50: entering the store clears a stuck selection.
+            self.store_selected = None;
+            if self.thanks > 0 {
+                self.thanks = (self.thanks - vt_store::THANKS_MOVE_CUT).max(0);
+                self.hover = None;
+            } else {
+                self.hover = p;
+            }
+        }
+    }
+
+    /// A modal dialog over the store takes the mouse: the button under it
+    /// gets its MouseLeave.
+    fn store_dialog(&mut self, d: VtDialog) {
+        if self.store_over.take().is_some() {
+            self.hover = None;
+        }
+        self.dialog = Some(d);
     }
 
     fn input(&mut self, tank: &mut VirtualTank, shells: &mut i32, i: VtInput) -> VtOut {
@@ -1408,36 +1510,53 @@ impl VirtualScreen {
                 VtInput::DialogOk | VtInput::Enter if naming || i == VtInput::DialogOk => {
                     self.dialog = None;
                     match d {
-                        VtDialog::ConfirmBuy(slot) => self.buy(tank, shells, slot),
+                        VtDialog::ConfirmBuy(slot) => self.buy(tank, shells, slot, None),
                         VtDialog::NameFish(slot) => {
-                            // `VV _name_new_fish`: buy, then a non-blank
-                            // typed name (trimmed) replaces the default.
-                            let before = tank.fish.len();
-                            self.buy(tank, shells, slot);
-                            if tank.fish.len() > before
-                                && let Some(name) = clean_name(&self.text)
-                                && let Some(f) = tank.fish.last_mut()
-                            {
-                                f.name = name;
+                            // Naming OK (`0x0054eec0`): a blank name is
+                            // refused and the naming dialog stays; no
+                            // default names.
+                            match clean_name(&self.text) {
+                                Some(name) => {
+                                    self.buy(tank, shells, slot, Some(name));
+                                    self.text.clear();
+                                }
+                                None => {
+                                    self.dialog = Some(VtDialog::InvalidName(Box::new(d.clone())));
+                                }
                             }
-                            self.text.clear();
                         }
                         VtDialog::SellFish(id) => self.sell_fish(tank, shells, id),
                         VtDialog::RenameFish(id) => {
-                            // A non-blank name (trimmed) is kept.
-                            if let Some(name) = clean_name(&self.text)
-                                && let Some(f) = tank.fish_mut(id)
-                            {
-                                f.name = name;
-                                self.dirty = true;
+                            // The same FishNamingDialog and OK as buying
+                            // (`0x0054eec0`): a non-blank name (trimmed) is
+                            // kept; a blank one is refused (dialog 0xe).
+                            match clean_name(&self.text) {
+                                Some(name) => {
+                                    if let Some(f) = tank.fish_mut(id) {
+                                        f.name = name;
+                                        self.dirty = true;
+                                    }
+                                    self.text.clear();
+                                }
+                                None => {
+                                    self.dialog = Some(VtDialog::InvalidName(Box::new(d.clone())));
+                                }
                             }
-                            self.text.clear();
                         }
+                        VtDialog::InvalidName(back) => self.dialog = Some(*back),
                         VtDialog::SellBackdrop => self.sell_backdrop(tank, shells),
                         _ => {}
                     }
                 }
+                VtInput::DialogCancel if matches!(d, VtDialog::InvalidName(_)) => {
+                    // A one-button dialog: Escape acts as its OK.
+                    if let VtDialog::InvalidName(back) = d {
+                        self.dialog = Some(*back);
+                    }
+                }
                 VtInput::DialogCancel => {
+                    // The store button stays selected (store slot 50
+                    // clears it).
                     self.dialog = None;
                     self.text.clear();
                     if matches!(d, VtDialog::SellFish(_)) {
@@ -1457,11 +1576,11 @@ impl VirtualScreen {
                 self.sound(Sound::ButtonClick);
                 match b {
                     VtButton::Store => {
-                        self.view = VtView::Store;
-                        self.stock = Some(Self::stock_for(tank, self.day));
-                        self.hover = None;
-                        self.hover_ticks = 0;
-                        self.thanks = 0;
+                        // The store ctor: stop all, then song (2, 0)
+                        // (`virtual-tank-store.md` "Layout and drawing").
+                        self.feed_bar = false;
+                        self.music = Some(VtMusic::Menu);
+                        self.open_store(tank);
                     }
                     VtButton::Fish => self.open_fish(tank),
                     VtButton::Feed => self.feed_press(tank),
@@ -1492,16 +1611,18 @@ impl VirtualScreen {
                 }
             }
             (VtView::Tank, VtInput::FeedClose) => self.feed_bar = false,
-            (VtView::Store, VtInput::StoreHover(h)) => {
-                if h != self.hover {
-                    self.hover = h;
-                    self.hover_ticks = 0;
-                }
-            }
+            (VtView::Store, VtInput::StoreHover(h)) => self.store_mouse(tank, h),
             (VtView::Store, VtInput::StoreBuy(slot)) => self.try_buy(tank, shells, slot),
             (VtView::Store, VtInput::StoreBack) => {
+                // Back (`0x63`): the button click, then the tank again (the
+                // game saves and plays the tank music).
+                self.sound(Sound::ButtonClick);
                 self.view = VtView::Tank;
+                self.music = Some(VtMusic::Board);
                 self.stock = None;
+                self.store_over = None;
+                self.store_selected = None;
+                self.dirty = true;
             }
             (VtView::Fish | VtView::Pets | VtView::Setup, VtInput::ButtonDown) => {
                 self.sound(Sound::ButtonClick);
@@ -1817,83 +1938,82 @@ impl VirtualScreen {
         self.board.vt_play_drop();
     }
 
-    /// A store slot clicked (`VV _buy`): sold → nothing; too poor → buzzer
-    /// and "Not Enough Shells"; a fish into a full tank → buzzer and
-    /// "Fishtank is Full"; else "Confirm Purchase".
+    /// A store slot clicked (ButtonDepress, `0x0052bf90`): sold slots are
+    /// mouse-invisible (nothing); the button click; too poor → "not
+    /// enough shells" (`price == shells` is enough); else the button is
+    /// selected and a fish needs a free tank slot ("tank full") and a name,
+    /// anything else a confirmation. No other sound plays.
     fn try_buy(&mut self, tank: &VirtualTank, shells: &i32, slot: usize) {
-        let Some(offer) = self.stock.as_ref().and_then(|s| s.slots.get(slot)) else {
-            return;
-        };
-        if tank.sold(self.day, slot) {
-            return;
-        }
-        if *shells < offer.price {
-            self.sound(Sound::Buzzer);
-            self.dialog = Some(VtDialog::NotEnoughShells(slot));
-        } else if matches!(offer.kind, OfferKind::Fish(_)) && tank.fish.len() >= tank.capacity() {
-            self.sound(Sound::Buzzer);
-            self.dialog = Some(VtDialog::TankFull);
-        } else if matches!(offer.kind, OfferKind::Fish(_)) {
-            self.text.clear();
-            self.dialog = Some(VtDialog::NameFish(slot));
-        } else {
-            self.dialog = Some(VtDialog::ConfirmBuy(slot));
-        }
-    }
-
-    fn buy(&mut self, tank: &mut VirtualTank, shells: &mut i32, slot: usize) {
         let Some(offer) = self.stock.as_ref().and_then(|s| s.slots.get(slot)).cloned() else {
             return;
         };
-        self.finish_buy(tank, shells, &offer, Some(slot));
-    }
-
-    /// Buy `offer` (`VV _finish_buy`): bought → the slot (if any) sold,
-    /// BUY and the thanks line; refused → buzzer and the model's reason
-    /// floating at (220, 300), no dialog.
-    pub fn finish_buy(
-        &mut self,
-        tank: &mut VirtualTank,
-        shells: &mut i32,
-        offer: &vt_store::Offer,
-        slot: Option<usize>,
-    ) {
-        match tank.buy_at(offer, shells, self.day, self.now, &mut self.board.global_rng) {
-            Ok(id) => {
-                if let Some(slot) = slot {
-                    tank.mark_sold(self.day, slot);
-                }
-                if let Some(f) = id.and_then(|id| tank.fish(id)).cloned() {
-                    self.spawn(&f);
-                }
-                self.sound(Sound::Buy);
-                self.thanks = vt_store::THANKS_TICKS;
-                self.dirty = true;
+        if self.store_sold(tank, slot) {
+            return;
+        }
+        self.sound(Sound::ButtonClick);
+        if offer.price > *shells {
+            self.store_dialog(VtDialog::NotEnoughShells(slot));
+            return;
+        }
+        self.store_selected = Some(slot);
+        match &offer.kind {
+            OfferKind::Fish(_) if tank.fish.len() >= tank.capacity() => {
+                self.store_dialog(VtDialog::TankFull);
             }
-            Err(e) => {
-                self.sound(Sound::Buzzer);
-                self.popups.push(Popup {
-                    x: 220,
-                    y: 300,
-                    shells: 0,
-                    age: 0,
-                    reason: Some(e.reason()),
-                });
+            OfferKind::Fish(f) => {
+                // The edit box starts with the fish's name: a special's
+                // preset, else empty.
+                self.text = f.name.chars().take(NAME_MAX).collect();
+                self.store_dialog(VtDialog::NameFish(slot));
             }
+            _ => self.store_dialog(VtDialog::ConfirmBuy(slot)),
         }
     }
 
-    /// The shopkeeper's current line, if she's speaking.
-    pub fn speech(&self, tank: &VirtualTank) -> Option<String> {
-        if self.thanks > 0 {
-            return Some(vt_store::THANKS.into());
+    /// `Buy()` (`0x0052bd70`): the thank-you, the slot sold, the shells
+    /// paid; a fish gets its name (and the naming eggs), its purchase
+    /// time and goes in the tank. No sound.
+    fn buy(&mut self, tank: &mut VirtualTank, shells: &mut i32, slot: usize, name: Option<String>) {
+        self.thanks = vt_store::THANKS_TICKS;
+        let Some(mut offer) = self.stock.as_ref().and_then(|s| s.slots.get(slot)).cloned() else {
+            return;
+        };
+        if let (OfferKind::Fish(f), Some(n)) = (&mut offer.kind, &name) {
+            f.name = n.clone();
+            let has_5 = tank.fish.iter().any(|x| x.sid == 5);
+            vt_store::apply_name_egg(f, n, has_5);
+        }
+        // The record's ctor and birth init (purchase time, money-back
+        // flag) are the tank's, on the global stream.
+        let Ok(id) = tank.buy_at(&offer, shells, self.day, self.now, &mut self.board.global_rng)
+        else {
+            return;
+        };
+        tank.mark_sold(self.store_day, slot);
+        if let Some(f) = id.and_then(|id| tank.fish(id)).cloned() {
+            self.spawn(&f);
+        }
+        self.dirty = true;
+    }
+
+    /// What Meryl says, if she's speaking (overlay draw, `0x0052bb50`):
+    /// the thank-you while it runs, else the hovered slot's line once the
+    /// hover is more than [`vt_store::HOVER_TICKS`] old.
+    pub fn speech(&self, tank: &VirtualTank) -> Option<StoreText> {
+        if self.thanks != 0 {
+            return Some(StoreText::At(vt_store::text::THANKS));
         }
         let slot = self.hover?;
-        if self.hover_ticks < vt_store::HOVER_TICKS {
+        if self.hover_ticks <= vt_store::HOVER_TICKS {
             return None;
         }
         let o = self.stock.as_ref()?.slots.get(slot)?;
-        Some(vt_store::speech(o, tank.sold(self.day, slot)))
+        Some(vt_store::speech(o, self.store_sold(tank, slot)))
+    }
+
+    /// Meryl's blink cel now, if one shows.
+    pub fn blink_cel(&self) -> Option<i32> {
+        vt_store::blink_cel(self.blink)
     }
 }
 
@@ -2212,31 +2332,47 @@ mod tests {
         let mut t = VirtualTank::new(77);
         let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
         s.dialog = None;
+        s.now = 1_000_000;
         let mut shells = 20;
         s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
         assert_eq!(s.view, VtView::Store);
-        // 20 shells can't buy a 25-shell guppy.
+        // 20 shells can't buy a 25-shell guppy: the dialog, no buzzer.
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
         assert_eq!(s.dialog, Some(VtDialog::NotEnoughShells(0)));
-        assert!(s.board.sounds.iter().any(|p| p.sound == Sound::Buzzer));
+        let sounds: Vec<Sound> = s.board.sounds.iter().map(|p| p.sound).collect();
+        assert_eq!(sounds, [Sound::ButtonClick], "only the button click");
         s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
-        shells = 125;
+        // Exactly the price is enough.
+        shells = 25;
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
         assert_eq!(s.dialog, Some(VtDialog::NameFish(0)));
+        assert_eq!(s.store_selected, Some(0));
+        s.step(&mut t, &mut shells, &typed("Bob"), DAY);
         s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
-        assert_eq!((t.fish.len(), shells), (1, 100));
-        assert!(t.sold(DAY, 0));
-        assert_eq!(s.speech(&t).as_deref(), Some(vt_store::THANKS));
-        // A sold slot ignores clicks until tomorrow.
+        assert!(s.board.sounds.is_empty(), "buying is silent");
+        assert_eq!((t.fish.len(), shells), (1, 0));
+        assert_eq!(t.fish[0].born_time, 1_000_000);
+        assert!(s.store_sold(&t, 0));
+        assert_eq!(s.speech(&t), Some(StoreText::At(vt_store::text::THANKS)));
+        // A sold slot ignores clicks; the stock day doesn't change with
+        // the real day (it's fixed for the run).
+        shells = 1000;
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
         assert!(s.dialog.is_none());
         s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY + 1);
-        assert_eq!(s.dialog, Some(VtDialog::NameFish(0)));
-        s.step(&mut t, &mut shells, &[VtInput::DialogCancel], DAY + 1);
-        // The fish is in the tank on return; selling refunds it.
+        assert!(s.dialog.is_none(), "still the same stock day");
+        // The fish is in the tank on return.
         s.step(&mut t, &mut shells, &[VtInput::StoreBack], DAY + 1);
         let id = t.fish[0].id;
         assert!(s.body(id).is_some());
+        // A new run on a later day has a fresh stock.
+        let mut s2 = VirtualScreen::new_at(&mut t, MtRand::new(5), DAY + 1, 1_000_000 + 60);
+        s2.dialog = None;
+        s2.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY + 1);
+        s2.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY + 1);
+        assert_eq!(s2.dialog, Some(VtDialog::NameFish(0)));
+        // Selling within a day refunds the full price.
+        s.now = 1_000_000 + 3600;
         s.step(
             &mut t,
             &mut shells,
@@ -2261,16 +2397,146 @@ mod tests {
         assert_eq!((t.fish.len(), shells), (0, before + value));
         assert!(!s.board.sounds.iter().any(|p| p.sound == Sound::Buy));
         assert_eq!(s.fish_slots[0], None);
+        assert_eq!((value, shells), (25, 1025), "a full refund within a day");
         assert!(s.body(id).is_none());
-        assert_eq!(
-            s.step(
-                &mut t,
-                &mut shells,
-                &[VtInput::FishReturn, VtInput::Bar(VtButton::Back)],
-                DAY + 1
-            ),
-            VtOut::Leave
-        );
+    }
+
+    /// The stock is built on the fixed stock day, not the entry day.
+    #[test]
+    fn stock_uses_the_store_day() {
+        let mut t = VirtualTank::new(4242);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
+        s.dialog = None;
+        s.store_day = DAY + 40;
+        let mut shells = 0;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+        let want = vt_store::build(DAY + 40, 4242, &t.upgrades, &[0], &[]);
+        assert_eq!(s.stock.as_ref().unwrap().slots, want.slots);
+    }
+
+    /// Meryl blinks on app-stream draws: one when the store opens, then a
+    /// new delay (`r%7 == 0` → 15..29, else 100..249) when it runs out.
+    #[test]
+    fn meryl_blinks_on_the_app_stream() {
+        let mut t = VirtualTank::new(1);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
+        s.dialog = None;
+        let mut shells = 0;
+        let mut rng = s.board.rng.clone();
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+        let first = rng.next_range(150) as i32 + 100;
+        assert_eq!(s.blink, first - 1, "drawn on open, one update since");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..first - 1 {
+            seen.insert(s.blink_cel());
+            s.step(&mut t, &mut shells, &[], DAY);
+        }
+        let r = rng.next_u31();
+        let next = if r.is_multiple_of(7) {
+            rng.next_range(15) as i32 + 15
+        } else {
+            rng.next_range(150) as i32 + 100
+        };
+        assert_eq!(s.blink, next);
+        assert_eq!(s.board.rng, rng);
+        assert!(seen.contains(&Some(2)) && seen.contains(&None));
+    }
+
+    /// The hover rule (> 15 ticks after entering a button) and the
+    /// thank-you: a hover cancels it, moves off the buttons cut it by 3.
+    #[test]
+    fn speech_hover_and_thanks() {
+        let mut t = VirtualTank::new(1);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
+        s.dialog = None;
+        let mut shells = 100_000;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::StoreHover(Some(1))], DAY);
+        for _ in 0..14 {
+            s.step(&mut t, &mut shells, &[], DAY);
+        }
+        assert_eq!(s.hover_ticks, 15);
+        assert_eq!(s.speech(&t), None, "not yet at 15");
+        s.step(&mut t, &mut shells, &[], DAY);
+        assert_eq!(s.speech(&t), Some(StoreText::At(vt_store::text::OSCAR)));
+        // Buy slot 0 (a confirm-free fish: name it).
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
+        assert_eq!(s.hover, None, "the dialog takes the mouse");
+        let mut k = typed("Al");
+        k.push(VtInput::Enter);
+        s.step(&mut t, &mut shells, &k, DAY);
+        assert_eq!(s.thanks, vt_store::THANKS_TICKS - 1);
+        // Moving over the background cuts it by 3 (and leaves no hover).
+        s.step(&mut t, &mut shells, &[VtInput::StoreHover(None)], DAY);
+        assert_eq!(s.thanks, vt_store::THANKS_TICKS - 1 - 3 - 1);
+        assert_eq!(s.store_selected, None, "entering the store unselects");
+        // Entering a button cancels it on the next update.
+        s.step(&mut t, &mut shells, &[VtInput::StoreHover(Some(3))], DAY);
+        assert_eq!(s.thanks, 0);
+        assert_eq!(s.hover_ticks, 1);
+        // Over a sold slot the store itself takes the move: the hover is
+        // that slot, its age not reset.
+        for _ in 0..20 {
+            s.step(&mut t, &mut shells, &[], DAY);
+        }
+        s.step(&mut t, &mut shells, &[VtInput::StoreHover(Some(0))], DAY);
+        assert_eq!(s.hover, Some(0));
+        assert_eq!(s.speech(&t), Some(StoreText::At(vt_store::text::SOLD_OUT)));
+    }
+
+    /// Naming: blank names are refused with the error dialog (no default
+    /// names); a special's preset name prefills the box; 12 printable
+    /// characters at most.
+    #[test]
+    fn naming_rules() {
+        let mut t = VirtualTank::new(12_345);
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
+        s.dialog = None;
+        let mut shells = 1000;
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
+        s.step(&mut t, &mut shells, &typed("   "), DAY);
+        s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
+        assert_eq!(s.dialog, Some(VtDialog::InvalidName(Box::new(VtDialog::NameFish(0)))));
+        assert!(t.fish.is_empty());
+        s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
+        assert_eq!(s.dialog, Some(VtDialog::NameFish(0)), "back to naming");
+        let mut keys = vec![VtInput::Backspace; 3];
+        keys.extend(typed("\tx\u{e9}"));
+        keys.extend(typed(&"y".repeat(20)));
+        keys.push(VtInput::Enter);
+        s.step(&mut t, &mut shells, &keys, DAY);
+        assert_eq!(t.fish[0].name, format!("x{}", "y".repeat(11)));
+        assert_eq!(shells, 975);
+        // Cancel keeps the button selected and buys nothing.
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(1)], DAY);
+        assert!(s.text.is_empty(), "a random fish has no name");
+        s.step(&mut t, &mut shells, &[VtInput::DialogCancel], DAY);
+        assert_eq!((t.fish.len(), s.store_selected), (1, Some(1)));
+        // A special's name prefills the box.
+        let all = crate::virtual_tank::Upgrades {
+            bubbulator: true,
+            alien_attractor: true,
+            food_upgrade: true,
+        };
+        t.upgrades = all;
+        s.special_names[2] = "Preset".into();
+        s.step(&mut t, &mut shells, &[VtInput::StoreBack], DAY);
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
+        shells = 50_000;
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(2)], DAY);
+        assert_eq!(s.text, "Preset");
+        s.step(&mut t, &mut shells, &[VtInput::Enter], DAY);
+        let f = t.fish.last().unwrap();
+        assert_eq!((f.sid, f.name.as_str()), (2, "Preset"));
+        // Backdrops (and upgrades) confirm; buying one selects it.
+        shells = 50_000;
+        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(7)], DAY);
+        assert_eq!(s.dialog, Some(VtDialog::ConfirmBuy(7)));
+        s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
+        assert_eq!(shells, 35_000);
+        assert_eq!(t.owned_backdrops.len(), 2);
+        assert_eq!(t.selected_backdrop, t.owned_backdrops[1]);
     }
 
     #[test]
@@ -2327,70 +2593,17 @@ mod tests {
         s.chars().map(VtInput::Char).collect()
     }
 
-    /// T3551/T3561–T3564: buying a fish asks for its name; OK buys and a
-    /// non-blank typed name, trimmed, replaces the default.
-    #[test]
-    fn naming_a_fish_when_buying_it() {
-        for (input, want) in [
-            ("Bubbles", "Bubbles"),
-            ("  Finn  ", "Finn"),
-            ("", "Guppy"),
-            ("   ", "Guppy"),
-        ] {
-            let mut t = VirtualTank::new(12_345);
-            let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
-            s.dialog = None;
-            let mut shells = 1000;
-            s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
-            s.step(&mut t, &mut shells, &[VtInput::StoreBuy(0)], DAY);
-            assert_eq!(s.dialog, Some(VtDialog::NameFish(0)));
-            // Keys typed while the dialog is up go into the name; the tank
-            // and other inputs wait.
-            s.step(&mut t, &mut shells, &typed(input), DAY);
-            assert_eq!(s.text, input);
-            s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
-            assert_eq!((t.fish.len(), shells), (1, 975));
-            assert_eq!(t.fish[0].name, want);
-            assert!(t.sold(DAY, 0));
-            assert!(s.thanks > 0, "thanks for shopping");
-        }
-        // Enter is OK; Backspace edits; Cancel buys nothing; 32 at most.
-        let mut t = VirtualTank::new(12_345);
-        let mut s = VirtualScreen::new(&mut t, MtRand::new(5), DAY);
-        s.dialog = None;
-        let mut shells = 1000;
-        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Store)], DAY);
-        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(1)], DAY);
-        s.step(&mut t, &mut shells, &[VtInput::DialogCancel], DAY);
-        assert_eq!((t.fish.len(), shells), (0, 1000));
-        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(1)], DAY);
-        assert!(s.text.is_empty(), "a new dialog starts empty");
-        let mut keys = typed(&"x".repeat(40));
-        keys.push(VtInput::Backspace);
-        keys.extend(typed("yz"));
-        keys.push(VtInput::Enter);
-        s.step(&mut t, &mut shells, &keys, DAY);
-        assert_eq!(t.fish[0].name, format!("{}y", "x".repeat(31)), "32 at most");
-        assert_eq!(t.fish[0].species, Species::Carnivore);
-        // Upgrades and backdrops still just confirm.
-        s.step(&mut t, &mut shells, &[VtInput::StoreBuy(2)], DAY);
-        assert!(matches!(
-            s.dialog,
-            Some(VtDialog::ConfirmBuy(2) | VtDialog::NotEnoughShells(2))
-        ));
-    }
-
     /// Rename opens the modal naming dialog on the current name; OK keeps
-    /// a non-blank, trimmed name; Cancel keeps the old one.
+    /// a non-blank, trimmed name of at most 12 printable characters; a
+    /// blank one is refused (dialog 0xe, then the naming dialog again);
+    /// Cancel keeps the old one.
     #[test]
     fn renaming_on_the_fish_screen() {
         for (input, want) in [
             (" Nemo ", "Nemo"),
-            ("   ", "Guppy"),
-            (
-                "A name that is exactly 32 chars!",
-                "A name that is exactly 32 chars!",
-            ),
+            // Deluxe's edit box: 12 printable characters at most.
+            ("A name that is too long", "A name that"),
+            ("Tab\there", "Tabhere"),
         ] {
             let mut t = VirtualTank::new(1);
             let id = buy(&mut t, Species::Guppy);
@@ -2422,6 +2635,20 @@ mod tests {
         keys.push(VtInput::DialogCancel);
         s.step(&mut t, &mut shells, &keys, DAY);
         assert_eq!(t.fish[0].name, "Guppy", "Cancel keeps the name");
+        // A blank name is refused; OK on the refusal goes back to renaming.
+        let id = t.fish[0].id;
+        let mut keys = vec![VtInput::FishRename];
+        keys.extend(vec![VtInput::Backspace; 5]);
+        keys.extend(typed("   "));
+        keys.push(VtInput::Enter);
+        s.step(&mut t, &mut shells, &keys, DAY);
+        assert_eq!(
+            s.dialog,
+            Some(VtDialog::InvalidName(Box::new(VtDialog::RenameFish(id))))
+        );
+        assert_eq!(t.fish[0].name, "Guppy");
+        s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
+        assert_eq!(s.dialog, Some(VtDialog::RenameFish(id)));
         // The name survives the save.
         t.fish[0].name = "Nemo".into();
         assert_eq!(VirtualTank::from_text(&t.to_text(), 0).fish[0].name, "Nemo");
@@ -2597,7 +2824,8 @@ mod tests {
             seen.push(t.selected_backdrop);
         }
         assert_eq!(seen, [2, 0, 4, 2]);
-        // Sell asks first; yes pays 10000 and shows the next owned one.
+        // Sell asks first; yes pays 10000 and shows the next owned one
+        // going forward, with wrap (Deluxe `0x00519470`).
         s.step(&mut t, &mut shells, &[VtInput::SetupSell], DAY);
         assert_eq!(s.dialog, Some(VtDialog::SellBackdrop));
         s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);

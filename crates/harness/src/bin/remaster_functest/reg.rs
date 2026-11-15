@@ -7,6 +7,17 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+/// The store specials' preset names (Deluxe's, from the install's exe at
+/// runtime; empty without one).
+pub fn deluxe_special_names() -> &'static [String; 5] {
+    static NAMES: std::sync::OnceLock<[String; 5]> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        sexy_core::data_dir::DataDir::resolve(None)
+            .map(|d| crate::vt_text::VtTexts::load(d.root()).special_names())
+            .unwrap_or_default()
+    })
+}
+
 /// Why a test has no Rust counterpart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)]
@@ -63,11 +74,21 @@ pub enum Entry {
 #[derive(Default)]
 pub struct Reg {
     pub tests: BTreeMap<u32, Entry>,
+    /// Tests that stopped matching because the Virtual Tank follows Deluxe now: their
+    /// registration is replaced by a skip with this note ([`Reg::vt_deluxe_ahead`]).
+    pub vt_deluxe: BTreeMap<u32, String>,
 }
 
 #[allow(dead_code)]
 impl Reg {
     fn put(&mut self, n: u32, e: Entry) {
+        let e = match self.vt_deluxe.get(&n) {
+            Some(what) => Entry::Skip(
+                Skip::Deviation,
+                format!("VT follows Deluxe (user's choice 2026-11-15): {what}"),
+            ),
+            None => e,
+        };
         assert!(
             self.tests.insert(n, e).is_none(),
             "T{n:04} registered twice"
@@ -93,6 +114,13 @@ impl Reg {
                 .is_some(),
             "T{n:04} was not registered"
         );
+    }
+    /// Mark tests `a..=b` as differing because the Virtual Tank follows Deluxe; call
+    /// before they are registered.
+    pub fn vt_deluxe_ahead(&mut self, a: u32, b: u32, what: &str) {
+        for n in a..=b {
+            self.vt_deluxe.insert(n, what.to_string());
+        }
     }
     /// Skip every test in `a..=b` with the same reason.
     pub fn skip_range(&mut self, a: u32, b: u32, why: Skip, note: &str) {

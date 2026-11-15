@@ -8,7 +8,7 @@ use crate::reg::{Reg, Skip};
 use insaniquarium_sim::virtual_screen::{VtButton, VtDialog, VtInput, VtView};
 use insaniquarium_sim::virtual_tank::NAME_MAX;
 use insaniquarium_sim::virtual_tank::VirtualTank;
-use insaniquarium_sim::vt_store::{self, Offer, OfferKind, Upgrade};
+use insaniquarium_sim::vt_store::{self, OfferKind};
 use serde_json::{Value, json};
 
 fn fresh() -> VirtualTank {
@@ -47,6 +47,11 @@ fn purchase_named(g: &mut Rig, i: usize, typed: &str) -> Value {
     let (title, text) = g.dlg_info();
     let mut out = json!({"offer": brief(&o), "dialog": title, "text": text, "buttons": g.dlg_frame()["buttons"]});
     if matches!(g.s.dialog, Some(VtDialog::NameFish(_))) {
+        let typed = match typed {
+            AUTO_NAME if g.s.text.is_empty() => "Finn",
+            AUTO_NAME => "",
+            t => t,
+        };
         let keys: Vec<VtInput> = typed.chars().map(VtInput::Char).collect();
         g.step(&keys);
     }
@@ -69,15 +74,20 @@ fn purchase_named(g: &mut Rig, i: usize, typed: &str) -> Value {
     out["dialogs_left"] = json!(g.dialogs());
     out["slot_buttons_left"] = json!(
         (0..vt_store::SLOTS)
-            .filter(|&k| !g.t.sold(g.s.day, k))
+            .filter(|&k| !g.s.store_sold(&g.t, k))
             .count()
     );
     out
 }
 
+/// Buys slot `i` the way a Deluxe player must: a fish whose edit box starts empty
+/// (no special's preset) gets a typed name, since Deluxe refuses a blank one.
 fn purchase(g: &mut Rig, i: usize) -> Value {
-    purchase_named(g, i, "")
+    purchase_named(g, i, AUTO_NAME)
 }
+
+/// `purchase_named`'s typed text meaning "type a name only if the box is empty".
+const AUTO_NAME: &str = "\0auto";
 
 /// The shopkeeper's line after hovering slot `slot` past the speech delay.
 fn hover_test(r: &mut Reg, n: u32, slot: usize, owned: bool) {
@@ -86,11 +96,42 @@ fn hover_test(r: &mut Reg, n: u32, slot: usize, owned: bool) {
         open_store(&mut g);
         g.step(&[VtInput::StoreHover(Some(slot))]);
         g.ticks(vt_store::HOVER_TICKS as usize + 1);
-        json!({"hover": g.s.hover, "offer": brief(&g.offer(slot)), "speech": g.s.speech(&g.t)})
+        json!({"hover": g.s.hover, "offer": brief(&g.offer(slot)), "speech": g.s.speech(&g.t).map(|t| format!("{t:?}"))})
     });
 }
 
 pub fn register(r: &mut Reg) {
+    r.vt_deluxe_ahead(3549, 3549, "the store's Back button is Deluxe's (6,440 113x33)");
+    let texts = "the store's dialog titles and texts are Deluxe's exe strings (read by address \
+                 at runtime), the purchase button reads BUY, the thanks timer runs in 28 ms ticks (2.996 s left after the buy), and \
+                 Deluxe has no default fish name (a name is typed)";
+    for n in 3551..=3560 {
+        r.vt_deluxe_ahead(n, n, texts);
+    }
+    r.vt_deluxe_ahead(
+        3563,
+        3564,
+        "Deluxe refuses a blank fish name (the error dialog; nothing is bought)",
+    );
+    r.vt_deluxe_ahead(
+        3566,
+        3572,
+        "the store's dialog titles and texts are Deluxe's exe strings (read by address at \
+         runtime); Deluxe's confirm panel is 350 wide with a BUY button, and Deluxe refuses \
+         the untyped (blank) name T3571 submits",
+    );
+    r.vt_deluxe_ahead(
+        3573,
+        3573,
+        "the stock day is fixed for the whole launch, so a new real day mid-session keeps \
+         the day's sold slots",
+    );
+    r.vt_deluxe_ahead(
+        3587,
+        3587,
+        "the shopkeeper's lines are Deluxe's exe strings (read by address at runtime) and \
+         the thanks timer runs in 28 ms ticks (2.996 s left after the buy)",
+    );
     r.run(3549, || {
         let mut g = Rig::open(fresh());
         open_store(&mut g);
@@ -202,26 +243,12 @@ pub fn register(r: &mut Reg) {
         out["sold_day_after"] = json!(g.t.sold_day);
         out
     });
-    // Already owned, through the screen: the Bubbulator offer confirmed after buying it.
-    r.run(3574, || {
-        let mut g = Rig::open(fresh());
-        g.shells = 30_000;
-        open_store(&mut g);
-        g.t.upgrades.bubbulator = true;
-        // `_finish_buy` straight on three offers the model refuses.
-        for o in [
-            Offer { kind: OfferKind::Upgrade(Upgrade::Bubbulator), price: 20_000 },
-            Offer { kind: OfferKind::Backdrop(0), price: 15_000 },
-            Offer { kind: OfferKind::Upgrade(Upgrade::AlienAttractor), price: 50_000 },
-        ] {
-            g.s.finish_buy(&mut g.t, &mut g.shells, &o, None);
-        }
-        let msgs: Vec<Value> = g.s.popups.iter().map(|p| {
-            let text = p.reason.map_or_else(|| format!("+{}", p.shells), str::to_string);
-            json!([text, f64::from(p.x), f64::from(p.y)])
-        }).collect();
-        json!({"shells": g.shells, "thanks": f64::from(g.s.thanks) * TICK_S, "sold": g.t.sold_slots, "msgs": msgs})
-    });
+    r.skip(
+        3574,
+        Skip::Deviation,
+        "VT follows Deluxe (user's choice 2026-11-15): Deluxe has no refused-purchase path or \
+         floating reasons (the remaster's _finish_buy); the store checks before it buys",
+    );
     r.skip(3575, Skip::AppLevel, "store slot hit boxes are app layout");
     for i in 0..8 {
         hover_test(r, 3576 + i as u32, i, false);
@@ -240,6 +267,6 @@ pub fn register(r: &mut Reg) {
         g.s.thanks = 0;
         g.step(&[VtInput::StoreHover(Some(3))]);
         g.ticks(vt_store::HOVER_TICKS as usize + 1);
-        json!({"thanks_seconds": thanks, "thanks_text": vt_store::THANKS, "sold_slot_speech": g.s.speech(&g.t)})
+        json!({"thanks_seconds": thanks, "thanks_text": format!("@{:#x}", vt_store::text::THANKS), "sold_slot_speech": g.s.speech(&g.t).map(|t| format!("{t:?}"))})
     });
 }

@@ -48,28 +48,91 @@ pub fn feed_option_rect(n: usize, i: usize) -> Rect {
     (300 - (n as i32 * 56) / 2 + 56 * i as i32, 67, 50, 50)
 }
 
-/// Store (`VV _draw_store` 1365–1413, hit rects 1417–1424).
-pub const PLATE_LEFT: [(i32, i32); 3] = [(7, 7), (7, 144), (7, 284)];
-pub const PLATE_TOP: [(i32, i32); 4] = [(187, 35), (296, 35), (408, 35), (520, 35)];
-pub const PLATE_RIGHT: (i32, i32) = (486, 332);
-pub const LEFT_ITEMS: [(i32, i32); 3] = [(62, 65), (62, 197), (62, 345)];
-pub const TOP_X: [i32; 4] = [241, 347, 463, 567];
-pub const TOP_Y: i32 = 93;
-pub const RIGHT_ITEM: (i32, i32) = (547, 372);
-pub const LEFT_PRICE_Y: [i32; 3] = [127, 264, 403];
-pub const STORE_BACK: Rect = (10, 443, 100, 28);
+/// The Fish Emporium (Deluxe `StoreScreen` ctor `0x0052b2d0`;
+/// `docs/re/screens/virtual-tank-store.md` "Layout and drawing"): the 8
+/// item buttons (3 down the left, 4 across the top, the backdrop plate).
+/// Their rects are also the hit rects.
+pub const STORE_BUTTONS: [Rect; 8] = [
+    (1, 5, 109, 140),
+    (1, 143, 109, 140),
+    (1, 282, 109, 140),
+    (193, 38, 98, 140),
+    (304, 38, 98, 140),
+    (415, 38, 98, 140),
+    (526, 38, 98, 140),
+    (489, 339, 121, 100),
+];
 
-/// Store slot `s`'s hit rect.
-pub fn store_slot_rect(s: usize) -> Rect {
+/// What kind of item button a slot is: 0 left, 1 top, 2 right (the item
+/// art's size class).
+pub fn store_size_class(s: usize) -> usize {
     match s {
-        0..=2 => (LEFT_ITEMS[s].0 - 40, LEFT_ITEMS[s].1 - 40, 80, 100),
-        3..=6 => (TOP_X[s - 3] - 50, 61, 100, 120),
-        _ => (500, 338, 110, 110),
+        0..=2 => 0,
+        3..=6 => 1,
+        _ => 2,
     }
 }
 
-/// The store slot under (x, y) (sold or not: the shopkeeper still talks
-/// about a sold one).
+/// The plate's offset inside its button (left (15, 4), top (0, 5), right
+/// (0, 0)), and its 2-cel strip.
+pub fn store_plate(s: usize) -> ((i32, i32), &'static str) {
+    match store_size_class(s) {
+        0 => ((15, 4), "IMAGE_STORELEFTBUTTON"),
+        1 => ((0, 5), "IMAGE_STORETOPBUTTON"),
+        _ => ((0, 0), "IMAGE_STORERIGHTBUTTON"),
+    }
+}
+
+/// The price anchor, local to the button: (13, 108); top buttons x 0;
+/// the right one y 84.
+pub fn store_price_anchor(s: usize) -> (i32, i32) {
+    match store_size_class(s) {
+        0 => (13, 108),
+        1 => (0, 108),
+        _ => (13, 84),
+    }
+}
+
+/// The over/selected highlight and its button-local offset.
+pub fn store_highlight(s: usize) -> ((i32, i32), &'static str) {
+    match store_size_class(s) {
+        0 => ((4, 4), "IMAGE_STORELEFTHILIGHT"),
+        1 => ((-7, -2), "IMAGE_STORETOPHILIGHT"),
+        _ => ((-4, -3), "IMAGE_STORERIGHTHILIGHT"),
+    }
+}
+
+/// Back (id `0x63`): an `IMAGE_DIALOGBUTTON` 113 wide, the image's height
+/// (33) tall.
+pub const STORE_BACK: Rect = (6, 440, 113, 33);
+/// The shell counter: right-justified in this rect (height = the font's).
+pub const STORE_SHELLS: Rect = (238, 439, 80, 0);
+/// Meryl's blink and the speech bubble's spots; the speech text's rect
+/// (its y set by the line count) and line spacing.
+pub const MERYL_BLINK: (i32, i32) = (255, 289);
+pub const SPEECH_BUBBLE: (i32, i32) = (390, 220);
+pub const SPEECH_X: i32 = 393;
+pub const SPEECH_W: i32 = 200;
+pub const SPEECH_LINE: i32 = 20;
+
+/// The speech text's top for a line with `nl` newlines (overlay draw).
+pub fn speech_y(nl: usize) -> i32 {
+    let mut y = if nl < 1 { 250 } else { 235 };
+    if nl < 2 {
+        y += 10;
+    } else if nl >= 3 {
+        y -= 5;
+    }
+    y
+}
+
+/// Store slot `s`'s hit rect (its button).
+pub fn store_slot_rect(s: usize) -> Rect {
+    STORE_BUTTONS[s.min(7)]
+}
+
+/// The store slot under (x, y), sold or not (a sold one is
+/// mouse-invisible, but Meryl still talks about it).
 pub fn store_slot_at(x: i32, y: i32) -> Option<usize> {
     (0..vt_store::SLOTS).find(|&s| inside(store_slot_rect(s), (x, y)))
 }
@@ -244,7 +307,7 @@ pub fn hits(v: &VirtualScreen, tank: &VirtualTank) -> Vec<(Rect, VtInput)> {
         }
         VtView::Store => {
             let n = v.stock.as_ref().map_or(0, |s| s.slots.len());
-            for s in (0..n).filter(|&s| !tank.sold(v.day, s)) {
+            for s in (0..n).filter(|&s| !v.store_sold(tank, s)) {
                 out.push((store_slot_rect(s), VtInput::StoreBuy(s)));
             }
         }
@@ -278,16 +341,25 @@ pub fn button_at(v: &VirtualScreen, tank: &VirtualTank, x: i32, y: i32) -> Optio
         .map(|(_, i)| i)
 }
 
-/// A store dialog's title (`VV _buy`, `_name_new_fish`); the other
-/// dialogs' titles are the exe's (`vt_scene::dialog_text`).
-pub fn dialog_title(d: &VtDialog) -> &'static str {
-    match d {
-        VtDialog::NotEnoughShells(_) => "Not Enough Shells",
-        VtDialog::TankFull => "Fishtank is Full",
-        VtDialog::ConfirmBuy(_) => "Confirm Purchase",
-        VtDialog::NameFish(_) => "Name Your Fish",
-        _ => "",
-    }
+/// A dialog's hard-coded title: none. The store dialogs' titles are the
+/// exe's by address ([`store_dialog_title`]), the others' the exe's too
+/// (`vt_scene::dialog_text`).
+pub fn dialog_title(_d: &VtDialog) -> &'static str {
+    ""
+}
+
+/// A store dialog's title, by its address in the exe (`vt_text.rs` looks
+/// it up; `virtual-tank-store.md` "Buying").
+pub fn store_dialog_title(d: &VtDialog) -> Option<u32> {
+    use insaniquarium_sim::vt_store::text;
+    Some(match d {
+        VtDialog::NotEnoughShells(_) => text::NOT_ENOUGH_TITLE,
+        VtDialog::TankFull => text::TANK_FULL_TITLE,
+        VtDialog::ConfirmBuy(_) => text::CONFIRM_TITLE,
+        VtDialog::NameFish(_) => text::NAME_TITLE,
+        VtDialog::InvalidName(_) => text::INVALID_NAME_TITLE,
+        _ => return None,
+    })
 }
 
 /// A dialog's panel and its buttons (label, screen rect), first = OK /
@@ -301,7 +373,8 @@ pub fn dialog_frame(d: &VtDialog) -> (Rect, Vec<(&'static str, Rect)>) {
         VtDialog::Welcome => (530, 380, &["OK"]),
         VtDialog::NotEnoughShells(_) => (360, 240, &["OK"]),
         VtDialog::TankFull => (360, 230, &["OK"]),
-        VtDialog::ConfirmBuy(_) => (330, 170, &["Buy", "Cancel"]),
+        // Deluxe: width 350, yes label "BUY" (`0x54fdd0`).
+        VtDialog::ConfirmBuy(_) => (350, 170, &["BUY", "Cancel"]),
         VtDialog::NameFish(_) => (400, 225, &["OK", "Cancel"]),
         // Deluxe's dialogs: the panel sizes and labels the port picks (the
         // dialog base's layout of these wasn't decoded). The sell confirm
@@ -309,6 +382,7 @@ pub fn dialog_frame(d: &VtDialog) -> (Rect, Vec<(&'static str, Rect)>) {
         VtDialog::SellFish(_) | VtDialog::SellBackdrop => (340, 200, &["Sell", "Cancel"]),
         VtDialog::RenameFish(_) => (400, 225, &["OK", "Cancel"]),
         VtDialog::Refusal(_) => (360, 200, &["OK"]),
+        VtDialog::InvalidName(_) => (360, 200, &["OK"]),
     };
     let (sw, sh) = SCREEN_SIZE;
     let (x, y) = match d {
