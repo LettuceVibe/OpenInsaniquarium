@@ -21,20 +21,7 @@ use insaniquarium_sim::shop::{SLOTS, Shop, Slot};
 use insaniquarium_sim::sound::Sound;
 use serde_json::{Map, Value, json};
 
-const ALL: [Slot; SLOTS] = [
-    Slot::Guppy,
-    Slot::Breeder,
-    Slot::FoodQuality,
-    Slot::FoodQuantity,
-    Slot::Carnivore,
-    Slot::StarPotion,
-    Slot::Starcatcher,
-    Slot::Guppycruncher,
-    Slot::Beetlemuncher,
-    Slot::Ultravore,
-    Slot::Weapon,
-    Slot::EggPiece,
-];
+const ALL: [Slot; SLOTS] = Slot::ALL;
 
 fn price(b: &Board, s: usize) -> i32 {
     if b.shop.revealed[s] && b.shop.position[s].is_some() {
@@ -201,7 +188,7 @@ pub fn register(r: &mut Reg) {
     r.skip(1391, Skip::RemasterOnly, "difficulty levels");
     r.partial(1392, || {
         let mut o = Map::new();
-        for tank in 1..=4 {
+        for tank in [1, 2, 3, 4, 6] {
             let v: Vec<i32> = (1..=5)
                 .map(|st| Shop::adventure(tank, st).price[Slot::EggPiece as usize])
                 .collect();

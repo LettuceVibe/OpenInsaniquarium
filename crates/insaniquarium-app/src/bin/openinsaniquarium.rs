@@ -101,6 +101,10 @@ fn main() {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(REMASTER_PROJECT_ENV).map(PathBuf::from));
     let story_art = StoryArt::load(&data, &manifest, remaster_project.as_deref());
+    // remaster: tank 6's geometry and hint lines (`t6_data.rs`).
+    if let Some(dir) = remaster_project.as_deref() {
+        insaniquarium_app::t6_data::install(dir);
+    }
     // Presentation-only options: an HD art pack and widescreen margins.
     let hd_dir = arg("--hd-pack")
         .map(PathBuf::from)

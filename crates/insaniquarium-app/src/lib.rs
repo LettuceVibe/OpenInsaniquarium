@@ -17,6 +17,7 @@ pub mod settings;
 pub mod setup;
 pub mod song;
 pub mod story;
+pub mod t6_data;
 pub mod text;
 pub mod vt_save;
 pub mod vt_layout;

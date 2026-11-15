@@ -607,7 +607,6 @@ pub fn register(r: &mut Reg) {
         (423, 9),
         (424, 10),
     ] {
-        // Levels 6-1/6-2 are tank 6 (remaster only).
         r.partial(n, move || {
             let slot = Slot::ALL[action];
             let mut o = Map::new();
@@ -621,6 +620,8 @@ pub fn register(r: &mut Reg) {
                 (3, 2),
                 (4, 1),
                 (4, 2),
+                (6, 1),
+                (6, 2),
             ] {
                 let mut b = quiet(1, t, s);
                 board_guppy(&mut b, 300, 200, 0, 5000);

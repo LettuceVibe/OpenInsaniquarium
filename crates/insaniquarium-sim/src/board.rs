@@ -37,6 +37,10 @@ pub use remaster_update::FishList;
 mod remaster_core;
 pub use remaster_core::RemasterState;
 
+#[path = "tank6_board.rs"]
+mod tank6_board;
+pub use tank6_board::steer as tank6_steer;
+
 /// Player input, applied at the start of a tick.
 /// A board dialog's button stays disabled until the dialog has updated this
 /// many times (`MoneyDialog` slot 76 @ `0x00530a30` with 30 from
@@ -376,6 +380,9 @@ pub struct Board {
     /// remaster: the counters only the remaster's board keeps (earned
     /// money, the last click, potion kills).
     pub remaster_state: RemasterState,
+    /// remaster: tank 6's board state (`board["t6"]`; `tank6.rs`). `None`
+    /// on every other tank.
+    pub t6: Option<Box<crate::tank6::T6Board>>,
 }
 
 impl Board {
@@ -478,6 +485,7 @@ impl Board {
             next_seq: 0,
             ghosts: None,
             remaster_state: RemasterState::default(),
+            t6: None,
         }
     }
 
@@ -593,6 +601,12 @@ impl Board {
         for &id in pets {
             b.add_pet(id);
         }
+        if tank == 6 && rules.remaster {
+            // remaster: tank 6's two Bubblefin, its shop and waves.
+            b.start_tank6();
+            b.stamp_new();
+            return b;
+        }
         if tank == 4 {
             // One Breeder instead of two guppies (level-start.md step 4,
             // tank4.md §1.2): position, 6 ctor draws, its shadow; growth 2.
@@ -695,7 +709,7 @@ impl Board {
     pub fn set_difficulty(&mut self, d: crate::difficulty::Difficulty) {
         self.difficulty = d;
         let egg = Slot::EggPiece as usize;
-        if self.tank <= 4 {
+        if self.tank <= 4 || (self.tank == 6 && self.rules.remaster) {
             let base = Shop::adventure(self.tank, self.level).price[egg];
             self.shop.price[egg] = d.egg_price(base);
         }
@@ -771,6 +785,8 @@ impl Board {
                             3 => Some((145, 260)),
                             4 => Some((67, 185)),
                             5 => Some((160, 176)),
+                            // remaster: tank 6.
+                            6 => Some((40, 300)),
                             _ => None,
                         };
                         let (x, y) = home.filter(|_| at.is_none()).unwrap_or((a, _b));
@@ -1167,6 +1183,11 @@ impl Board {
         // Coins are above the pets in z-order: a coin under the cursor takes
         // the click before a charged Amp does.
         let coin_on_top = self.coins.iter().any(|c| !c.collected && c.hit_slop(x, y, slop));
+        // remaster: on tank 6 a click no coin takes may harvest a pearl
+        // (`mouse_down` → `click_pearl`), before pets and the laser.
+        if !coin_on_top && self.tank == 6 && self.rules.remaster && self.t6_click_pearl(x, y, slop) {
+            return ClickResult::CoinCollected;
+        }
         if !coin_on_top {
             // A charged Amp is mouse-visible and sits above the guppies
             // (`+0xb4`; pet-amp.md#clicks): clicks 1 and 2 crackle, the third
@@ -2929,6 +2950,12 @@ impl Board {
     /// `_reroll_selector`): 1-5, 2-5, 3-2, 3-5 and tank 4 draw the next
     /// wave's kind; the other levels keep theirs.
     pub fn reroll_wave_kind(&mut self) {
+        // remaster: tank 6 (`Tank6Waves.reroll`).
+        if self.tank == 6 && self.rules.remaster {
+            let rng = &mut self.rng;
+            self.wave_kind = crate::tank6::reroll(self.level, self.wave_kind, || rng.next_u31());
+            return;
+        }
         if self.tank == 1 && self.level == 5 {
             self.wave_kind = if self.rng.next_u31() & 1 != 0 { 3 } else { 9 };
         }
@@ -3080,6 +3107,9 @@ impl Board {
                     10 => &[(7, self.wave_a), (3, self.wave_b)],
                     11 => &[(5, self.wave_a), (6, self.wave_b)],
                     12 => &[(3, self.wave_a), (8, self.wave_b)],
+                    // remaster: tank 6's pairs (`Tank6Waves.spawn`).
+                    29 if self.rules.remaster => &[(28, self.wave_a), (3, self.wave_b)],
+                    30 if self.rules.remaster => &[(28, self.wave_a), (5, self.wave_b)],
                     k => &[(k, self.wave_a)],
                 };
                 for &(kind, (x, y)) in spawns {
@@ -3479,6 +3509,7 @@ impl Board {
             Slot::Breeder => self.buy_breeder(price),
             Slot::Ultravore => self.buy_ultravore(price),
             Slot::Beetlemuncher => self.buy_beetlemuncher(price),
+            Slot::Bubblefin | Slot::Coralback | Slot::BellConch => self.buy_t6(slot, price),
         };
         if ok && self.rules.remaster {
             self.remaster_bought(slot);
@@ -3507,6 +3538,11 @@ impl Board {
             }
             Slot::Guppycruncher if level == 1 => &[Slot::EggPiece],
             Slot::Guppycruncher => &[Slot::Beetlemuncher],
+            // remaster: tank 6 (`purchase_unlock` 13).
+            Slot::Coralback if tank == 6 && level >= 2 => {
+                &[Slot::EggPiece, Slot::BellConch, Slot::Weapon]
+            }
+            Slot::Coralback => &[Slot::EggPiece],
             _ => &[],
         };
         for &u in unlock {
@@ -4364,6 +4400,8 @@ impl Board {
             .guppies
             .iter()
             .chain(&self.breeders)
+            // remaster: Coralbacks and BellConchs (tank 6) don't count.
+            .filter(|g| !matches!(g.kind, crate::fish::FishKind::Coralback | crate::fish::FishKind::BellConch))
             .any(|g| g.hunger < 300);
         let heads: Vec<(i32, i32)> = self.bilaterus.iter().filter_map(|b| b.head()).collect();
         let hidden = self
@@ -4536,7 +4574,8 @@ impl Board {
             self.blip_done = true;
             // Blip (`0x004f7b01`): SONAR, then every slot revealed.
             self.play(0x13c, Sound::Sonar);
-            for slot in Slot::ALL {
+            // remaster: the tank-6 slots (12-14) aren't among them.
+            for slot in Slot::ALL.into_iter().take(12) {
                 self.shop.reveal(slot, true);
             }
         }
@@ -4871,7 +4910,10 @@ impl Board {
                 .any(|f| f.kind == crate::fish::FishKind::Blip)
         {
             self.wave_a.1 = 280;
-            if self.wave_kind == 11 {
+            // remaster: tank 6's pairs end on a floor walker too.
+            if self.wave_kind == 11
+                || (self.rules.remaster && matches!(self.wave_kind, 29 | 30))
+            {
                 self.wave_b.1 = 280;
             }
             if self.wave_countdown == 225 {
@@ -4889,7 +4931,8 @@ impl Board {
     /// TODO(spec): other fish kinds and pets count as fish (`0x005392a0`).
     fn check_last_fish(&mut self) {
         let none = if self.rules.remaster {
-            self.no_fish()
+            // remaster: tank 6 is also over at a dead end (`Tank6.dead_end`).
+            self.no_fish() || (self.tank == 6 && self.t6_dead_end())
         } else {
             self.guppies.is_empty()
                 && self.carnivores.is_empty()

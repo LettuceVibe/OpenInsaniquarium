@@ -88,6 +88,15 @@ pub enum FishKind {
     /// `Sexy::Ultra` (type 6, list `+0xd4`): 160 × 160, eats carnivores,
     /// drops $2000 treasure chests (remaster-port/tank4.md §3).
     Ultravore,
+    /// remaster: tank 6's Bubblefin (`t6bub`; `tank6.rs`): eats food,
+    /// grows three stages, drops coins and blows nutrient bubbles.
+    Bubblefin,
+    /// remaster: tank 6's Coralback (`t6coral`): eats nutrient bubbles,
+    /// grows pearls.
+    Coralback,
+    /// remaster: tank 6's BellConch (`t6conch`): eats ripe pearls, spits
+    /// pearl clusters.
+    BellConch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +248,9 @@ pub struct Fish {
     /// remaster: what `_fpet_engage` returned on the last update (the pet
     /// had a target and skipped its idle swim). Set by Nimbus.
     pub engaged: bool,
+    /// remaster: a tank-6 creature's own state (`tank6.rs`); `None` for
+    /// every other kind.
+    pub t6: Option<Box<crate::tank6::T6Fish>>,
 }
 
 /// remaster: the [`World::stage_ups`] entry a Breeder pushes when it grows
@@ -444,6 +456,7 @@ impl Fish {
             abil2: 0,
             angie_cd: 0,
             engaged: false,
+            t6: None,
             widget_x: x,
             widget_y: y,
         }
@@ -1786,7 +1799,8 @@ impl Fish {
             let bite = wx + 35.0 > cx && wx + 5.0 < cx && wy + 35.0 > cy && wy < cy;
             if bite && f.edible_by(self.stage, self.hunger) {
                 let food = w.foods.remove(i);
-                if food.kind == 2 {
+                // remaster: only a guppy turns into a nose (`_feed`).
+                if food.kind == 2 && self.kind != FishKind::Bubblefin {
                     self.turn_into_nose(w);
                     return;
                 }
@@ -1832,6 +1846,20 @@ impl Fish {
         w.play_slurp();
         self.timer_f8 = 0;
         w.fed = true;
+        if self.kind == FishKind::Bubblefin {
+            // remaster: a Bubblefin takes a star potion as a level-2
+            // pellet (`_feed`); its growth is `bub_growth`, which the
+            // board runs after the meal (`tank6_board.rs`).
+            let (gain, cap, growth) = match food.level {
+                0 => (500, 800, 1),
+                1 => (700, 1000, 2),
+                _ => (1100, 1400, 3),
+            };
+            self.hunger = (self.hunger + gain).min(cap);
+            self.growth += growth;
+            w.log(self.eat_event());
+            return;
+        }
         if food.level == 3 {
             // A star potion (food.md#guppy-hunger-and-feeding, level 3).
             match self.stage {
@@ -2160,7 +2188,7 @@ impl Fish {
         }
     }
 
-    fn clamp_and_bubbles(&mut self, rng: &mut MtRand, remaster: bool) {
+    pub(crate) fn clamp_and_bubbles(&mut self, rng: &mut MtRand, remaster: bool) {
         if f64::from(self.max_x) < self.x {
             self.x = f64::from(self.max_x);
         }
@@ -2298,6 +2326,9 @@ impl DeadFish {
             // Ultravore's is its stage, 6.
             kind: if f.is_breeder() {
                 10 + f.stage
+            } else if let Some(t) = &f.t6 {
+                // remaster: tank 6's classes 20-22 (`DEAD_CLASS`).
+                t.kind.dead_class()
             } else {
                 f.stage
             },

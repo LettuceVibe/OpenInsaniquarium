@@ -61,6 +61,9 @@ pub fn creature_name(corpse_class: i32) -> &'static str {
         8 => "penta",
         9 => "grubber",
         10..=12 => "breeder",
+        20 => "t6bub",
+        21 => "t6coral",
+        22 => "t6conch",
         _ => "fish",
     }
 }

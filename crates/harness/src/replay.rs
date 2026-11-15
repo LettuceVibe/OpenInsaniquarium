@@ -166,6 +166,7 @@ pub fn fish_from_raw(b: &[u8]) -> Fish {
         abil2: 0,
         angie_cd: 0,
         engaged: false,
+        t6: None,
         // Meryl's blink flag `+0x244`; Wadsworth's sheltering flag `+0x250`.
         blink: rd_i32(b, 0x8c) == 0x15
             && match rd_i32(b, 0x234) {

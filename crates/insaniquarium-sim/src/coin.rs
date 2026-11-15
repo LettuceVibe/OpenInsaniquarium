@@ -193,6 +193,8 @@ impl Coin {
             0xf => 250,
             // remaster: C22, the Beetle (only made under the remaster's rules).
             kind::BUG => 150,
+            // remaster: tank 6's pearl cluster (only made there).
+            crate::tank6::CLUSTER_KIND => crate::tank6::cfg::CLUSTER_VALUE,
             _ => 0,
         }
     }

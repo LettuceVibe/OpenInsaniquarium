@@ -258,11 +258,15 @@ fn abilities(r: &mut Reg) {
             ]));
         }
         let mut kinds = serde_json::Map::new();
-        for kind in ["fish", "breeder", "oscar", "ultra"] {
+        for kind in ["fish", "breeder", "t6bub", "oscar", "ultra"] {
             let mut b = lab(17, 1);
             let i = pet_at(&mut b, 4, 300, 200);
+            // remaster: a tank-6 Bubblefin.
+            let bubblefin = (kind == "t6bub")
+                .then(|| b.t6_make(insaniquarium_sim::tank6::Kind::Bubblefin, 100, 300, false));
             let rng = &mut b.rng;
             let (list, f) = match kind {
+                "t6bub" => (&mut b.guppies, bubblefin.unwrap()),
                 "fish" => (&mut b.guppies, Fish::new(100, 300, rng)),
                 "breeder" => (&mut b.breeders, Fish::new_breeder(100, 300, rng)),
                 "oscar" => (&mut b.carnivores, Fish::new_carnivore(100, 300, rng)),
@@ -274,7 +278,6 @@ fn abilities(r: &mut Reg) {
             step(&mut b);
             kinds.insert(kind.into(), json!(b.foods.len()));
         }
-        // The remaster's tank-6 bubble fish ("t6bub") has no counterpart.
         json!([o, kinds])
     });
     r.run(952, || {

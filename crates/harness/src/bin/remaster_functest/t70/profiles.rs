@@ -43,6 +43,16 @@ fn pet_key(id: i32) -> &'static str {
         .unwrap_or("")
 }
 
+/// `pending_hatch`: the pet's key ("" for none).
+fn hatch_key(id: Option<i32>) -> String {
+    id.map(|i| pet_key(i).to_string()).unwrap_or_default()
+}
+
+/// `t6_bonus_run`: `{token, paid}`, `{}` before the first.
+fn bonus_run(r: Option<(i32, bool)>) -> Value {
+    r.map_or(json!({}), |(t, paid)| json!({"token": t, "paid": paid}))
+}
+
 fn label(p: &Profile) -> String {
     format!("{}-{}", p.tank, p.level)
 }
@@ -137,8 +147,7 @@ pub fn register(r: &mut Reg) {
     );
 
     // --- storage ---
-    // Only the fields our Profile has: no stage `done` list, Time Trial / Challenge records,
-    // pending hatch / story / final boss, or the remaster's tank-5 (`t6_*`) state.
+    // Only the fields our Profile has: no Time Trial / Challenge records.
     r.partial(2714, || {
         // A new player's progress (`players::new_profile`, the remaster's `new_progress`).
         let p = insaniquarium_sim::players::new_profile();
@@ -146,7 +155,11 @@ pub fn register(r: &mut Reg) {
             "final_boss_done": p.completed, "presto": p.pets[19], "best_time": best_time(&p),
             "bonuses": p.bonuses(), "pending_bonus": p.pending_bonus(), "relief": p.relief,
             "selected_pets": p.picks.iter().map(|&id| pet_key(id)).collect::<Vec<_>>(),
-            "story_mask": p.story.mask, "story_extra": i32::from(p.story.extra), "story_last": p.story.last})
+            "story_mask": p.story.mask, "story_extra": i32::from(p.story.extra), "story_last": p.story.last,
+            "done": p.done.iter().map(|(t, l)| format!("{t}-{l}")).collect::<Vec<_>>(),
+            "pending_final_boss": p.pending_final_boss, "pending_hatch": hatch_key(p.pending_hatch),
+            "pending_story": p.pending_story, "t6_story": p.t6_story, "t6_bonus_count": p.t6_bonus_count,
+            "t6_bonus_run": bonus_run(p.t6_bonus_run), "t6_ver": insaniquarium_sim::profile::T6_VER})
     });
     r.skip(
         2719,
@@ -168,9 +181,7 @@ pub fn register(r: &mut Reg) {
         "the remaster's stage select (unlocked / finished stage lists)",
     );
     // Each stage won in turn under the remaster rules, and each bonus round finished with
-    // 100 shells per tank (`Profiles.complete_bonus`). Our profile has no stage `done`
-    // list, and tank 4's bonus round leads to the final battle (5-1), not to the
-    // remaster's tank 5 ("6-1").
+    // 100 shells per tank (`Profiles.complete_bonus`); tank 4's leads to "6-1".
     r.partial(2749, || {
         let mut p = insaniquarium_sim::players::new_profile();
         let mut stages = Vec::new();
@@ -196,7 +207,7 @@ pub fn register(r: &mut Reg) {
             }
         }
         json!({"stages": stages, "end": {"level": remaster_level(&p), "shells": p.shells, "bonuses": p.bonuses(),
-            "pets": p.pet_count(), "pending_bonus": p.pending_bonus()}})
+            "pets": p.pet_count(), "pending_bonus": p.pending_bonus(), "done": p.done.len()}})
     });
     r.skip_range(
         2750,
@@ -204,9 +215,9 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "stage replays and best times per stage",
     );
-    // Our bonus rounds follow tanks 1-3 only (the original goes from 4-5 to the final boss).
-    // "again": `complete_bonus` a second time with no shells.
-    for tank in 1..=3 {
+    // "again": `complete_bonus` a second time with no shells. Tank 4's (and the remaster's
+    // never-played tank-5 one) lead to "6-1".
+    for tank in 1..=5 {
         r.run(2751 + tank as u32, move || {
             let mut p = bonus_round(tank, 250);
             let next = label(&p);
@@ -215,11 +226,10 @@ pub fn register(r: &mut Reg) {
                 "pending_bonus": p.pending_bonus(), "again": again.unwrap_or_default()})
         });
     }
-    r.skip_range(
-        2755,
+    r.skip(
         2757,
-        Skip::RemasterOnly,
-        "bonus rounds after tank 4 and the remaster's tank 5",
+        Skip::NoEquivalent,
+        "complete_bonus(6) on a 1-1 profile with pending_bonus 6: our profile marks a pending bonus round by its level (6-6), and tank 6's round is complete_bonus_t6 (T3752)",
     );
     r.skip(
         2758,

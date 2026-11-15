@@ -392,7 +392,9 @@ impl Game {
     /// Past the last built level (the preview's end), Adventure starts over
     /// at 1-1 with a fresh session profile.
     pub fn start_adventure(&mut self, rng: MtRand, global_rng: MtRand) {
-        if (self.profile.tank, self.profile.level) > self.last_level {
+        // remaster: tank 6 is played before the final battle.
+        let at = crate::profile::play_order(self.profile.tank, self.profile.level);
+        if at > self.last_level {
             if self.profile.completed {
                 // remaster: after the game is beaten, Adventure starts over
                 // at 1-1 keeping pets, shells and the completed flag (the
@@ -594,6 +596,10 @@ impl Game {
             // (requested (0, 0x0d)).
             let mut round = crate::bonus_round::BonusRound::new(self.profile.tank, MtRand::new(rng.clone().next_u31()));
             round.rules = self.rules;
+            if self.rules.remaster && self.profile.tank == 6 {
+                // remaster: `begin_bonus_t6`, the run's token.
+                self.profile.begin_bonus_t6();
+            }
             self.screen = Screen::BonusRound(Box::new(BonusRoundState {
                 round,
                 rng,
@@ -803,13 +809,22 @@ impl Game {
                 self.open_story(page);
                 return;
             }
+            if self.rules.remaster && tank == 6 {
+                // remaster: tank 6's Story Time (`_open_story(6)`, pages
+                // 33-39) isn't ported: its pending story is dropped and the
+                // menu follows, as after the story.
+                self.profile.pending_story = 0;
+                self.show_menu();
+                return;
+            }
         }
         match outcome {
             BonusOutcome::Stay => {}
             BonusOutcome::NextLevel => {
                 let (rng, global_rng) = (b.rng.clone(), b.global_rng.clone());
                 let (t, l) = self.last_level;
-                if (self.profile.tank, self.profile.level) > (t, l) {
+                // remaster: tank 6 is played before the final battle.
+                if crate::profile::play_order(self.profile.tank, self.profile.level) > (t, l) {
                     self.screen = Screen::PreviewEnd;
                     return;
                 }
@@ -910,6 +925,10 @@ impl Game {
             global_rng,
         } = &mut **h;
         if inputs.contains(&HatchInput::Continue) && hatch.can_continue() {
+            if self.rules.remaster {
+                // remaster: `finish_hatch`.
+                self.profile.pending_hatch = None;
+            }
             if let Some(lost) = self.final_pets_lost.take() {
                 // Presto's hatch screen after the final battle → the ending.
                 let p = &self.profile.pets;
@@ -921,7 +940,9 @@ impl Game {
             let (t, l) = self.last_level;
             // A bonus round (level 6) is part of the tank's content: show
             // the bonus screen before checking the preview endpoint.
-            if (self.profile.tank, self.profile.level) > (t, l) && !self.profile.is_bonus_round() {
+            // remaster: tank 6 is played before the final battle.
+            let at = crate::profile::play_order(self.profile.tank, self.profile.level);
+            if at > (t, l) && !self.profile.is_bonus_round() {
                 self.screen = Screen::PreviewEnd;
                 return HatchOut::default();
             }
@@ -1683,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn remaster_tank_4_bonus_round_then_the_final_battle() {
+    fn remaster_tank_4_bonus_round_then_tank_6() {
         let mut g = Game::menu(Profile {
             tank: 4,
             level: 5,
@@ -1705,7 +1726,7 @@ mod tests {
         g.step_hatch(&[HatchInput::Continue]);
         assert!(matches!(&g.screen, Screen::BonusRound(r) if r.round.tank == 4));
         play_bonus_round(&mut g);
-        assert_eq!((g.profile.tank, g.profile.level), (5, 1));
+        assert_eq!((g.profile.tank, g.profile.level), (6, 1), "the remaster's tank 6");
         g.step_bonus(&[BonusInput::Continue]);
         assert!(matches!(g.screen, Screen::Story(_)), "tank 4's story page");
     }

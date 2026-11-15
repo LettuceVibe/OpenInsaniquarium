@@ -84,7 +84,9 @@ fn rngs() -> (MtRand, MtRand) {
 /// (200 shells, `players::new_profile`) and plays tank 4's bonus round.
 fn before(tank: i32, level: i32) -> Profile {
     let mut p = insaniquarium_sim::players::new_profile();
-    while (p.tank, p.level) < (tank, level) {
+    // remaster: tank 6 is played before the final battle.
+    let order = insaniquarium_sim::profile::play_order;
+    while order(p.tank, p.level) < order(tank, level) {
         if p.is_bonus_round() {
             p.finish_bonus_round(0, true);
         } else {
@@ -457,6 +459,73 @@ fn bonus_round(tank: i32) -> Value {
     o
 }
 
+/// The tank-6 pets' keys (`GameData.T6_REWARDS`), ids 24-28.
+fn t6_pet_key(id: i32) -> &'static str {
+    match id {
+        24 => "momo",
+        25 => "iris",
+        26 => "taro",
+        27 => "riff",
+        28 => "puck",
+        _ => pet_key(id),
+    }
+}
+
+/// T3752: tank 6's bonus round from 6-5 with every stage cleared, 50 shells.
+fn t6_bonus_round() -> Value {
+    let mut p = before(6, 5);
+    p.finish_level_rules(6, 5, true);
+    let mut s = S::menu(p);
+    s.adventure();
+    s.label = "6-5".into();
+    if let Screen::BonusRound(b) = &mut s.g.screen {
+        b.round.shells = 50;
+        b.round.won = true;
+    }
+    for _ in 0..100_000 {
+        if !matches!(s.g.screen, Screen::BonusRound(_)) {
+            break;
+        }
+        s.g.step_bonus_round(&[]);
+    }
+    let p = &s.g.profile;
+    let run = p
+        .t6_bonus_run
+        .map_or(json!({}), |(t, paid)| json!({"token": t, "paid": paid}));
+    let mut o = json!({"results": screen_name(&s.g.screen), "story_tank": s.g.story_tank, "shells": p.shells,
+        "level_now": level_now(p).0, "pending_final_boss": p.pending_final_boss, "pending_story": p.pending_story,
+        "run": run});
+    s.g.step_bonus(&[BonusInput::Continue]);
+    s.classic();
+    set(&mut o, "story", json!(screen_name(&s.g.screen)));
+    if let Screen::Story(st) = &s.g.screen {
+        set(&mut o, "page", json!(st.page));
+    }
+    set(&mut o, "pending_story_after", json!(s.g.profile.pending_story));
+    o
+}
+
+/// T3753-T3757: the first win of 6-`stage`.
+fn t6_first_clear(stage: i32) -> Value {
+    let mut s = S::menu(before(6, stage));
+    s.play(6, stage, &[]);
+    let mut o = json!({"start": s.play_obs()});
+    s.win();
+    set(&mut o, "hatch", json!(screen_name(&s.g.screen)));
+    if let Screen::Hatch(h) = &s.g.screen {
+        set(&mut o, "pet", json!(t6_pet_key(h.hatch.pet)));
+    }
+    let p = &s.g.profile;
+    set(&mut o, "pending_hatch", json!(p.pending_hatch.map_or("", t6_pet_key)));
+    let (lv, pending) = level_now(p);
+    set(&mut o, "level_now", json!(lv));
+    set(&mut o, "pending_bonus", json!(pending));
+    s.hatch_through();
+    set(&mut o, "pending_hatch_after", json!(s.g.profile.pending_hatch.map_or("", t6_pet_key)));
+    set(&mut o, "next", s.st());
+    o
+}
+
 fn final_won(lost: i32) -> Value {
     let mut s = S::menu(before(5, 1));
     s.play(5, 1, &[]);
@@ -731,17 +800,26 @@ pub fn register(r: &mut Reg) {
     for tank in 1..=4 {
         r.run(3747 + tank as u32, move || bonus_round(tank));
     }
-    r.skip(
-        3752,
-        Skip::RemasterOnly,
-        "remaster tank 5 (6-x) bonus round",
-    );
+    // remaster: tank 6 (the remaster's "Tank 5", levels "6-x").
+    r.run(3752, t6_bonus_round);
+    for stage in 1..=5 {
+        r.run(3752 + stage as u32, move || t6_first_clear(stage));
+    }
     r.skip_range(
-        3753,
-        3761,
-        Skip::RemasterOnly,
-        "remaster tank 5 (6-x) stages",
+        3758,
+        3760,
+        Skip::NotInPort,
+        "the remaster's 'Stage 5-x complete!' dialog after replaying a cleared tank-6 stage (ours shows the hatch screen again)",
     );
+    r.run(3761, || {
+        let mut s = S::menu(before(6, 1));
+        s.play(6, 1, &[]);
+        s.lose();
+        let st = s.st();
+        // A new board: restarted from its first tick.
+        let fresh = s.g.board().is_some_and(|b| b.level_ticks == 0);
+        json!([st, fresh, s.g.profile.done.contains(&(6, 1))])
+    });
 
     // ---- final battle
     r.run(3762, || {

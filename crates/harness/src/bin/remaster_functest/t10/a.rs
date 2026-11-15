@@ -89,6 +89,8 @@ fn level_start(tank: i32, stage: i32) -> Value {
     for (kind, list) in [("breeder", &b.breeders), ("fish", &b.guppies)] {
         for f in list {
             // The last entry is the remaster's tank-6 growth field `g` (-1: none).
+            // remaster: a tank-6 creature's kind is its own.
+            let (kind, g) = f.t6.as_deref().map_or((kind, -1), |t| (t.kind.name(), t.g));
             fish.push(json!([
                 kind,
                 f.widget_x,
@@ -96,7 +98,7 @@ fn level_start(tank: i32, stage: i32) -> Value {
                 f.growth,
                 f.stage,
                 f.announces,
-                -1
+                g
             ]));
         }
     }
@@ -109,7 +111,7 @@ fn level_start(tank: i32, stage: i32) -> Value {
     pets.sort();
     json!({"fish": fish, "money": b.money, "alien_type": b.wave_kind, "wave_timer": b.wave_countdown,
         "egg_pieces": b.egg_count, "unlocked": unlocked(&b), "pets": pets, "hint": b.message.text,
-        "draws": draws(11, &b.rng), "next_id": b.next_id()})
+        "draws": draws(11, &b.rng), "next_id": b.next_id(), "has_t6": b.t6.is_some()})
 }
 
 pub fn register(r: &mut Reg) {
@@ -211,7 +213,7 @@ pub fn register(r: &mut Reg) {
     );
 
     // ---- board
-    for (n, tank) in [(37, 1), (38, 2), (39, 3), (40, 4), (41, 5)] {
+    for (n, tank) in [(37, 1), (38, 2), (39, 3), (40, 4), (41, 5), (42, 6)] {
         // Board creation is `Board::Board` (ctor fields) + `SetupShop`; money is set by the level start.
         r.partial(n, move || {
             let ctor = Board::new(rng(1), rng(1));
@@ -234,7 +236,6 @@ pub fn register(r: &mut Reg) {
                 "mode": if b.virtual_mode { "virtual" } else { "adventure" }, "bonus": p.is_bonus_round()})
         });
     }
-    r.skip(42, Skip::RemasterOnly, "tank 6");
     r.partial(43, || {
         let b = BonusRound::new(2, rng(1));
         let mut p = Profile::default();
@@ -249,7 +250,7 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "widescreen boards and rescaling",
     );
-    for (n, tank) in [(59, 1), (60, 2), (61, 3), (62, 4), (63, 5)] {
+    for (n, tank) in [(59, 1), (60, 2), (61, 3), (62, 4), (63, 5), (64, 6)] {
         r.partial(n, move || {
             let mut b = empty(5, tank, 1);
             b.add_pet(1);
@@ -257,7 +258,6 @@ pub fn register(r: &mut Reg) {
             json!({"home_640": [p.x, p.y]})
         });
     }
-    r.skip(64, Skip::RemasterOnly, "tank 6");
     r.skip_range(
         65,
         71,
@@ -268,7 +268,7 @@ pub fn register(r: &mut Reg) {
     // ---- hints
     r.partial(72, || {
         let mut o = Map::new();
-        for (t, s) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+        for (t, s) in [(1, 1), (1, 2), (2, 1), (2, 2), (6, 1), (6, 2)] {
             o.insert(format!("{t}-{s}"), json!(level(1, t, s).tutorial));
         }
         Value::Object(o)
@@ -331,12 +331,7 @@ pub fn register(r: &mut Reg) {
             if tank == 5 && stage > 1 {
                 continue;
             }
-            if tank == 6 {
-                r.skip(n, Skip::RemasterOnly, "tank 6");
-            } else {
-                // No object ids (`next_id`) or tank-6 state in our board.
-                r.partial(n, move || level_start(tank, stage));
-            }
+            r.run(n, move || level_start(tank, stage));
             n += 1;
         }
     }

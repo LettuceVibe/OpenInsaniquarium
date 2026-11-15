@@ -99,6 +99,12 @@ impl Board {
         for d in &mut self.dead_fish {
             stamp(&mut d.seq, &mut n);
         }
+        // remaster: tank 6's nutrient bubbles take ids too.
+        if let Some(t6) = &mut self.t6 {
+            for b in &mut t6.nuts {
+                stamp(&mut b.id, &mut n);
+            }
+        }
         self.next_seq = n;
     }
 
@@ -180,7 +186,7 @@ impl Board {
     }
 
     /// The `FishEnv` the fish update reads, as the board is now.
-    fn fish_env(&self) -> FishEnv {
+    pub(super) fn fish_env(&self) -> FishEnv {
         FishEnv {
             paused: self.paused,
             has_aliens: self.aliens_in(),
@@ -211,6 +217,11 @@ impl Board {
                 if twice && let Some(j) = self.guppycrunchers.iter().position(|g| g.seq == seq) {
                     self.update_guppycruncher_at(j);
                 }
+                return;
+            }
+            // remaster: a tank-6 creature (`tank6_board.rs`).
+            FishList::Guppy if self.guppies[i].t6.is_some() => {
+                self.update_t6_fish(i);
                 return;
             }
             _ => {}
@@ -458,6 +469,12 @@ impl Board {
         // remaster: coins reaching the counter are earned (`_credit`).
         self.note_earned(banked);
         self.stamp_new();
+        // remaster: tank 6's bubbles, pearls and BellConchs
+        // (`Tank6.update_board`), before the over check.
+        if self.tank == 6 {
+            self.t6_update_board();
+            self.stamp_new();
+        }
         // remaster: C40, game over in the tick the last fish goes.
         self.check_last_fish();
         self.tick += 1;

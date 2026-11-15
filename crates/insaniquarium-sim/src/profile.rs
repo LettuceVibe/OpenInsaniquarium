@@ -59,6 +59,40 @@ pub struct Profile {
     /// remaster: C50 the tanks whose bonus round has been played, bit
     /// `tank − 1` (`bonuses`). Save key `bonuses`.
     pub bonus_rounds: u8,
+    /// remaster: the Adventure stages won at least once (`done`), tank 6's
+    /// included (the final battle isn't one). Save key `done`.
+    pub done: std::collections::BTreeSet<(i32, i32)>,
+    /// remaster: tank 6's bonus round is over and the final battle (5-1) is
+    /// next (`pending_final_boss`).
+    pub pending_final_boss: bool,
+    /// remaster: the tank-6 pet a first win of 6-x earned, waiting for its
+    /// hatch screen (`pending_hatch`: Momo 24 … Puck 28).
+    pub pending_hatch: Option<i32>,
+    /// remaster: the tank whose Story Time comes next (`pending_story`; 6
+    /// after tank 6's bonus round).
+    pub pending_story: i32,
+    /// remaster: tank 6's story pages read (`t6_story`).
+    pub t6_story: i32,
+    /// remaster: tank-6 bonus rounds begun (`t6_bonus_count`), and the
+    /// current one's token and whether its shells were banked
+    /// (`t6_bonus_run`).
+    pub t6_bonus_count: i32,
+    pub t6_bonus_run: Option<(i32, bool)>,
+}
+
+/// remaster: the save layout version with tank 6 (`t6_ver`).
+pub const T6_VER: i32 = 1;
+
+/// remaster: the pet a first win of 6-`level` earns (`GameData.T6_REWARDS`:
+/// pets 24-28 in stage order).
+pub fn t6_reward(level: i32) -> Option<i32> {
+    (1..=5).contains(&level).then_some(23 + level)
+}
+
+/// The order levels are played in: the remaster plays tank 6 after tank 4
+/// and its bonus round, before the final battle (5-1).
+pub fn play_order(tank: i32, level: i32) -> (i32, i32) {
+    if tank == 6 { (4, 10 + level) } else { (tank, level) }
 }
 
 impl Default for Profile {
@@ -78,6 +112,13 @@ impl Default for Profile {
             relief: 0,
             best_ticks: Default::default(),
             bonus_rounds: 0,
+            done: Default::default(),
+            pending_final_boss: false,
+            pending_hatch: None,
+            pending_story: 0,
+            t6_story: 0,
+            t6_bonus_count: 0,
+            t6_bonus_run: None,
         }
     }
 }
@@ -135,12 +176,66 @@ impl Profile {
     /// that 4-5 leads to tank 4's bonus round before the final battle
     /// (remaster `Profiles.complete_stage`: `bonus_tank` 4).
     pub fn finish_level_rules(&mut self, tank: i32, level: i32, remaster: bool) -> i32 {
+        if remaster && tank == 6 {
+            return self.complete_remaster_stage(level);
+        }
+        if remaster && tank != 5 {
+            self.done.insert((tank, level));
+        }
+        if remaster && tank == 5 {
+            // remaster: `complete_final_boss`.
+            self.pending_final_boss = false;
+        }
         let id = self.finish_level(tank, level);
         if remaster && (tank, level) == (4, 5) {
             // remaster: C50 the tank-4 bonus round (level 6), then 5-1.
             (self.tank, self.level) = (4, 6);
         }
         id
+    }
+
+    /// remaster: `Profiles.complete_remaster_stage`, a won 6-`level`: a
+    /// first win earns its pet (waiting for the hatch screen) and opens the
+    /// next stage; 6-5 leads to tank 6's bonus round. The hatch-screen id.
+    fn complete_remaster_stage(&mut self, level: i32) -> i32 {
+        let first = self.done.insert((6, level));
+        let reward = t6_reward(level).filter(|_| first);
+        if reward.is_some() {
+            self.pending_hatch = reward;
+        }
+        if level >= 5 {
+            (self.tank, self.level) = (6, 6);
+        } else if first && !self.completed {
+            (self.tank, self.level) = (6, level + 1);
+        }
+        t6_reward(level).unwrap_or(-1)
+    }
+
+    /// remaster: `begin_bonus_t6`, tank 6's bonus round starts: a new
+    /// token whose shells are not banked yet. The token.
+    pub fn begin_bonus_t6(&mut self) -> i32 {
+        self.t6_bonus_count += 1;
+        self.t6_bonus_run = Some((self.t6_bonus_count, false));
+        self.t6_bonus_count
+    }
+
+    /// remaster: `complete_bonus_t6(token, shells)`: the shells are banked
+    /// once per run; then Story Time for tank 6 and, until the game is
+    /// beaten, the final battle. True when the shells were banked.
+    pub fn complete_bonus_t6(&mut self, token: i32, shells: i32) -> bool {
+        let paid = self.t6_bonus_run == Some((token, false));
+        if paid {
+            self.shells += shells;
+            self.t6_bonus_run = Some((token, true));
+        }
+        self.pending_story = 6;
+        if self.completed {
+            (self.tank, self.level) = (6, 5);
+        } else {
+            (self.tank, self.level) = (5, 1);
+            self.pending_final_boss = true;
+        }
+        paid
     }
 
     /// remaster: C43 the final battle was lost after dealing `damage` to
@@ -166,6 +261,14 @@ impl Profile {
     /// collected: bank them and advance. remaster: C50 the round is also
     /// recorded as played (`Profiles.complete_bonus`'s `bonuses`).
     pub fn finish_bonus_round(&mut self, shells: i32, remaster: bool) {
+        if remaster && self.tank == 6 {
+            let token = match self.t6_bonus_run {
+                Some((t, false)) => t,
+                _ => self.begin_bonus_t6(),
+            };
+            self.complete_bonus_t6(token, shells);
+            return;
+        }
         if remaster && self.complete_bonus(self.tank, shells).is_some() {
             return;
         }
@@ -180,16 +283,17 @@ impl Profile {
     /// bonus round is over. It is recorded as played (once), the shells
     /// are banked, and the next level is set to the first of the next tank
     /// whatever the level was, so finishing it again changes nothing but
-    /// the shells. Returns that level. Tank 4 leads to the final battle
-    /// (the remaster's "6-1" is its tank 5, not ported); other tanks have
-    /// no bonus round here (`None`, nothing changes).
+    /// the shells. Returns that level. Tanks 4 and 5 lead to tank 6 ("6-1",
+    /// the remaster's Tank 5); other tanks have no bonus round here (`None`,
+    /// nothing changes; tank 6's is [`Self::complete_bonus_t6`]).
     pub fn complete_bonus(&mut self, tank: i32, shells: i32) -> Option<(i32, i32)> {
-        if !(1..=4).contains(&tank) {
+        if !(1..=5).contains(&tank) {
             return None;
         }
         self.bonus_rounds |= 1 << (tank - 1);
         self.shells += shells;
-        (self.tank, self.level) = (tank + 1, 1);
+        // No stage of tank `tank + 1` after tank 3: "6-1".
+        (self.tank, self.level) = if tank >= 4 { (6, 1) } else { (tank + 1, 1) };
         Some((self.tank, self.level))
     }
 
@@ -277,7 +381,36 @@ impl Profile {
                 .collect::<Vec<_>>()
                 .join(","),
             self.bonus_rounds,
-        )
+        ) + &self.t6_text()
+    }
+
+    /// remaster: the tank-6 save keys, only once any is set (so a save
+    /// without tank-6 progress is unchanged).
+    fn t6_text(&self) -> String {
+        let mut out = String::new();
+        if !self.done.is_empty() {
+            let d: Vec<String> = self.done.iter().map(|(t, l)| format!("{t}-{l}")).collect();
+            out += &format!("done={}\n", d.join(","));
+        }
+        if self.pending_final_boss {
+            out += "pending_final_boss=1\n";
+        }
+        if let Some(h) = self.pending_hatch {
+            out += &format!("pending_hatch={h}\n");
+        }
+        if self.pending_story != 0 {
+            out += &format!("pending_story={}\n", self.pending_story);
+        }
+        if self.t6_story != 0 {
+            out += &format!("t6_story={}\n", self.t6_story);
+        }
+        if self.t6_bonus_count != 0 {
+            out += &format!("t6_bonus_count={}\n", self.t6_bonus_count);
+        }
+        if let Some((t, paid)) = self.t6_bonus_run {
+            out += &format!("t6_bonus_run={t}:{}\n", paid as u8);
+        }
+        out
     }
 
     /// Read [`Profile::to_text`]. Unknown or bad lines keep the defaults;
@@ -325,6 +458,23 @@ impl Profile {
                     }
                 }
                 "bonuses" => p.bonus_rounds = v.parse().unwrap_or(0),
+                "done" => {
+                    p.done = v
+                        .split(',')
+                        .filter_map(|e| {
+                            let (t, l) = e.trim().split_once('-')?;
+                            Some((t.parse().ok()?, l.parse().ok()?))
+                        })
+                        .collect()
+                }
+                "pending_final_boss" => p.pending_final_boss = v == "1",
+                "pending_hatch" => p.pending_hatch = int.filter(|id| (24..=28).contains(id)),
+                "pending_story" => p.pending_story = int.unwrap_or(0),
+                "t6_story" => p.t6_story = int.unwrap_or(0),
+                "t6_bonus_count" => p.t6_bonus_count = int.unwrap_or(0).max(0),
+                "t6_bonus_run" => {
+                    p.t6_bonus_run = v.split_once(':').and_then(|(t, paid)| Some((t.parse().ok()?, paid == "1")))
+                }
                 _ => {}
             }
         }
@@ -388,7 +538,31 @@ mod tests {
             ..Profile::default()
         };
         q.finish_bonus_round(0, true);
-        assert_eq!((q.tank, q.level), (5, 1));
+        assert_eq!((q.tank, q.level), (6, 1), "the remaster's tank 6");
+    }
+
+    #[test]
+    fn remaster_tank_6_stages_bonus_then_the_final_battle() {
+        let mut p = Profile {
+            tank: 6,
+            level: 1,
+            ..Profile::default()
+        };
+        for level in 1..=4 {
+            assert_eq!(p.finish_level_rules(6, level, true), 23 + level);
+            assert_eq!((p.tank, p.level, p.pending_hatch), (6, level + 1, Some(23 + level)));
+        }
+        p.finish_level_rules(6, 5, true);
+        assert_eq!((p.pending_bonus(), p.done.len()), (6, 5));
+        p.finish_bonus_round(50, true);
+        assert_eq!((p.tank, p.level, p.shells), (5, 1, 50));
+        assert!(p.pending_final_boss);
+        assert_eq!((p.pending_story, p.t6_bonus_run), (6, Some((1, true))));
+        assert!(!p.complete_bonus_t6(1, 50), "paid once");
+        assert_eq!(p.shells, 50);
+        let q = Profile::parse(&p.to_text()).unwrap();
+        assert_eq!(q, p, "the tank-6 keys round-trip");
+        assert!(!Profile::default().to_text().contains("done="), "no tank-6 keys until set");
     }
 
     #[test]

@@ -49,6 +49,9 @@ Pack format: `pack.txt` (`scale=N`), `<ID>.png` (N × the original), `wide/<ID>.
       `crates/insaniquarium-sim/src/bilaterus.rs`, Breeder/Ultravore in `fish.rs`. Guesses are marked
       `// remaster:`. Known gaps: Gash swallows only guppies; shrapnel misses breeders/ultravores;
       no Blip health bar on the Bilaterus.
+- [x] Tank 6 (remaster only, its "Tank 5": Bubblefin, Coralback, BellConch, waves 28-30, the
+      6-x stages between tank 4's bonus round and the final battle): spec `tank6.md`. Not done:
+      the Abyss Jaw, pets 24-28, the tank-6 view and story pages.
 - [x] Bonus rounds (level 6 after tanks 1–3): falling shells for 15/20/25 s, shells go to the
       profile, then the bonus screen (`crates/insaniquarium-sim/src/bonus_round.rs`; spec
       `tank5-and-bonus.md` §1). `--start 1-6` jumps straight to one.

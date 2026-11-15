@@ -1,10 +1,9 @@
 //! Remaster modules t_50* (tank 6) and t_60* (the legacy TankCore prototype sim, its
 //! responsive layout and its drawing).
 //!
-//! Tank 6 does not exist in our port: `Board::start_level` / `Shop::adventure` know tanks
-//! 1-5 only, and none of its creatures (Bubblefin, Coralback, BellConch), the Abyss Jaw
-//! (alien 28; `final_battle.rs` leaves it out) or pets 24-28 are implemented. No t_50 test
-//! exercises behaviour shared with tanks 1-5, so all are skipped.
+//! Tank 6 (remaster rules only): its levels and creatures (Bubblefin, Coralback,
+//! BellConch) and wave tables are compared in `t50/tank6.rs` (T1667-T1795). The Abyss Jaw
+//! (alien 28), pets 24-28 and the tank-6 view are still skipped.
 //!
 //! TankCore (t_60a) is the remaster's separate seconds-based prototype rules engine with its
 //! own non-MT RNG (`TankRng`), reached only with `--legacy`; it is not the game the remaster
@@ -12,6 +11,9 @@
 //! tables and deterministic rules are compared with our Board in `t50/core.rs`.
 
 mod core;
+#[path = "../../../../insaniquarium-app/src/t6_data.rs"]
+mod t6_data;
+mod tank6;
 
 use crate::reg::{Reg, Skip};
 
@@ -54,42 +56,12 @@ pub fn register(r: &mut Reg) {
 }
 
 fn tank6(r: &mut Reg) {
-    r.skip_range(
-        1667,
-        1681,
-        Skip::RemasterOnly,
-        "tank 6 levels (no tank 6 in the port)",
-    );
-    r.skip_range(
-        1682,
-        1699,
-        Skip::RemasterOnly,
-        "tank 6 creatures (Bubblefin/Coralback/BellConch)",
-    );
-    r.skip_range(
-        1700,
-        1729,
-        Skip::RemasterOnly,
-        "tank 6 creature hunger/steering",
-    );
-    r.skip_range(1730, 1735, Skip::RemasterOnly, "Coralback pearls (tank 6)");
-    r.skip_range(1736, 1744, Skip::RemasterOnly, "BellConch (tank 6)");
-    r.skip_range(
-        1745,
-        1754,
-        Skip::RemasterOnly,
-        "Bubblefin coins/bubbles (tank 6; Meryl's tank-6 rate included)",
-    );
-    r.skip_range(1755, 1763, Skip::RemasterOnly, "tank 6 creature animation");
-    r.skip_range(1764, 1769, Skip::RemasterOnly, "tank 6 pearl clicks");
-    r.skip_range(1770, 1780, Skip::RemasterOnly, "tank 6 dead-end check");
-    r.skip(1781, Skip::RemasterOnly, "tank 6 nutrient bubbles");
-    r.skip_range(
-        1782,
-        1795,
-        Skip::RemasterOnly,
-        "tank 6 wave tables/selectors 28-30",
-    );
+    // remaster: tank 6's geometry and hint lines, from the remaster's
+    // project (as the app loads them).
+    if let Some(dir) = tank6::project_dir() {
+        t6_data::install(&dir);
+    }
+    tank6::register(r);
     r.skip_range(
         1796,
         1855,

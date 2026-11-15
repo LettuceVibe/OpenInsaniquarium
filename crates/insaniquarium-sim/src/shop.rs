@@ -18,9 +18,15 @@ pub enum Slot {
     Ultravore = 9,
     Weapon = 10,
     EggPiece = 11,
+    /// remaster: tank 6's Bubblefin (`tank6.rs`).
+    Bubblefin = 12,
+    /// remaster: tank 6's Coralback.
+    Coralback = 13,
+    /// remaster: tank 6's BellConch.
+    BellConch = 14,
 }
 
-pub const SLOTS: usize = 12;
+pub const SLOTS: usize = 15;
 /// Button x positions on the bar (`RevealSlotButton`); all 58×60 at y = 3.
 pub const BUTTON_X: [i32; 7] = [18, 87, 144, 217, 290, 363, 436];
 pub const BUTTON_Y: i32 = 3;
@@ -43,6 +49,9 @@ impl Slot {
         Slot::Ultravore,
         Slot::Weapon,
         Slot::EggPiece,
+        Slot::Bubblefin,
+        Slot::Coralback,
+        Slot::BellConch,
     ];
 }
 
@@ -175,6 +184,32 @@ impl Shop {
             set(Slot::EggPiece, 6, egg);
             if level == 1 {
                 s.position[Slot::Ultravore as usize] = None;
+                s.position[Slot::Weapon as usize] = None;
+            }
+        } else if tank == 6 {
+            // remaster: tank 6 (`SHOP[6]`, `BAY_ITEM[6]`; tank6.md §2):
+            // Bubblefin, food upgrades, Coralback, BellConch, weapon, egg;
+            // 6-1 has no BellConch or weapon bay.
+            let mut set = |slot: Slot, pos: usize, price: i32| {
+                s.position[slot as usize] = Some(pos);
+                s.price[slot as usize] = price;
+            };
+            set(Slot::Bubblefin, 0, 200);
+            set(Slot::FoodQuality, 1, 200);
+            set(Slot::FoodQuantity, 2, 300);
+            set(Slot::Coralback, 3, 1000);
+            set(Slot::BellConch, 4, 10000);
+            set(Slot::Weapon, 5, 5000);
+            let egg = match level {
+                1 => 3000,
+                2 => 25000,
+                3 => 50000,
+                4 => 75000,
+                _ => 99999,
+            };
+            set(Slot::EggPiece, 6, egg);
+            if level == 1 {
+                s.position[Slot::BellConch as usize] = None;
                 s.position[Slot::Weapon as usize] = None;
             }
         } else if tank == 5 {
