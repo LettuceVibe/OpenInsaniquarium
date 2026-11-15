@@ -356,6 +356,8 @@ fn main() {
             menu_inputs: Vec::new(),
             options_inputs: Vec::new(),
             vt_inputs: Vec::new(),
+            vt_texts: insaniquarium_app::vt_text::VtTexts::load(data.root()),
+            vt_press: None,
             vt_path,
             vt_save_wait: 0,
             held_at: None,
@@ -426,6 +428,12 @@ struct Sim {
     menu_inputs: Vec<MenuInput>,
     options_inputs: Vec<OptionsInput>,
     vt_inputs: Vec<VtInput>,
+    /// The Virtual Tank's game texts, read from the install's exe
+    /// (`vt_text.rs`), for its dialogs.
+    vt_texts: insaniquarium_app::vt_text::VtTexts,
+    /// The last press on a Fish Setup slot (when, which): a second press on
+    /// it soon after is a double-click.
+    vt_press: Option<(std::time::Instant, usize)>,
     /// `virtual-tank.txt`, and ticks until the next save is allowed (saves
     /// are throttled to one a second while in the tank).
     vt_path: Option<PathBuf>,
@@ -602,7 +610,7 @@ fn vt_keys(
     use bevy::input::ButtonState;
     use bevy::input::keyboard::Key;
     let typing = match &sim.game.screen {
-        Screen::Virtual(v) => v.renaming || matches!(v.dialog, Some(VtDialog::NameFish(_))),
+        Screen::Virtual(v) => v.dialog.as_ref().is_some_and(VtDialog::takes_text),
         _ => false,
     };
     for k in keys.read() {
@@ -1350,13 +1358,15 @@ fn mouse(
             return;
         }
         Screen::Virtual(v) => {
+            use scene::vt_scene as vt;
             let tank = &sim.game.virtual_tank;
             let mut inputs = Vec::new();
+            let mut options = false;
+            let mut slot_press = None;
             if let Some(d) = &v.dialog {
                 // Dialog buttons act on release (`dialog.md`).
                 if released {
-                    // The remaster's panel sizes (`vt_layout::dialog_frame`).
-                    let (_, buttons) = scene::vt_scene::dialog_frame(d);
+                    let (_, buttons) = vt::dialog_frame(d);
                     match buttons.iter().position(|&(_, r)| on(r)) {
                         Some(0) => inputs.push(VtInput::DialogOk),
                         Some(_) => inputs.push(VtInput::DialogCancel),
@@ -1364,33 +1374,112 @@ fn mouse(
                     }
                 }
             } else {
-                if v.view == VtView::Store {
-                    let h = scene::vt_scene::store_slot_at(x, y);
-                    if h != v.hover {
-                        inputs.push(VtInput::StoreHover(h));
+                match v.view {
+                    VtView::Store => {
+                        let h = vt::store_slot_at(x, y);
+                        if h != v.hover {
+                            inputs.push(VtInput::StoreHover(h));
+                        }
                     }
-                }
-                if v.view == VtView::Pets {
-                    let h = scene::vt_scene::pet_at(x, y).filter(|&id| v.owns_pet(id));
-                    if h != v.pet_hover {
-                        inputs.push(VtInput::PetHover(h));
+                    VtView::Pets => {
+                        let h = vt::pet_at(x, y).filter(|&id| v.owns_pet(id));
+                        if h != v.pet_hover {
+                            inputs.push(VtInput::PetHover(h));
+                        }
                     }
-                }
-                if v.view == VtView::Setup {
-                    let h = scene::vt_scene::setup_spot_at(x, y);
-                    if h != v.setup_hover {
-                        inputs.push(VtInput::SetupHover(h));
+                    VtView::Setup => {
+                        let h = vt::setup_spot_at(x, y);
+                        if h != v.setup_hover {
+                            inputs.push(VtInput::SetupHover(h));
+                        }
                     }
+                    VtView::Fish => {
+                        // Entering / leaving Sell runs the price panel's
+                        // cross-fade.
+                        let over = on(vt::FISH_SELL) && v.selected_fish().is_some();
+                        if over != v.sell_hover {
+                            inputs.push(VtInput::FishSellHover(over));
+                        }
+                    }
+                    VtView::Tank => {}
                 }
-                let button = scene::vt_scene::button_at(v, tank, x, y);
-                if released && let Some(b) = button {
-                    inputs.push(b);
+                let button = vt::button_at(v, tank, x, y);
+                match v.view {
+                    // The tank (`Board::MouseDown`): the board's Menu opens
+                    // Options on release; the top bar acts on the press
+                    // (`0x54a370`); the food strip's cells and CLOSE act on
+                    // release and the strip takes every press; anywhere
+                    // else is the tank's (pickups, then a free pellet).
+                    VtView::Tank => {
+                        let on_strip = v.feed_bar && on(vt::FEED_STRIP);
+                        if on(insaniquarium_app::vt_layout::MENU_BOX) {
+                            options = released;
+                        } else if let Some(b) = vt::bay_at(x, y) {
+                            if pressed && v.bar_enabled(b, tank) {
+                                inputs.push(VtInput::Bar(b));
+                            }
+                        } else if on_strip {
+                            if released
+                                && let Some(b) =
+                                    button.filter(|b| matches!(b, VtInput::Feed(_) | VtInput::FeedClose))
+                            {
+                                inputs.push(b);
+                            }
+                        } else if pressed && y >= 68 {
+                            inputs.push(VtInput::Click { x, y });
+                        }
+                    }
+                    // The store is vti-store's: buttons on release.
+                    VtView::Store => {
+                        if released && let Some(b) = button {
+                            inputs.push(b);
+                        }
+                    }
+                    // The sub-screens' buttons click on the press
+                    // (`ButtonPress`) and act on release (`ButtonDepress`);
+                    // a checkbox acts on the press; a second press on a
+                    // Fish Setup slot is a double-click: Hide/Show.
+                    VtView::Fish | VtView::Pets | VtView::Setup => match button {
+                        Some(VtInput::SetupCheck(i)) => {
+                            if pressed {
+                                inputs.push(VtInput::SetupCheck(i));
+                            }
+                        }
+                        // A bubble clicks itself (the pet screen's toggle).
+                        Some(b @ VtInput::PetToggle(_)) => {
+                            if released {
+                                inputs.push(b);
+                            }
+                        }
+                        Some(b) => {
+                            if pressed {
+                                inputs.push(VtInput::ButtonDown);
+                                if let VtInput::FishSelect(i) = b {
+                                    slot_press = Some(i);
+                                }
+                            }
+                            if released {
+                                inputs.push(b);
+                            }
+                        }
+                        None => {}
+                    },
                 }
-                // The tank takes presses off the buttons (drops, pellets).
-                let on_bar = y < 68 || (v.feed_bar && y < 114);
-                if pressed && button.is_none() && !on_bar && v.view == VtView::Tank {
-                    inputs.push(VtInput::Click { x, y });
+            }
+            if let Some(i) = slot_press {
+                let now = std::time::Instant::now();
+                let double = sim.vt_press.is_some_and(|(t, j)| {
+                    j == i && now.duration_since(t) < std::time::Duration::from_millis(500)
+                });
+                if double {
+                    inputs.push(VtInput::FishHide);
+                    sim.vt_press = None;
+                } else {
+                    sim.vt_press = Some((now, i));
                 }
+            }
+            if options {
+                sim.options_inputs.push(OptionsInput::Open);
             }
             sim.vt_inputs.extend(inputs);
             return;
@@ -1768,9 +1857,24 @@ fn menu_layers(
             layers.push(dialog_layer(menus, img, header, body, labels, cursor));
         }
         Screen::Virtual(v) => {
+            // The board's Menu (the TROPHYBAR's plate) and the Options
+            // dialog it opens over the tank.
+            match sim.game.options {
+                Some(Options::Open | Options::FromMenu) => {
+                    layers.push(options_layer(cursor, settings, false));
+                }
+                Some(Options::LeaveConfirm) => {}
+                None if v.dialog.is_none() && v.view == VtView::Tank => {
+                    let s = Btn::of(menus::TANK_MENU_BUTTON, c, cursor.down);
+                    if s != Btn::Up {
+                        layers.push(Layer::TankMenuButton(s));
+                    }
+                }
+                None => {}
+            }
             if let Some(d) = &v.dialog {
                 let (header, body, labels) =
-                    scene::vt_scene::dialog_text(d, v, &sim.game.virtual_tank);
+                    scene::vt_scene::dialog_text(d, v, &sim.game.virtual_tank, &sim.vt_texts);
                 let (panel, buttons) = scene::vt_scene::dialog_frame(d);
                 let rects: Vec<menus::Rect> = buttons.iter().map(|&(_, r)| r).collect();
                 let hot = rects.iter().enumerate().find_map(|(k, &r)| {

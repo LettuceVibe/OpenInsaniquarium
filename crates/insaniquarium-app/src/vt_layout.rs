@@ -1,12 +1,13 @@
-//! The Virtual Tank screens' layout (remaster port,
-//! `docs/remaster-port/virtual-tank.md` §5.10): the hit boxes and buttons
-//! of each view and the dialogs' panels, in the 640×480 frame. Pure (no
-//! Bevy, no art), so the remaster functest harness includes this file too
-//! (as it does `vt_text.rs`); `vt_scene` draws from it and the app
-//! hit-tests against it.
+//! The Virtual Tank screens' layout, in the 640×480 frame: the tank's top
+//! bar and food strip, Fish Setup, Add/Remove Pets and Tank Setup as
+//! Deluxe lays them out (`docs/re/screens/virtual-tank-screens.md`), the
+//! store (`docs/remaster-port/virtual-tank.md` §5.10) and the dialogs'
+//! panels. Pure (no Bevy, no art), so the remaster functest harness
+//! includes this file too (as it does `vt_text.rs`); `vt_scene` draws from
+//! it and the app hit-tests against it.
 
-use insaniquarium_sim::profile::PET_COUNT;
-use insaniquarium_sim::shop::{BUTTON_X, BUTTON_Y};
+use insaniquarium_sim::pet_screen;
+use insaniquarium_sim::profile::DELUXE_PET_COUNT;
 use insaniquarium_sim::virtual_screen::{
     FISH_SLOTS, SETUP_CHECKS, SetupSpot, VirtualScreen, VtButton, VtDialog, VtInput, VtView,
 };
@@ -20,24 +21,31 @@ pub type Rect = (i32, i32, i32, i32);
 /// remaster's views are its 640×480 frame).
 pub const SCREEN_SIZE: (i32, i32) = (640, 480);
 
-/// Menubar bay `i` (STORE … BACK): the Adventure shop's button spots 1–6
-/// (`shop::BUTTON_X`). remaster: the remaster's bays centre at
-/// `BAY_X = [99.7, 173.6, …]` on its own bar art; these are the original
-/// bar's button holes, within a few pixels of them.
+/// Top-bar button `i` (STORE … BACK, `0x53e280`): (x, 2, 58, 60) with x
+/// 70, 144, 216, 290, 364, 438.
 pub fn bay_rect(i: usize) -> Rect {
-    (BUTTON_X[i + 1], BUTTON_Y, 58, 60)
+    (VtButton::ALL[i].x(), 2, 58, 60)
 }
 
-/// The original bar's painted "Menu" box (`menus::TANK_MENU_BUTTON`,
-/// checked equal by an app test); the remaster's own is (528, 4, 96, 30).
-/// It leaves the tank like BACK.
+/// The top-bar button under (x, y).
+pub fn bay_at(x: i32, y: i32) -> Option<VtButton> {
+    (0..VtButton::ALL.len())
+        .find(|&i| inside(bay_rect(i), (x, y)))
+        .map(|i| VtButton::ALL[i])
+}
+
+/// The board's Menu button (`board+0x114`, (525, 3, 101, 29); equal to
+/// `menus::TANK_MENU_BUTTON`, checked by an app test). It opens the
+/// Options dialog over the tank.
 pub const MENU_BOX: Rect = (525, 3, 101, 29);
 
-/// The feed bar (`VV 990–1006`): strip, option `i` of `n`, Close.
-pub const FEED_STRIP: Rect = (0, 68, 640, 46);
+/// The food strip (FoodDialog 0x20 at (0, 65, 640, 50)); cell `i` of `n`
+/// (50×50 at y 2 in it, from x 300 − n·56/2, 56 apart); its CLOSE button
+/// (where the dialog base puts it was not decoded: the port's spot).
+pub const FEED_STRIP: Rect = (0, 65, 640, 50);
 pub const FEED_CLOSE: Rect = (536, 77, 94, 28);
 pub fn feed_option_rect(n: usize, i: usize) -> Rect {
-    (300 - 28 * n as i32 + 56 * i as i32, 69, 52, 40)
+    (300 - (n as i32 * 56) / 2 + 56 * i as i32, 67, 50, 50)
 }
 
 /// Store (`VV _draw_store` 1365–1413, hit rects 1417–1424).
@@ -66,76 +74,75 @@ pub fn store_slot_at(x: i32, y: i32) -> Option<usize> {
     (0..vt_store::SLOTS).find(|&s| inside(store_slot_rect(s), (x, y)))
 }
 
-/// Fish setup (`VV 505–562`, 1706–1740).
-pub const SLOT_X: [i32; 4] = [68, 163, 469, 564];
-pub const SLOT_Y: [i32; 5] = [81, 164, 247, 331, 414];
-/// The tank-6 pets' column on the pets screen: the centre of the
-/// widescreen view's 107-px left margin ([`pet_slot_centre`]).
-pub const TANK6_PET_X: i32 = -54;
-pub const FISH_CARD: Rect = (224, 51, 192, 334);
-pub const FISH_HIDE: Rect = (226, 390, 64, 28);
-pub const FISH_RENAME: Rect = (290, 390, 72, 28);
-/// The Rename line edit (`VV _begin_rename`).
-pub const RENAME_EDIT: Rect = (232, 133, 180, 28);
-pub const FISH_SELL: Rect = (362, 390, 54, 28);
-pub const FISH_HIDE_ALL: Rect = (502, 6, 100, 28);
-pub const FISH_RETURN: Rect = (226, 431, 190, 28);
+/// The heights of the button art: `IMAGE_MAINBUTTON` / `LEFTBUTTON` /
+/// `CENTERBUTTON` / `RIGHTBUTTON` are 29 px, `IMAGE_DIALOGBUTTON` 33.
+pub const MAIN_H: i32 = 29;
+pub const DIALOG_BUTTON_H: i32 = 33;
 
-/// Fish-screen slot `i`'s centre: column `i%2 (+2 from 10)`, row `(i%10)/2`.
-pub fn fish_slot_centre(i: usize) -> (i32, i32) {
-    let col = i % 2 + if i >= 10 { 2 } else { 0 };
-    (SLOT_X[col], SLOT_Y[(i % 10) / 2])
-}
+/// Fish Setup (`SimFishScreen`): slot columns at x 25, 119, 425, 519, the
+/// info card's box and the buttons (ids 105, 100, 102, 104, 103).
+pub const FISH_SLOT_X: [i32; 4] = [25, 119, 425, 519];
+pub const FISH_CARD: Rect = (216, 48, 207, 350);
+pub const FISH_HIDE_ALL: Rect = (500, 4, 100, MAIN_H);
+pub const FISH_RETURN: Rect = (218, 428, 206, DIALOG_BUTTON_H);
+pub const FISH_HIDE: Rect = (225, 390, 58, MAIN_H);
+pub const FISH_RENAME: Rect = (281, 390, 77, MAIN_H);
+/// Sell's width wasn't decoded: up to the button box's right inset.
+pub const FISH_SELL: Rect = (355, 390, 62, MAIN_H);
+/// The card's swimming preview: translate (320, 90), icon mode 4's
+/// (−40, −5).
+pub const FISH_PREVIEW: (i32, i32) = (280, 85);
 
+/// Fish Setup slot `i` (90×83, column by column: x by `i / 5`, y = 41 +
+/// 83·(i % 5)).
 pub fn fish_slot_rect(i: usize) -> Rect {
-    let (cx, cy) = fish_slot_centre(i);
-    (cx - 43, cy - 43, 86, 86)
+    (FISH_SLOT_X[i / 5 % 4], 41 + 83 * (i % 5) as i32, 90, 83)
 }
 
-/// Pets screen (`VV _pet_slot`, `_pet_slot_of`, `_build_pets`): pets 0–19
-/// in the fish screen's four columns, five a column; 20–23 in two pairs
-/// under the card; the tank-6 pets 24–28 in a column of their own.
-pub fn pet_slot_centre(id: usize) -> (i32, i32) {
-    if id < 20 {
-        (SLOT_X[id / 5], SLOT_Y[id % 5])
-    } else if id < 24 {
-        ([266, 361][id % 2], SLOT_Y[3 + (id - 20) / 2])
-    } else {
-        // remaster: tank 6's pets (`VV _pet_slot_of`) sit at x = 258 plus
-        // the left anchor's shift, which in its wide layout also moves the
-        // left columns out of the way. Our pets screen keeps the 640
-        // layout, where x = 258 lies under the card, so the column goes in
-        // the widescreen view's left margin (107 px) instead: reachable in
-        // widescreen only. Deviation: docs/remaster-port/virtual-tank.md.
-        (TANK6_PET_X, SLOT_Y[(id - 24).min(4)])
-    }
+/// Slot `i`'s centre.
+pub fn fish_slot_centre(i: usize) -> (i32, i32) {
+    let (x, y, w, h) = fish_slot_rect(i);
+    (x + w / 2, y + h / 2)
 }
 
+/// The Fish Setup slot under (x, y).
+pub fn fish_slot_at(x: i32, y: i32) -> Option<usize> {
+    (0..FISH_SLOTS).find(|&i| inside(fish_slot_rect(i), (x, y)))
+}
+
+/// Add/Remove Pets: the Adventure pet screen's bubbles for pets 0–23
+/// (`pet_screen::bubble`, 20–23 at x 226 / 323) and its Continue, which
+/// reads "Return to Tank" in mode 5.
 pub fn pet_slot_rect(id: usize) -> Rect {
-    let (cx, cy) = pet_slot_centre(id);
-    (cx - 43, cy - 43, 86, 86)
+    pet_screen::bubble(id as i32)
 }
 
-pub const PET_CARD: Rect = (222, 52, 193, 192);
-pub const PETS_RETURN: Rect = (226, 246, 190, 30);
+pub fn pet_slot_centre(id: usize) -> (i32, i32) {
+    let (x, y, w, h) = pet_slot_rect(id);
+    (x + w / 2, y + h / 2)
+}
 
-/// The pet bubble under (x, y) (an 86-px square on its centre).
+pub const PETS_RETURN: Rect = pet_screen::CONTINUE;
+
+/// The pet bubble under (x, y) (Deluxe's 24).
 pub fn pet_at(x: i32, y: i32) -> Option<i32> {
-    (0..PET_COUNT)
-        .find(|&i| inside(pet_slot_rect(i), (x, y)))
-        .map(|i| i as i32)
+    pet_screen::bubble_at(x, y)
 }
 
-/// Tank Setup (`VV _build_setup`, `_draw_setup`).
-pub const CHECK_Y: [i32; 5] = [159, 204, 249, 294, 344];
-pub const SETUP_SCREENSAVER: Rect = (78, 322, 180, 28);
-pub const SETUP_PREV: Rect = (72, 275, 64, 28);
-pub const SETUP_SELL: Rect = (136, 275, 66, 28);
-pub const SETUP_NEXT: Rect = (202, 275, 64, 28);
-pub const SETUP_RETURN: Rect = (224, 420, 180, 30);
+/// Tank Setup (`SimSetupScreen`): ids 9, 8, 0, 1, 2 (Sell on top where it
+/// overlaps Prev and Next).
+pub const SETUP_RETURN: Rect = (225, 420, 186, DIALOG_BUTTON_H);
+pub const SETUP_SCREENSAVER: Rect = (80, 320, 186, DIALOG_BUTTON_H);
+pub const SETUP_PREV: Rect = (74, 274, 65, MAIN_H);
+pub const SETUP_SELL: Rect = (137, 274, 70, MAIN_H);
+pub const SETUP_NEXT: Rect = (204, 274, 65, MAIN_H);
+/// The backdrop chooser and its picture.
+pub const TANK_CHOOSER: (i32, i32) = (60, 140);
+pub const BACKDROP_PICTURE: (i32, i32) = (76, 150);
 
+/// Checkbox `i` (46×45, the first at (340, 140), each below the last).
 pub fn check_rect(i: usize) -> Rect {
-    (335, CHECK_Y[i] - 18, 280, 36)
+    (340, 140 + 45 * i as i32, 46, 45)
 }
 
 /// What the pointer is over on Tank Setup (`VV _setup_help`'s order).
@@ -159,7 +166,7 @@ pub fn inside((x, y, w, h): Rect, (px, py): (i32, i32)) -> bool {
     (x..x + w).contains(&px) && (y..y + h).contains(&py)
 }
 
-/// A labelled button of the current view (the remaster's `_btn_art`).
+/// A labelled button of the current view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VtBtn {
     pub text: &'static str,
@@ -167,62 +174,71 @@ pub struct VtBtn {
     pub input: VtInput,
 }
 
-/// The current view's labelled buttons in the order the remaster builds
-/// them (`VV _build_tank_bar`, `_build_store`, `_build_fish_setup`,
-/// `_build_pets`, `_build_setup`). The fish screen's Hide/Show, Rename and
-/// Sell exist only while a fish is selected.
+/// The current view's labelled buttons in the order their screen builds
+/// them (the last one on top). Fish Setup's Hide/Show, Rename and Sell are
+/// always there and act only with a fish selected; Hide All reads Show All
+/// once no slot's fish is shown (`0x529cc0`).
 pub fn buttons(v: &VirtualScreen, tank: &VirtualTank) -> Vec<VtBtn> {
     let b = |text, rect, input| VtBtn { text, rect, input };
     match v.view {
-        VtView::Tank if v.feed_bar => vec![b("Close", FEED_CLOSE, VtInput::FeedClose)],
+        VtView::Tank if v.feed_bar => vec![b("CLOSE", FEED_CLOSE, VtInput::FeedClose)],
         VtView::Tank => Vec::new(),
         VtView::Store => vec![b("Back", STORE_BACK, VtInput::StoreBack)],
         VtView::Fish => {
-            let mut out = vec![b("Hide All", FISH_HIDE_ALL, VtInput::FishHideAll)];
-            if let Some(f) = tank.fish.get(v.selected) {
-                let hide = if f.hidden { "Show" } else { "Hide" };
-                out.push(b(hide, FISH_HIDE, VtInput::FishHide));
-                out.push(b("Rename", FISH_RENAME, VtInput::FishRename));
-                out.push(b("Sell", FISH_SELL, VtInput::FishSell));
-            }
-            out.push(b("Return to Tank", FISH_RETURN, VtInput::FishReturn));
-            out
+            let all = if v.any_slot_shown(tank) {
+                "Hide All"
+            } else {
+                "Show All"
+            };
+            let hidden = v
+                .selected_fish()
+                .and_then(|id| tank.fish(id))
+                .is_some_and(|f| f.hidden);
+            vec![
+                b(all, FISH_HIDE_ALL, VtInput::FishHideAll),
+                b("Return to Tank", FISH_RETURN, VtInput::FishReturn),
+                b(
+                    if hidden { "Show" } else { "Hide" },
+                    FISH_HIDE,
+                    VtInput::FishHide,
+                ),
+                b("Rename", FISH_RENAME, VtInput::FishRename),
+                b("Sell", FISH_SELL, VtInput::FishSell),
+            ]
         }
         VtView::Pets => vec![b("Return to Tank", PETS_RETURN, VtInput::PetsReturn)],
         VtView::Setup => vec![
+            b("Return to Tank", SETUP_RETURN, VtInput::SetupReturn),
             b(
                 "Screensaver...",
                 SETUP_SCREENSAVER,
                 VtInput::SetupScreensaver,
             ),
             b("Prev", SETUP_PREV, VtInput::SetupPrev),
-            b("Sell", SETUP_SELL, VtInput::SetupSell),
             b("Next", SETUP_NEXT, VtInput::SetupNext),
-            b("Return to Tank", SETUP_RETURN, VtInput::SetupReturn),
+            b("Sell", SETUP_SELL, VtInput::SetupSell),
         ],
     }
 }
 
-/// Every clickable spot of the current view, in the remaster's build
-/// order (its `_ui` hit buttons): menubar bays and the Menu box, the feed
-/// bar's foods; unsold store slots; the 20 fish slots; earned pets; the
-/// enabled Tank Setup checks; then the view's [`buttons`] where the
-/// remaster adds them.
+/// Every clickable spot of the current view, bottom to top: the enabled
+/// bar buttons, the food strip's cells; unsold store slots; the filled
+/// fish slots; owned pets; the Tank Setup checkboxes; then the view's
+/// [`buttons`]. (The board's Menu button is the app's: it opens Options.)
 pub fn hits(v: &VirtualScreen, tank: &VirtualTank) -> Vec<(Rect, VtInput)> {
     let mut out = Vec::new();
     let btns = buttons(v, tank);
     match v.view {
         VtView::Tank => {
             for (i, &b) in VtButton::ALL.iter().enumerate() {
-                if b.enabled() {
+                if v.bar_enabled(b, tank) {
                     out.push((bay_rect(i), VtInput::Bar(b)));
                 }
             }
-            out.push((MENU_BOX, VtInput::Bar(VtButton::Back)));
             if v.feed_bar {
-                let opts = tank.feed_bar_options();
-                for (i, &o) in opts.iter().enumerate() {
-                    out.push((feed_option_rect(opts.len(), i), VtInput::Feed(o)));
+                let cells = v.feed_cells(tank);
+                for (i, &k) in cells.iter().enumerate() {
+                    out.push((feed_option_rect(cells.len(), i), VtInput::Feed(k)));
                 }
             }
         }
@@ -233,17 +249,17 @@ pub fn hits(v: &VirtualScreen, tank: &VirtualTank) -> Vec<(Rect, VtInput)> {
             }
         }
         VtView::Fish => {
-            for i in 0..FISH_SLOTS {
+            for i in (0..FISH_SLOTS).filter(|&i| v.fish_slots[i].is_some()) {
                 out.push((fish_slot_rect(i), VtInput::FishSelect(i)));
             }
         }
         VtView::Pets => {
-            for id in (0..PET_COUNT as i32).filter(|&id| v.owns_pet(id)) {
+            for id in (0..DELUXE_PET_COUNT as i32).filter(|&id| v.owns_pet(id)) {
                 out.push((pet_slot_rect(id as usize), VtInput::PetToggle(id)));
             }
         }
         VtView::Setup => {
-            for i in (0..5).filter(|&i| SETUP_CHECKS[i].enabled(tank)) {
+            for i in (0..SETUP_CHECKS.len()).filter(|&i| SETUP_CHECKS[i].enabled(tank)) {
                 out.push((check_rect(i), VtInput::SetupCheck(i)));
             }
         }
@@ -262,16 +278,15 @@ pub fn button_at(v: &VirtualScreen, tank: &VirtualTank, x: i32, y: i32) -> Optio
         .map(|(_, i)| i)
 }
 
-/// A dialog's title (`VV _buy`, `_name_new_fish`, `_welcome_dialog`, the
-/// fish screen's Sell).
+/// A store dialog's title (`VV _buy`, `_name_new_fish`); the other
+/// dialogs' titles are the exe's (`vt_scene::dialog_text`).
 pub fn dialog_title(d: &VtDialog) -> &'static str {
     match d {
-        VtDialog::Welcome => "WELCOME TO VIRTUAL TANK!",
         VtDialog::NotEnoughShells(_) => "Not Enough Shells",
         VtDialog::TankFull => "Fishtank is Full",
         VtDialog::ConfirmBuy(_) => "Confirm Purchase",
         VtDialog::NameFish(_) => "Name Your Fish",
-        VtDialog::SellFish(_) => "Sell Fish?",
+        _ => "",
     }
 }
 
@@ -288,12 +303,18 @@ pub fn dialog_frame(d: &VtDialog) -> (Rect, Vec<(&'static str, Rect)>) {
         VtDialog::TankFull => (360, 230, &["OK"]),
         VtDialog::ConfirmBuy(_) => (330, 170, &["Buy", "Cancel"]),
         VtDialog::NameFish(_) => (400, 225, &["OK", "Cancel"]),
-        VtDialog::SellFish(_) => (340, 200, &["Yes", "No"]),
+        // Deluxe's dialogs: the panel sizes and labels the port picks (the
+        // dialog base's layout of these wasn't decoded). The sell confirm
+        // (0x24) has yes / "Sell"; the rename dialog the naming one's.
+        VtDialog::SellFish(_) | VtDialog::SellBackdrop => (340, 200, &["Sell", "Cancel"]),
+        VtDialog::RenameFish(_) => (400, 225, &["OK", "Cancel"]),
+        VtDialog::Refusal(_) => (360, 200, &["OK"]),
     };
     let (sw, sh) = SCREEN_SIZE;
     let (x, y) = match d {
-        VtDialog::Welcome => ((sw - w) / 2, (sh - h) / 2 + 20),
-        VtDialog::NameFish(_) => (218, 200),
+        // `ShowVirtualDialog`: x = 320 − w/2, y = 70.
+        VtDialog::Welcome => ((sw - w) / 2, 70),
+        VtDialog::NameFish(_) | VtDialog::RenameFish(_) => (218, 200),
         _ => ((sw - w) / 2, (sh - h) / 2),
     };
     let (bw, bh, gap) = (96, 33, 8);

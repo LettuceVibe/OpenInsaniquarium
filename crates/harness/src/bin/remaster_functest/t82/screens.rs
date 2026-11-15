@@ -6,7 +6,7 @@ use crate::reg::{Reg, Skip};
 use insaniquarium_sim::profile::PET_COUNT;
 use insaniquarium_sim::virtual_screen::{SETUP_CHECKS, SetupHelp, SetupSpot, VtButton, VtInput};
 use insaniquarium_sim::virtual_tank::{
-    BACKDROP_NAMES, MoodLabel, NAME_MAX, VirtualTank, mood_label, pet_limit,
+    BACKDROP_NAMES, MoodLabel, VirtualTank, mood_label, pet_limit,
 };
 
 use crate::vt_text;
@@ -99,29 +99,13 @@ pub fn register(r: &mut Reg) {
         let b: Vec<bool> = g.t.fish.iter().map(|f| f.hidden).collect();
         json!({"first_click": a, "second_click": b})
     });
-    // The edit box's rect is the app's layout (`vt_layout::RENAME_EDIT`, what `vt_scene.rs`
-    // draws); the remaster asks for 180×28 and Godot's LineEdit minimum height makes it 31.
-    for (k, typed) in [" Nemo ", "   ", "A name that is exactly 32 chars!"]
-        .into_iter()
-        .enumerate()
-    {
-        r.partial(3592 + k as u32, move || {
-            let mut g = fish_screen(three(), super::SHELLS);
-            g.step(&[VtInput::FishRename]);
-            let prefilled = g.s.text.clone();
-            g.step(&[VtInput::FishRename]);
-            let edits = usize::from(g.s.renaming);
-            // `le.text = typed`: clear the box, type, submit.
-            let mut keys = vec![VtInput::Backspace; prefilled.chars().count()];
-            keys.extend(typed.chars().map(VtInput::Char));
-            keys.push(VtInput::Enter);
-            g.step(&keys);
-            let (x, y, w, h) = super::vt_layout::RENAME_EDIT;
-            json!({"prefilled": prefilled, "max_length": NAME_MAX, "edit_boxes_after_second_click": edits,
-                "name": g.t.fish[0].name, "edit_closed": !g.s.renaming,
-                "rect": ([x, y, w, h].map(f64::from))})
-        });
-    }
+    r.skip_range(
+        3592,
+        3594,
+        Skip::Deviation,
+        "VT follows Deluxe (user's choice 2026-11-15): Rename opens Deluxe's modal naming dialog \
+         (FishNamingDialog), not the remaster's inline edit box",
+    );
     for (n, idx) in [(3595, 0), (3596, 1), (3597, 2)] {
         r.partial(n, move || {
             let mut g = fish_screen(three(), 1000);
@@ -151,6 +135,13 @@ pub fn register(r: &mut Reg) {
         g.step(&[VtInput::FishReturn]);
         json!({"screen": view_name(g.s.view), "size": Rig::size()})
     });
+    // Where Deluxe's Fish Setup differs from the remaster's.
+    for (n, what) in [
+        (3588, "Fish Setup opens with no fish selected; Deluxe's button rects"),
+        (3590, "Fish Setup opens with no fish selected, so Hide acts on nothing"),
+    ] {
+        r.vt_deluxe(n, what);
+    }
     r.skip(3601, Skip::AppLevel, "fish screen drawing");
     // --- pets screen ---
     // The button list and hit count are the app's layout (`vt_layout.rs`).
@@ -185,6 +176,12 @@ pub fn register(r: &mut Reg) {
         json!({"pets": pet_keys(&g.t), "board_pets": b.pets.len() + b.fish_pets.len(),
             "pet_layer_visible_on_pets_screen": on_pets, "pet_layer_visible_on_tank": g.s.pet_layer_visible()})
     });
+    for (n, what) in [
+        (3602, "the Pets button is disabled while no pet is owned"),
+        (3605, "pets chosen on Add/Remove Pets join the tank only on Return"),
+    ] {
+        r.vt_deluxe(n, what);
+    }
     // --- tank setup ---
     for (i, _) in SETUP_CHECKS.iter().enumerate() {
         r.run(3608 + i as u32, move || {
@@ -215,6 +212,17 @@ pub fn register(r: &mut Reg) {
         json!({"initial": s0, "after_click": s1, "after_second_click": g.t.settings.screensaver,
             "buttons": buttons, "clickable": clickable})
     });
+    for n in 3608..=3612 {
+        r.vt_deluxe(n, "Tank Setup's checkboxes apply on Return");
+    }
+    for n in [3613, 3614] {
+        r.vt_deluxe(
+            n,
+            "Tank Setup's checkboxes are never greyed; one for an upgrade not bought shows a \
+             refusal and unchecks",
+        );
+    }
+    r.vt_deluxe(3615, "Deluxe's Tank Setup button rects and order");
     r.run(3616, || {
         let mut t = tank();
         add_fish(&mut t, "guppy");
@@ -353,6 +361,6 @@ pub fn register(r: &mut Reg) {
             .map(|d| vt_text::VtTexts::load(d.root()).mood(f1.mood_label()).to_string())
             .unwrap_or_default();
         json!({"mood_0": mood_0, "mood_6_is_top_label": matches!(mood_label(6, f0.mood_variant), MoodLabel::Top(_)),
-            "has_hometown": !f0.hometown().is_empty(), "interests": f0.interests.len()})
+            "has_hometown": !super::super::t70::model::texts().hometown(f0.hometown).is_empty(), "interests": f0.interests.len()})
     });
 }

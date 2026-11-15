@@ -83,6 +83,17 @@ impl Reg {
     pub fn skip(&mut self, n: u32, why: Skip, note: &str) {
         self.put(n, Entry::Skip(why, note.to_string()));
     }
+    /// Re-register VT test `n` (already registered) as a skip: it compares the remaster's
+    /// Virtual Tank, which the port no longer follows (it follows Deluxe, `docs/re/**`).
+    pub fn vt_deluxe(&mut self, n: u32, what: &str) {
+        let note = format!("VT follows Deluxe (user's choice 2026-11-15): {what}");
+        assert!(
+            self.tests
+                .insert(n, Entry::Skip(Skip::Deviation, note))
+                .is_some(),
+            "T{n:04} was not registered"
+        );
+    }
     /// Skip every test in `a..=b` with the same reason.
     pub fn skip_range(&mut self, a: u32, b: u32, why: Skip, note: &str) {
         for n in a..=b {

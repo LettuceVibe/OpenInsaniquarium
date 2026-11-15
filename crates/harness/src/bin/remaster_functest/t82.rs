@@ -125,10 +125,9 @@ impl Rig {
     /// Fish-screen selection as the remaster reports it: −1 off the fish screen or on an
     /// empty slot.
     pub fn sel_fish(&self) -> i64 {
-        if self.s.view == VtView::Fish && self.s.selected < self.t.fish.len() {
-            self.s.selected as i64
-        } else {
-            -1
+        match self.s.selected {
+            Some(i) if self.s.view == VtView::Fish && self.s.fish_slots[i].is_some() => i as i64,
+            _ => -1,
         }
     }
 
@@ -198,6 +197,10 @@ impl Rig {
             VtDialog::TankFull => vt_store::tank_full(self.t.upgrades.bubbulator).into(),
             VtDialog::ConfirmBuy(s) => off(*s).map(vt_store::confirm).unwrap_or_default(),
             VtDialog::NameFish(_) => vt_store::NAME_PROMPT.into(),
+            // Deluxe's dialogs: their texts are the exe's (the app's `vt_text.rs`).
+            VtDialog::RenameFish(_) | VtDialog::SellBackdrop | VtDialog::Refusal(_) => {
+                String::new()
+            }
         };
         (vt_layout::dialog_title(d).into(), body)
     }

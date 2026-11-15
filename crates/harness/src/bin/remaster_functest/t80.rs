@@ -147,6 +147,8 @@ fn snd(s: Sound) -> &'static str {
         Sound::EvilLaff => "evillaff",
         Sound::Explosion4 => "explosion4",
         Sound::Crowned => "crowned",
+        // Deluxe's button click (the Virtual Tank's sub-screens).
+        Sound::ButtonClick => "buttonclick",
     }
 }
 

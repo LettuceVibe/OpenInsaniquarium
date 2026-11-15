@@ -841,24 +841,6 @@ impl VtFish {
             && (self.feeds_today < FEEDS_PER_DAY || always_show_hungry)
     }
 
-    /// "Likes A, B, and C." (`VM` interests line; the exe's format).
-    pub fn likes(&self) -> String {
-        let i = |k: usize| {
-            vt_bio::INTERESTS
-                .get(self.interests[k].max(0) as usize)
-                .copied()
-                .unwrap_or("")
-        };
-        format!("Likes {}, {}, and {}.", i(0), i(1), i(2))
-    }
-
-    pub fn hometown(&self) -> &'static str {
-        vt_bio::HOMETOWNS
-            .get(self.hometown.max(0) as usize)
-            .copied()
-            .unwrap_or("Virtual Tank")
-    }
-
     pub fn mood_label(&self) -> MoodLabel {
         mood_label(self.mood, self.mood_variant)
     }
@@ -1710,7 +1692,7 @@ fn parse_fish(id: u32, fields: &[(String, String)]) -> Option<VtFish> {
     let interests: Vec<i32> = get("interests").map(split).unwrap_or_default();
     let mut ints = [0; 3];
     for (k, v) in interests.into_iter().take(3).enumerate() {
-        ints[k] = v.clamp(0, vt_bio::INTERESTS.len() as i32 - 1);
+        ints[k] = v.clamp(0, vt_bio::INTEREST_COUNT as i32 - 1);
     }
     Some(VtFish {
         id,
@@ -1752,7 +1734,7 @@ fn parse_fish(id: u32, fields: &[(String, String)]) -> Option<VtFish> {
         x: num("x", 100),
         y: num("y", 150),
         hidden: flag("hidden"),
-        hometown: num("hometown", 1).clamp(0, vt_bio::HOMETOWNS.len() as i32 - 1),
+        hometown: num("hometown", 1).clamp(0, vt_bio::HOMETOWN_COUNT as i32 - 1),
         interests: ints,
         mood_variant: num("mood_variant", 0),
         special: flag("special"),
@@ -2071,8 +2053,8 @@ mod tests {
         assert!(f.money_back && !f.gold && f.born_time == 43_210_000);
         assert!(f.interests[0] != f.interests[1] && f.interests[1] != f.interests[2]);
         assert!(f.interests.iter().all(|&i| (0..331).contains(&i)));
-        assert_eq!(vt_bio::HOMETOWNS.len() as u32, HOMETOWN_ROLL + 1);
-        assert_eq!(vt_bio::INTERESTS.len() as u32, INTEREST_ROLL);
+        assert_eq!(vt_bio::HOMETOWN_COUNT as u32, HOMETOWN_ROLL + 1);
+        assert_eq!(vt_bio::INTEREST_COUNT as u32, INTEREST_ROLL);
     }
 
     #[test]

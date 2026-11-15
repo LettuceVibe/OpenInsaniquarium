@@ -23,6 +23,7 @@ struct Shot {
     sheets: scene::Sheets,
     fonts: Fonts,
     menus: MenuArt,
+    texts: insaniquarium_app::vt_text::VtTexts,
     out: Option<std::path::PathBuf>,
 }
 
@@ -33,7 +34,7 @@ impl Shot {
         if let Screen::Virtual(v) = &game.screen
             && let Some(d) = &v.dialog
         {
-            let (header, body, labels) = vt_scene::dialog_text(d, v, &game.virtual_tank);
+            let (header, body, labels) = vt_scene::dialog_text(d, v, &game.virtual_tank, &self.texts);
             let (panel, buttons) = vt_scene::dialog_frame(d);
             let l = Layer::VtDialog {
                 header,
@@ -95,6 +96,7 @@ fn renders_the_virtual_tank_screens() {
         images,
         fonts: Fonts::load(&data),
         menus: MenuArt::load(&data),
+        texts: insaniquarium_app::vt_text::VtTexts::load(data.root()),
         out: std::env::var_os("VT_RENDER_OUT").map(std::path::PathBuf::from),
     };
 
@@ -186,9 +188,16 @@ fn renders_the_virtual_tank_screens() {
     assert!(bought >= 5, "bought {bought} fish");
     assert_eq!(game.virtual_tank.fish[0].name, "Bubbles");
 
-    // Back in the tank: pellets, the feed bar's foods, time to eat.
+    // Back in the tank: pellets, the food strip's foods, time to eat.
     game.step_virtual(&[VtInput::StoreBack], DAY);
+    let cells = |game: &Game| match &game.screen {
+        Screen::Virtual(v) => v.feed_cells(&game.virtual_tank),
+        _ => Vec::new(),
+    };
+    let strip = |game: &Game| matches!(&game.screen, Screen::Virtual(v) if v.feed_bar);
+    assert!(cells(&game).len() > 1, "the bought fish eat more than one diet");
     game.step_virtual(&[VtInput::Bar(VtButton::Feed)], DAY);
+    assert!(strip(&game), "Feed opens the strip");
     for t in 0..400 {
         let mut inputs = Vec::new();
         if t % 40 == 0 {
@@ -196,16 +205,12 @@ fn renders_the_virtual_tank_screens() {
                 x: 150 + t % 300,
                 y: 200,
             });
-            for o in game.virtual_tank.feed_bar_options() {
-                inputs.push(VtInput::Feed(o));
-            }
+            inputs.extend(cells(&game).into_iter().map(VtInput::Feed));
         }
         game.step_virtual(&inputs, DAY);
     }
-    // A fresh feed-bar food of each special kind, drawn as it enters.
-    let specials: Vec<VtInput> = game
-        .virtual_tank
-        .feed_bar_options()
+    // A fresh food of each special kind, drawn as it enters.
+    let specials: Vec<VtInput> = cells(&game)
         .into_iter()
         .filter(|&o| o > 0)
         .map(VtInput::Feed)
@@ -217,35 +222,34 @@ fn renders_the_virtual_tank_screens() {
         tank.cels
             .iter()
             .any(|c| c.sheet == "IMAGE_FOOD" && c.size == Some((17, 17))),
-        "feed-bar foods"
+        "special foods"
     );
-    assert!(has_cel(&tank, "IMAGE_MENUBAR"));
-    assert!(has_cel(&tank, "IMAGE_PETBTNU"), "feed bar options");
+    assert!(has_cel(&tank, "IMAGE_TROPHYBAR"));
+    assert!(!has_cel(&tank, "IMAGE_MENUBAR"));
+    assert!(has_cel(&tank, "IMAGE_TROPHYBUTTONS"));
+    assert!(has_cel(&tank, "IMAGE_PETBTNU"), "food strip cells");
+    // Feed again closes the strip.
+    game.step_virtual(&[VtInput::Bar(VtButton::Feed)], DAY);
+    assert!(!strip(&game));
 
     game.step_virtual(&[VtInput::Bar(VtButton::Fish)], DAY);
     assert_eq!(view(&game), VtView::Fish);
     game.step_virtual(&[VtInput::FishSelect(1)], DAY);
     let fish = shot.save(&game, "07_fish_screen", Some((68, 81)));
     assert!(has_cel(&fish, "IMAGE_PETBUTTON"));
-    // The card's preview (z 1.0, centred on (320, 125)) swims: its cel
-    // changes as the screen ticks; the slot icons (z 0.92) stay on cel 2.
-    let preview_cols = |f: &Frame| -> Vec<i32> {
-        f.cels
-            .iter()
-            .filter(|c| c.z == 1.0 && c.y < 125 && c.y + 60 > 125)
-            .map(|c| c.col)
-            .collect()
+    // The card's preview (z 5.3, at (280, 85)) and the slot icons (z 1.1)
+    // swim: their cels change as the screen ticks.
+    let cols = |f: &Frame, z: f32| -> Vec<i32> {
+        f.cels.iter().filter(|c| c.z == z).map(|c| c.col).collect()
     };
-    let before = preview_cols(&fish);
+    let (before, slots) = (cols(&fish, 5.3), cols(&fish, 1.1));
     assert!(!before.is_empty(), "preview drawn");
+    assert!(!slots.is_empty(), "slot icons drawn");
     game.step_virtual(&[], DAY);
     game.step_virtual(&[], DAY);
-    let after = preview_cols(&shot.frame(&game, Some((68, 81))));
-    assert_ne!(before, after, "preview animates");
-    assert!(
-        fish.cels.iter().filter(|c| c.z == 0.92).all(|c| c.col == 2),
-        "slot icons still"
-    );
+    let later = shot.frame(&game, Some((68, 81)));
+    assert_ne!(before, cols(&later, 5.3), "preview animates");
+    assert_ne!(slots, cols(&later, 1.1), "slot icons animate");
     game.step_virtual(&[VtInput::FishSell], DAY);
     shot.save(&game, "08_sell", None);
     game.step_virtual(&[VtInput::DialogOk], DAY);
@@ -293,9 +297,11 @@ fn renders_the_virtual_tank_screens() {
     game.step_virtual(&[VtInput::SetupHover(spot), VtInput::SetupCheck(0)], DAY);
     let setup = shot.save(&game, "13_setup", Some((400, 159)));
     assert!(has_cel(&setup, "IMAGE_UNCHECKED") && has_cel(&setup, "IMAGE_CHECKED"));
-    assert!(!game.virtual_tank.settings.show_names);
+    assert!(setup.cels.iter().any(|c| c.sheet.starts_with("IMAGE_TANKBACKDROP")));
+    assert!(game.virtual_tank.settings.show_names, "applies on Return");
     game.step_virtual(&[VtInput::SetupReturn], DAY);
     assert_eq!(view(&game), VtView::Tank);
+    assert!(!game.virtual_tank.settings.show_names);
 
     // Same state, same frame.
     let a = render(&shot.frame(&game, None), &shot.sheets);

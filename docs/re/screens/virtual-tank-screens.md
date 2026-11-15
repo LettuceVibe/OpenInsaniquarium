@@ -556,6 +556,19 @@ The target folder was not decoded. 0x54aaa7/0x54d137 touch SCRNSAVE.EXE.
 
 `static`
 
+## Deviations
+
+Where the port (`virtual_screen.rs`, `vt_scene.rs`, `vt_layout.rs`, `vt_text.rs`) does not yet draw or act as above:
+
+- **Screensaver:** the port has none. Tank Setup's Screensaver button only flips the stored flag, and the status line reads it.
+- **Guessed looks:** the tooltip box (a pale box with black FONT_TINY), the disabled top-bar button (drawn at alpha 120), the food strip's pressed cell (PETBTNU at +1, +1; no PETBTND exists) and the CLOSE button's spot (536, 77, 94, 28) were not decoded. Sell's width in Fish Setup (62) and the dialogs' panel sizes are the port's.
+- **Welcome dialog:** the intro and the three rows are drawn as text paragraphs, without the row icons and captions (their offsets were not decoded).
+- **Fish Setup:** the junior-suffix line split is not done; the info rows step H + L (the spec's "+L" read as after the value line); the birth-date label is never used (purchase date always). The date is the port's "Mon DD YYYY", which is what strftime 0x5a50c8 ("%b %d %Y") gives in the C locale.
+- **Pets:** Return rebuilds the tank's pets as a whole, so pets that stay are placed afresh. The Pets button is enabled when any VT pet (0..23) is owned (`profile+0x18` was not traced).
+- **Checkbox labels:** all but the hungry one (0x5a55b0 / 0x5a55a0) are the port's short labels, as their string addresses were not given; the status line's enabled/disabled words are the port's.
+
+`guess`
+
 ## Open questions
 
 - Whether the Fish Setup Menu (id 101) and the VT pets Menu (id 100) are added to the widget manager. The add calls for those screens were not found.

@@ -1208,6 +1208,7 @@ impl Board {
         // purchase on mouse-down (shop-bar.md#input-path). remaster: C43,
         // they are the view's, not the board's (`Self::apply_inputs`).
         if !self.rules.remaster
+            && !self.virtual_mode
             && let Some(slot) = self.shop.hit(x, y)
         {
             return self.purchase(slot);
@@ -1407,8 +1408,9 @@ impl Board {
         if !(31..=586).contains(&x) || !(61..=399).contains(&y) || self.food_lockout > 0 {
             return ClickResult::Ignored;
         }
-        // An armed star potion drops for free (`0x00543b68`).
-        if !self.potion_armed {
+        // An armed star potion drops for free (`0x00543b68`); so does every
+        // Virtual Tank pellet (`0x00540b30` in mode 5).
+        if !self.potion_armed && !self.virtual_mode {
             if self.money < self.food_price {
                 // TODO(spec): buzzer, money flash and "out of money" handling.
                 return ClickResult::TooPoor;
@@ -1469,11 +1471,15 @@ impl Board {
         } else {
             0
         };
-        if self.money < self.food_price {
-            // TODO(spec): buzzer, money flash and "out of money" handling.
-            return ClickResult::TooPoor;
+        // The Virtual Tank's pellets are free (`0x00540b30` returns at once
+        // in mode 5, virtual-tank-screens.md#clicks-on-the-tank).
+        if !self.virtual_mode {
+            if self.money < self.food_price {
+                // TODO(spec): buzzer, money flash and "out of money" handling.
+                return ClickResult::TooPoor;
+            }
+            self.money -= self.food_price;
         }
-        self.money -= self.food_price;
         self.add_food_delay(fx, fy, delay)
     }
 
@@ -3351,7 +3357,7 @@ impl Board {
         if self.foods.len() as i32 >= self.max_food + extra {
             // The refund `0x0053c280`: not with aliens in, nor while a star
             // potion is armed (a guppy click still paid; food.md#dropping-food).
-            if !self.has_aliens && !self.potion_armed {
+            if !self.has_aliens && !self.potion_armed && !self.virtual_mode {
                 self.money += self.food_price;
             }
             // `AddFood` (`0x00543386`): on 1-1 the one-pellet hint; on 1-2,

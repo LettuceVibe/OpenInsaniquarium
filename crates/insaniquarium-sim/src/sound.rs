@@ -67,6 +67,9 @@ pub enum Sound {
     Explosion4,
     /// A Virtual Tank guppy is crowned (`0x115`).
     Crowned,
+    /// `SOUND_BUTTONCLICK` (0x105): a button's mouse-down (Virtual Tank
+    /// screens, `virtual-tank-screens.md`).
+    ButtonClick,
 }
 
 impl Sound {
@@ -130,6 +133,7 @@ impl Sound {
             Sound::EvilLaff => 0x11c,
             Sound::Explosion4 => 0x11f,
             Sound::Crowned => 0x115,
+            Sound::ButtonClick => 0x105,
         }
     }
 
@@ -154,7 +158,8 @@ impl Sound {
             | Sound::TapGlass
             | Sound::Guffaw
             | Sound::Interfer
-            | Sound::EvilLaff => None,
+            | Sound::EvilLaff
+            | Sound::ButtonClick => None,
             s => Some(s.sample_id()),
         }
     }
@@ -218,6 +223,7 @@ impl Sound {
             Sound::EvilLaff => "SOUND_EVILLAFF",
             Sound::Explosion4 => "SOUND_EXPLOSION4",
             Sound::Crowned => "SOUND_CROWNED",
+            Sound::ButtonClick => "SOUND_BUTTONCLICK",
         }
     }
 

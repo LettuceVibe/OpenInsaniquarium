@@ -8,7 +8,7 @@
 //! (`docs/remaster-port/virtual-tank.md` §6), so the remaster's record-level
 //! `step`/`step_feeding` tests are skipped as deviations.
 
-mod model;
+pub(crate) mod model;
 mod players;
 mod profiles;
 mod store;

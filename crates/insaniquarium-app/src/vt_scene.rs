@@ -1,71 +1,37 @@
-//! The Virtual Tank's screens (remaster port,
-//! `docs/remaster-port/virtual-tank.md` §5): the tank with its menubar and
-//! feed bar, the store, the fish screen (with Rename), the pets screen and
-//! Tank Setup, and the "Name Your Fish" dialog. A child module of `scene`, so
-//! it shares the cel helpers and the text caches.
+//! The Virtual Tank's screens: the tank with its top bar and food strip,
+//! Fish Setup, Add/Remove Pets and Tank Setup as Deluxe draws them
+//! (`docs/re/screens/virtual-tank-screens.md`), the store (remaster port,
+//! `docs/remaster-port/virtual-tank.md` §5) and the dialogs' texts. A child
+//! module of `scene`, so it shares the cel helpers and the text caches.
 //!
-//! The layout constants here are also what the app hit-tests against
-//! ([`button_at`], [`store_slot_at`]). Coordinates are the 640×480 frame.
-//! The remaster's own VT art (`virtualbar`, `virtualicons`, `storebg`) is
-//! not in the original install; the original's menubar, buttons and
-//! `IMAGE_STORESCREEN` stand in (spec §5.2).
+//! The layout constants are `vt_layout.rs`'s (also what the app hit-tests
+//! against). Coordinates are the 640×480 frame. Game text comes from the
+//! player's exe (`vt_text.rs`).
 
 use super::*;
 
-use insaniquarium_sim::profile::PET_COUNT;
+use insaniquarium_sim::pet_screen::PetScreen;
 use insaniquarium_sim::virtual_screen::{
-    FISH_SLOTS, HINT, POPUP_TICKS, PetCard, SETUP_CHECKS, VirtualScreen, VtButton,
-    VtDialog, VtView,
+    FISH_SLOTS, INFO_FADE, POPUP_TICKS, Refusal, SETUP_CHECKS, SetupCheck, VirtualScreen,
+    VtButton, VtDialog, VtView,
 };
 use insaniquarium_sim::virtual_tank::{Species, VirtualTank, VtFish, purchase_date};
 use insaniquarium_sim::vt_bio;
 use insaniquarium_sim::vt_store::{self, OfferKind, Upgrade};
 
+use crate::vt_text::{VtStr, VtTexts};
+
 // -- Layout (shared with the functest harness: `vt_layout.rs`) -----------------
 
 pub use crate::vt_layout::{
-    CHECK_Y, FEED_CLOSE, FEED_STRIP, FISH_CARD, FISH_HIDE, FISH_HIDE_ALL, FISH_RENAME,
-    FISH_RETURN, FISH_SELL, LEFT_ITEMS, LEFT_PRICE_Y, PET_CARD, PETS_RETURN, PLATE_LEFT,
-    PLATE_RIGHT, PLATE_TOP, RENAME_EDIT, RIGHT_ITEM, SETUP_NEXT, SETUP_PREV, SETUP_RETURN,
-    SETUP_SCREENSAVER, SETUP_SELL, STORE_BACK, TOP_X, TOP_Y, bay_rect, button_at, buttons,
-    check_rect, dialog_frame, dialog_title, feed_option_rect, fish_slot_centre, fish_slot_rect,
-    hits, inside, pet_at, pet_slot_centre, setup_spot_at, store_slot_at, store_slot_rect,
-    vt_backdrop_images,
+    BACKDROP_PICTURE, FEED_CLOSE, FEED_STRIP, FISH_CARD, FISH_HIDE, FISH_HIDE_ALL, FISH_PREVIEW,
+    FISH_RENAME, FISH_RETURN, FISH_SELL, LEFT_ITEMS, LEFT_PRICE_Y, PETS_RETURN, PLATE_LEFT,
+    PLATE_RIGHT, PLATE_TOP, RIGHT_ITEM, SETUP_NEXT, SETUP_PREV, SETUP_RETURN, SETUP_SCREENSAVER,
+    SETUP_SELL, STORE_BACK, TANK_CHOOSER, TOP_X, TOP_Y, bay_at, bay_rect, button_at, buttons,
+    check_rect, dialog_frame, dialog_title, feed_option_rect, fish_slot_at, fish_slot_centre,
+    fish_slot_rect, hits, inside, pet_at, pet_slot_centre, pet_slot_rect, setup_spot_at,
+    store_slot_at, store_slot_rect, vt_backdrop_images,
 };
-
-/// Pet names by profile id (short UI labels; `GD PET_NAMES`).
-const PET_NAMES: [&str; PET_COUNT] = [
-    "Stinky",
-    "Niko",
-    "Itchy",
-    "Prego",
-    "Zorf",
-    "Clyde",
-    "Vert",
-    "Rufus",
-    "Meryl",
-    "Wadsworth",
-    "Seymour",
-    "Shrapnel",
-    "Gumbo",
-    "Blip",
-    "Rhubarb",
-    "Nimbus",
-    "Amp",
-    "Gash",
-    "Angie",
-    "Presto",
-    "Brinkley",
-    "Nostradamus",
-    "Stanley",
-    "Walter",
-    // remaster: tank 6's pets.
-    "Momo",
-    "Iris",
-    "Taro",
-    "Riff",
-    "Puck",
-];
 
 /// A pet's `IMAGE_SCL_*` icon (10 cels across).
 pub(crate) fn pet_scl(id: i32) -> Option<&'static str> {
@@ -77,33 +43,83 @@ fn edit_line(text: &str) -> String {
     format!("{text}_")
 }
 
-/// A dialog's header, body and button labels (`ST` texts, `VV 450–480`,
-/// `VV 532`); the title, labels and panel are [`dialog_frame`]'s.
+/// A dialog's header, body and button labels; the panel and its buttons
+/// are [`dialog_frame`]'s. The store's texts are `vt_store`'s; every other
+/// dialog's are the exe's (`texts`).
 pub fn dialog_text(
     d: &VtDialog,
     v: &VirtualScreen,
     tank: &VirtualTank,
+    texts: &VtTexts,
 ) -> (String, String, Vec<String>) {
     let offer = |s: usize| v.stock.as_ref().and_then(|st| st.slots.get(s));
-    let body = match d {
-        VtDialog::Welcome => "Customize your very own virtual aquarium!\n\nBuy all sorts of fish in the Store.  Virtual fish never die, but try to take good care of them.\n\nUse shells to buy fish -- you can earn shells in every game mode!\n\nMake Virtual Tank your screensaver!  Click on the Tank button to set it up."
-            .into(),
-        VtDialog::NotEnoughShells(s) => offer(*s).map(vt_store::not_enough).unwrap_or_default(),
-        VtDialog::TankFull => vt_store::tank_full(tank.upgrades.bubbulator).into(),
+    let t = |s: VtStr| texts.get(s).to_string();
+    let (title, body) = match d {
+        // `VirtualDialog` (0x27): the intro and the three rows (their icons
+        // and captions' pixel offsets weren't decoded).
+        VtDialog::Welcome => (
+            t(VtStr::WelcomeTitle),
+            [
+                VtStr::WelcomeIntro,
+                VtStr::WelcomeStore,
+                VtStr::WelcomeShells,
+                VtStr::WelcomeTank,
+            ]
+            .map(|s| texts.get(s))
+            .join("\n\n"),
+        ),
+        VtDialog::NotEnoughShells(s) => (
+            dialog_title(d).into(),
+            offer(*s).map(vt_store::not_enough).unwrap_or_default(),
+        ),
+        VtDialog::TankFull => (
+            dialog_title(d).into(),
+            vt_store::tank_full(tank.upgrades.bubbulator).into(),
+        ),
         // The line edit is drawn as a text line with a caret.
-        VtDialog::NameFish(_) => format!("{}\n\n{}", vt_store::NAME_PROMPT, edit_line(&v.text)),
-        VtDialog::ConfirmBuy(s) => offer(*s).map(vt_store::confirm).unwrap_or_default(),
+        VtDialog::NameFish(_) => (
+            dialog_title(d).into(),
+            format!("{}\n\n{}", vt_store::NAME_PROMPT, edit_line(&v.text)),
+        ),
+        VtDialog::ConfirmBuy(s) => (
+            dialog_title(d).into(),
+            offer(*s).map(vt_store::confirm).unwrap_or_default(),
+        ),
+        // FishNamingDialog: the prompt and the edit.
+        VtDialog::RenameFish(_) => (
+            String::new(),
+            format!("{}\n\n{}", t(VtStr::RenamePrompt), edit_line(&v.text)),
+        ),
+        // Dialog 0x24: the confirm text, plus the note for a breeder whose
+        // baby is in the tank.
         VtDialog::SellFish(id) => {
-            let note = if tank.fish(*id).is_some_and(|f| f.species == Species::Breeder) {
-                "\n\nNote that selling the mama fish will not sell her baby fish."
+            let note = if tank.baby_of(*id).is_some() {
+                t(VtStr::SellBreederNote)
             } else {
-                ""
+                String::new()
             };
-            format!("Are you sure you want to sell your fish?{note}")
+            (t(VtStr::SureTitle), format!("{}{note}", t(VtStr::SellFishText)))
         }
+        VtDialog::SellBackdrop => (
+            t(VtStr::SureTitle),
+            texts.format(VtStr::SellBackdropText, insaniquarium_sim::virtual_screen::BACKDROP_REFUND),
+        ),
+        VtDialog::Refusal(r) => match r {
+            Refusal::NoBubbulator => (t(VtStr::UnavailableTitle), t(VtStr::NeedBubbulator)),
+            Refusal::NoAttractor => (t(VtStr::UnavailableTitle), t(VtStr::NeedAttractor)),
+            Refusal::OnlyBackdrop => (t(VtStr::NotAllowedTitle), t(VtStr::OnlyBackdrop)),
+        },
     };
-    let labels = dialog_frame(d).1.iter().map(|(l, _)| l.to_string()).collect();
-    (dialog_title(d).into(), body, labels)
+    let labels = dialog_frame(d)
+        .1
+        .iter()
+        .map(|(l, _)| match *l {
+            "OK" => t(VtStr::Ok),
+            "Sell" => t(VtStr::Sell),
+            l => l.to_string(),
+        })
+        .collect();
+    (title, body, labels)
 }
 
 // -- Text and composite images -----------------------------------------------
@@ -121,9 +137,11 @@ enum V {
     Top,
     /// `y` is the line's middle.
     Mid,
+    /// `y` is the baseline (SexyApp's `DrawString`).
+    Base,
 }
 
-/// A text line: font, text, anchor, colour, depth.
+/// A text line: font, text, anchor, colour, depth, opacity.
 struct Label {
     font: RoundFont,
     text: String,
@@ -133,6 +151,7 @@ struct Label {
     v: V,
     colour: [u8; 3],
     z: f32,
+    alpha: u8,
 }
 
 fn label(
@@ -153,6 +172,7 @@ fn label(
         v,
         colour,
         z,
+        alpha: 255,
     }
 }
 
@@ -164,6 +184,10 @@ type Placed = (Pic, i32, i32, f32);
 enum Pic {
     /// A solid rectangle.
     Fill([u8; 3], i32, i32),
+    /// A black rectangle at this opacity.
+    Shade(u8, i32, i32),
+    /// A 1-px outline (RGB).
+    Outline([u8; 3], i32, i32),
     /// Cel `cel` of `cels` across of `image`, as a 3×3 box `w`×`h`.
     Boxed {
         image: &'static str,
@@ -172,28 +196,64 @@ enum Pic {
         w: i32,
         h: i32,
     },
-    /// The first-visit hint line (as the board's message line).
-    Hint,
+    /// A screen's static layer (its frame, holes and title), 640×480.
+    Background(Bg),
 }
 
-const LABEL_GOLD: [u8; 3] = [255, 199, 0];
-const BUTTON_LABEL: [u8; 3] = [255, 245, 128];
+/// The sub-screens' static layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Bg {
+    Fish,
+    Pets,
+    Setup,
+}
 
-/// A `MAINBUTTON` 9-slice button (hover = the second third) and its label.
+const LABEL_GOLD: [u8; 3] = [255, 200, 0];
+const BUTTON_LABEL: [u8; 3] = [255, 245, 128];
+/// The bar labels' colour (`MenuButtonWidget`, (110, 250, 110)).
+const BAR_GREEN: [u8; 3] = [110, 250, 110];
+/// The hungry name colour (`GameObject::DrawName`).
+const HUNGRY_NAME: [u8; 3] = [214, 207, 41];
+const WHITE: [u8; 3] = [255; 3];
+
+/// A button's art: `IMAGE_MAINBUTTON` and its left / centre / right
+/// pieces (3 cels: up, over, down) or `IMAGE_DIALOGBUTTON`.
+fn button_art(input: insaniquarium_sim::virtual_screen::VtInput) -> &'static str {
+    use insaniquarium_sim::virtual_screen::VtInput as I;
+    match input {
+        I::FishHide | I::SetupPrev => "IMAGE_LEFTBUTTON",
+        I::FishRename | I::SetupSell => "IMAGE_CENTERBUTTON",
+        I::FishSell | I::SetupNext => "IMAGE_RIGHTBUTTON",
+        I::FishReturn | I::SetupReturn | I::SetupScreensaver | I::FeedClose => {
+            "IMAGE_DIALOGBUTTON"
+        }
+        _ => "IMAGE_MAINBUTTON",
+    }
+}
+
+/// A 3-cel 9-slice button (over / down = the second / third cel) and its
+/// label.
+#[allow(clippy::too_many_arguments)]
 fn button(
     r: Rect,
+    image: &'static str,
     text: &str,
     cursor: Option<(i32, i32)>,
-    enabled: bool,
+    down: bool,
     z: f32,
     pics: &mut Vec<Placed>,
     labels: &mut Vec<Label>,
 ) {
-    let hot = enabled && cursor.is_some_and(|c| inside(r, c));
+    let hot = cursor.is_some_and(|c| inside(r, c));
+    let cel = match (hot, down) {
+        (true, true) => 2,
+        (true, false) => 1,
+        _ => 0,
+    };
     pics.push((
         Pic::Boxed {
-            image: "IMAGE_MAINBUTTON",
-            cel: u32::from(hot),
+            image,
+            cel,
             cels: 3,
             w: r.2,
             h: r.3,
@@ -202,20 +262,128 @@ fn button(
         r.1,
         z,
     ));
-    let colour = if enabled {
-        BUTTON_LABEL
-    } else {
-        [130, 130, 110]
-    };
     labels.push(label(
         RoundFont::J10,
         text,
         (r.0 + r.2 / 2, r.1 + r.3 / 2),
         H::Centre,
         V::Mid,
-        colour,
+        BUTTON_LABEL,
         z + 0.01,
     ));
+}
+
+/// Word-wrap `text` to `width` px in `font` (the screens' word-wrapped
+/// texts), each paragraph on its own.
+fn wrap(fonts: &Fonts, font: RoundFont, text: &str, width: i32) -> Vec<String> {
+    let f = match font {
+        RoundFont::J15 => fonts.hatch_fonts.as_ref().map(|f| &f[1]),
+        RoundFont::J12 => fonts.hatch_fonts.as_ref().map(|f| &f[2]),
+        RoundFont::J10 => fonts.hatch_fonts.as_ref().map(|f| &f[3]),
+        RoundFont::Tiny => fonts.tiny.as_ref(),
+        _ => None,
+    };
+    text.split('\n')
+        .flat_map(|p| match f {
+            Some(f) => f.wrap(p, width),
+            None => vec![p.to_string()],
+        })
+        .collect()
+}
+
+/// A font's line height (12 without the font).
+fn line_height(fonts: &Fonts, font: RoundFont) -> i32 {
+    let f = match font {
+        RoundFont::J15 => fonts.hatch_fonts.as_ref().map(|f| &f[1]),
+        RoundFont::J12 => fonts.hatch_fonts.as_ref().map(|f| &f[2]),
+        RoundFont::J10 => fonts.hatch_fonts.as_ref().map(|f| &f[3]),
+        RoundFont::Tiny => fonts.tiny.as_ref(),
+        _ => None,
+    };
+    f.map_or(12, ImageFont::height)
+}
+
+/// Lines word-wrapped and centred in the box (x, y, w): each line
+/// centred on x + w/2, from y down.
+#[allow(clippy::too_many_arguments)]
+fn wrapped(
+    fonts: &Fonts,
+    font: RoundFont,
+    text: &str,
+    (x, y, w): (i32, i32, i32),
+    colour: [u8; 3],
+    z: f32,
+    alpha: u8,
+    labels: &mut Vec<Label>,
+) {
+    let lh = line_height(fonts, font);
+    for (k, l) in wrap(fonts, font, text, w).into_iter().enumerate() {
+        let mut lb = label(font, l, (x + w / 2, y + lh * k as i32), H::Centre, V::Top, colour, z);
+        lb.alpha = alpha;
+        labels.push(lb);
+    }
+}
+
+
+/// A button's label: the exe's, by what the button does.
+fn button_text(
+    b: &crate::vt_layout::VtBtn,
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    texts: &VtTexts,
+) -> String {
+    use insaniquarium_sim::virtual_screen::VtInput as I;
+    let s = match b.input {
+        I::FeedClose => VtStr::FoodClose,
+        I::FishHideAll if v.any_slot_shown(tank) => VtStr::HideAll,
+        I::FishHideAll => VtStr::ShowAll,
+        I::FishReturn | I::PetsReturn | I::SetupReturn => VtStr::ReturnToTank,
+        I::FishHide => {
+            let hidden = v
+                .selected_fish()
+                .and_then(|id| tank.fish(id))
+                .is_some_and(|f| f.hidden);
+            if hidden { VtStr::Show } else { VtStr::Hide }
+        }
+        I::FishRename => VtStr::Rename,
+        I::FishSell | I::SetupSell => VtStr::Sell,
+        I::SetupScreensaver => VtStr::Screensaver,
+        I::SetupPrev => VtStr::Prev,
+        I::SetupNext => VtStr::Next,
+        // The store's (vti-store's).
+        _ => return b.text.to_string(),
+    };
+    texts.get(s).to_string()
+}
+
+/// A top-bar button's label and tooltip (`0x53e280`'s table).
+fn bar_texts(b: VtButton) -> (VtStr, VtStr) {
+    match b {
+        VtButton::Store => (VtStr::CaptionStore, VtStr::TipStore),
+        VtButton::Fish => (VtStr::LabelFish, VtStr::TipFish),
+        VtButton::Pets => (VtStr::LabelPets, VtStr::TipPets),
+        VtButton::Feed => (VtStr::LabelFeed, VtStr::TipFeed),
+        VtButton::Tank => (VtStr::CaptionTank, VtStr::TipTank),
+        VtButton::Back => (VtStr::LabelBack, VtStr::TipBack),
+    }
+}
+
+/// The current view's buttons, drawn with their art and the exe's labels.
+#[allow(clippy::too_many_arguments)]
+fn view_buttons(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    texts: &VtTexts,
+    cursor: Option<(i32, i32)>,
+    down: bool,
+    z: f32,
+    pics: &mut Vec<Placed>,
+    labels: &mut Vec<Label>,
+) {
+    for b in buttons(v, tank) {
+        let text = button_text(&b, v, tank, texts);
+        button(b.rect, button_art(b.input), &text, cursor, down, z, pics, labels);
+    }
 }
 
 /// Everything textual and composited the current view shows.
@@ -224,626 +392,314 @@ fn overlay(
     tank: &VirtualTank,
     shells: i32,
     cursor: Option<(i32, i32)>,
+    down: bool,
+    fonts: &Fonts,
     help: &str,
-    mood: &str,
 ) -> (Vec<Placed>, Vec<Label>) {
+    let texts = &fonts.vt_texts;
     let mut pics = Vec::new();
     let mut labels = Vec::new();
     match v.view {
-        VtView::Tank => {
-            // Bay labels (`Pix118Bold`, (0.72, 1, 0.75), y 52).
-            for (i, b) in VtButton::ALL.into_iter().enumerate() {
-                let (x, y, w, _) = bay_rect(i);
-                let c = if b.enabled() {
-                    [184, 255, 191]
-                } else {
-                    [110, 130, 110]
-                };
-                labels.push(label(
-                    RoundFont::Tiny,
-                    b.label(),
-                    (x + w / 2, y + 45),
-                    H::Centre,
-                    V::Top,
-                    c,
-                    5.3,
-                ));
-            }
-            // Shells where the money goes, in mode 5's colour
-            // (`shop-bar.md`: (250, 155, 150)).
-            labels.push(label(
-                RoundFont::C12,
-                shells.to_string(),
-                (615, 40),
-                H::Right,
-                V::Top,
-                [250, 155, 150],
-                5.3,
-            ));
-            // remaster: the remaster's bar has a "Virtual Tank" plaque; the
-            // original bar's tank label spot says it instead.
-            labels.push(label(
-                RoundFont::C12,
-                "Virtual Tank",
-                (15, 458),
-                H::Left,
-                V::Top,
-                [165, 140, 80],
-                5.3,
-            ));
-            if v.feed_bar {
-                let (x, y, w, h) = FEED_STRIP;
-                pics.push((
-                    Pic::Boxed {
-                        image: "IMAGE_SCREENTITLE",
-                        cel: 0,
-                        cels: 1,
-                        w,
-                        h,
-                    },
-                    x,
-                    y,
-                    5.5,
-                ));
-                labels.push(label(
-                    RoundFont::J12,
-                    "Select Food",
-                    (66, 91),
-                    H::Centre,
-                    V::Mid,
-                    LABEL_GOLD,
-                    5.6,
-                ));
-                button(
-                    FEED_CLOSE,
-                    "Close",
-                    cursor,
-                    true,
-                    5.6,
-                    &mut pics,
-                    &mut labels,
-                );
-            }
-            if tank.settings.show_names {
-                for f in tank.fish.iter().filter(|f| !f.hidden) {
-                    if let Some((x, y)) = v.body(f.id) {
-                        let (cx, cy) = body_centre(f, x, y);
-                        labels.push(label(
-                            RoundFont::J10,
-                            f.name.to_uppercase(),
-                            (cx, cy + 36),
-                            H::Centre,
-                            V::Top,
-                            [255, 217, 51],
-                            3.5,
-                        ));
-                    }
-                }
-            }
-            // "+N" after a pickup: rising 30 px/s, left-aligned on its
-            // baseline at the drop's top-left (`VV _draw_tank` 1277).
-            for p in &v.popups {
-                let rise = p.age * 30 * 28 / 1000;
-                if p.age < POPUP_TICKS {
-                    labels.push(label(
-                        RoundFont::J12,
-                        p.reason.map_or_else(|| format!("+{}", p.shells), str::to_string),
-                        (p.x, p.y - 12 - rise),
-                        H::Left,
-                        V::Top,
-                        [255, 240, 120],
-                        3.6,
-                    ));
-                }
-            }
-            if v.hint > 0 {
-                let (x, y, _) = MESSAGE_RECT;
-                pics.push((Pic::Hint, x, y, 5.7));
-            }
-        }
+        VtView::Tank => tank_overlay(v, tank, shells, cursor, down, fonts, &mut pics, &mut labels),
         VtView::Store => {
-            // Behind the store's windows (the remaster's `storebg`).
-            pics.push((Pic::Fill([10, 40, 70], 640, 480), 0, 0, -1.0));
-            if let Some(stock) = &v.stock {
-                for (s, o) in stock.slots.iter().enumerate() {
-                    let (px, py) = match s {
-                        0..=2 => (68, LEFT_PRICE_Y[s]),
-                        3..=6 => (TOP_X[s - 3], 155),
-                        _ => (547, 433),
-                    };
-                    if tank.sold(v.day, s) {
-                        labels.push(label(
-                            RoundFont::J10,
-                            "SOLD",
-                            (px, py - 5),
-                            H::Centre,
-                            V::Top,
-                            [255; 3],
-                            2.1,
-                        ));
-                    } else {
-                        labels.push(label(
-                            RoundFont::J12,
-                            o.price.to_string(),
-                            (px - 12, py - 5),
-                            H::Left,
-                            V::Top,
-                            [178, 255, 102],
-                            2.1,
-                        ));
-                    }
-                }
-            }
-            // remaster: (290, 449) left-aligned on the remaster's `storebg`;
-            // centred in the original art's red counter box here.
-            labels.push(label(
-                RoundFont::J12,
-                shells.to_string(),
-                (281, 444),
-                H::Centre,
-                V::Mid,
-                [255, 242, 204],
-                2.1,
-            ));
-            // A refused purchase's reason, rising (`VV _draw_store` 1410).
-            for p in v.popups.iter().filter(|p| p.age < POPUP_TICKS) {
-                if let Some(r) = p.reason {
-                    let rise = p.age * 30 * 28 / 1000;
-                    labels.push(label(
-                        RoundFont::J12,
-                        r.to_string(),
-                        (p.x, p.y - 12 - rise),
-                        H::Left,
-                        V::Top,
-                        [255, 240, 120],
-                        2.2,
-                    ));
-                }
-            }
-            button(
-                STORE_BACK,
-                "Back",
-                cursor,
-                true,
-                2.0,
-                &mut pics,
-                &mut labels,
-            );
-            // The shopkeeper (`VV _draw_speech` 1439–1463): ContinuumBold12
-            // black, centred on x 493.
-            if let Some(text) = v.speech(tank) {
-                let lines: Vec<&str> = text.split('\n').collect();
-                let n = lines.len();
-                let mut y = if n == 1 { 250 } else { 235 };
-                if n < 3 {
-                    y += 10;
-                } else if n > 3 {
-                    y -= 5;
-                }
-                for l in lines {
-                    labels.push(label(
-                        RoundFont::C12,
-                        l,
-                        (493, y),
-                        H::Centre,
-                        V::Top,
-                        [0, 0, 0],
-                        2.6,
-                    ));
-                    y += 15;
-                }
-            }
+            // vti-store's (unchanged here but for the button call).
+            store_overlay(v, tank, shells, cursor, down, &mut pics, &mut labels);
         }
-        VtView::Fish => {
-            pics.push((Pic::Fill([20, 60, 130], 640, 480), 0, 0, -1.0));
-            pics.push((
-                Pic::Boxed {
-                    image: "IMAGE_SCREENBACK",
-                    cel: 0,
-                    cels: 1,
-                    w: 640,
-                    h: 480,
-                },
-                0,
-                0,
-                -0.9,
-            ));
-            pics.push((
-                Pic::Boxed {
-                    image: "IMAGE_SCREENTITLE",
-                    cel: 0,
-                    cels: 1,
-                    w: 596,
-                    h: 40,
-                },
-                22,
-                0,
-                -0.8,
-            ));
-            labels.push(label(
-                RoundFont::J15,
-                "Fish Setup",
-                (318, 18),
-                H::Centre,
-                V::Mid,
-                LABEL_GOLD,
-                -0.7,
-            ));
-            let (cx, cy, cw, ch) = FISH_CARD;
-            pics.push((
-                Pic::Boxed {
-                    image: "IMAGE_FISHBOX",
-                    cel: 0,
-                    cels: 1,
-                    w: cw,
-                    h: ch,
-                },
-                cx,
-                cy,
-                -0.5,
-            ));
-            let white = [255; 3];
-            match tank.fish.get(v.selected) {
-                Some(f) if v.renaming => {
-                    // The Rename line edit over the card (`VV _begin_rename`).
-                    let (ex, ey, ew, eh) = RENAME_EDIT;
-                    pics.push((Pic::Fill([20, 20, 40], ew, eh), ex, ey, 0.9));
-                    labels.push(label(
-                        RoundFont::J12,
-                        edit_line(&v.text),
-                        (ex + 6, ey + eh / 2),
-                        H::Left,
-                        V::Mid,
-                        [255; 3],
-                        1.0,
-                    ));
-                    let _ = f;
-                }
-                Some(f) => {
-                    labels.push(label(
-                        RoundFont::J15,
-                        f.name.clone(),
-                        (320, 72),
-                        H::Centre,
-                        V::Mid,
-                        [255, 224, 25],
-                        1.0,
-                    ));
-                    let rows = [
-                        ("Purchase Date", purchase_date(f.born)),
-                        ("Hometown", f.hometown().to_string()),
-                        ("Mental State", mood.to_string()),
-                    ];
-                    let mut y = 174;
-                    for (head, value) in rows {
-                        labels.push(label(
-                            RoundFont::J10,
-                            head,
-                            (320, y - 8),
-                            H::Centre,
-                            V::Top,
-                            LABEL_GOLD,
-                            1.0,
-                        ));
-                        labels.push(label(
-                            RoundFont::J10,
-                            value,
-                            (320, y + 6),
-                            H::Centre,
-                            V::Top,
-                            white,
-                            1.0,
-                        ));
-                        y += 38;
-                    }
-                    labels.push(label(
-                        RoundFont::J10,
-                        "Additional Notes",
-                        (320, y - 8),
-                        H::Centre,
-                        V::Top,
-                        LABEL_GOLD,
-                        1.0,
-                    ));
-                    for (k, l) in wrap_tiny(&f.likes(), 26).into_iter().enumerate() {
-                        labels.push(label(
-                            RoundFont::Tiny,
-                            l,
-                            (320, y + 8 + 12 * k as i32),
-                            H::Centre,
-                            V::Top,
-                            white,
-                            1.0,
-                        ));
-                    }
-                }
-                None => {
-                    labels.push(label(
-                        RoundFont::J12,
-                        "No fish yet.",
-                        (320, 190),
-                        H::Centre,
-                        V::Mid,
-                        white,
-                        1.0,
-                    ));
-                    labels.push(label(
-                        RoundFont::J12,
-                        "Visit the Store.",
-                        (320, 212),
-                        H::Centre,
-                        V::Mid,
-                        white,
-                        1.0,
-                    ));
-                }
-            }
-            for b in buttons(v, tank) {
-                button(b.rect, b.text, cursor, true, 1.0, &mut pics, &mut labels);
-            }
-        }
-        VtView::Pets => pets_overlay(v, tank, cursor, &mut pics, &mut labels),
-        VtView::Setup => setup_overlay(v, tank, cursor, help, &mut pics, &mut labels),
+        VtView::Fish => fish_overlay(v, tank, fonts, &mut labels),
+        VtView::Pets => pics.push((Pic::Background(Bg::Pets), 0, 0, 5.0)),
+        VtView::Setup => setup_overlay(v, tank, fonts, help, &mut labels),
+    }
+    match v.view {
+        VtView::Fish => pics.push((Pic::Background(Bg::Fish), 0, 0, 5.0)),
+        VtView::Setup => pics.push((Pic::Background(Bg::Setup), 0, 0, 5.0)),
+        _ => {}
+    }
+    if v.view != VtView::Store {
+        view_buttons(v, tank, texts, cursor, down, 5.6, &mut pics, &mut labels);
     }
     (pics, labels)
 }
 
-/// The copper frame (`VV _draw_copper`): blue fill, `IMAGE_SCREENBACK`,
-/// the title strip and its title.
-fn copper(title: &str, pics: &mut Vec<Placed>, labels: &mut Vec<Label>) {
-    pics.push((Pic::Fill([10, 51, 128], 640, 480), 0, 0, -1.0));
-    pics.push((
-        Pic::Boxed {
-            image: "IMAGE_SCREENBACK",
-            cel: 0,
-            cels: 1,
-            w: 650,
-            h: 490,
-        },
-        -5,
-        -5,
-        -0.9,
-    ));
-    pics.push((
-        Pic::Boxed {
-            image: "IMAGE_SCREENTITLE",
-            cel: 0,
-            cels: 1,
-            w: 596,
-            h: 40,
-        },
-        22,
-        0,
-        -0.8,
-    ));
-    labels.push(label(
-        RoundFont::J15,
-        title,
-        (318, 18),
-        H::Centre,
-        V::Mid,
-        LABEL_GOLD,
-        -0.7,
-    ));
-}
-
-/// "Add/Remove Pets" (`VV _draw_pets`): the card and its texts.
-fn pets_overlay(
+/// The tank's texts: the top bar's labels and tooltip, the shell counter,
+/// the food strip, the names, the pickup popups and the help arrow.
+#[allow(clippy::too_many_arguments)]
+fn tank_overlay(
     v: &VirtualScreen,
     tank: &VirtualTank,
+    shells: i32,
     cursor: Option<(i32, i32)>,
+    _down: bool,
+    fonts: &Fonts,
     pics: &mut Vec<Placed>,
     labels: &mut Vec<Label>,
 ) {
-    copper("Add/Remove Pets", pics, labels);
-    let (cx, cy, cw, ch) = PET_CARD;
-    pics.push((
-        Pic::Boxed {
-            image: "IMAGE_FISHBOX",
-            cel: 0,
-            cels: 1,
-            w: cw,
-            h: ch,
-        },
-        cx,
-        cy,
-        -0.5,
-    ));
-    let white = [255; 3];
-    match v.pet_card(tank) {
-        PetCard::Pet(id) => {
-            labels.push(label(
-                RoundFont::J15,
-                PET_NAMES.get(id as usize).copied().unwrap_or(""),
-                (318, 168),
-                H::Centre,
-                V::Mid,
-                LABEL_GOLD,
-                1.0,
-            ));
-            // The pet screen's description, where the app has it.
-            let (_, lines) = pet_text(id);
-            for (k, l) in lines.iter().enumerate() {
-                labels.push(label(
-                    RoundFont::Tiny,
-                    *l,
-                    (318, 188 + 13 * k as i32),
-                    H::Centre,
-                    V::Top,
-                    white,
-                    1.0,
-                ));
-            }
+    let texts = &fonts.vt_texts;
+    // The bar labels: FONT_TINY (110, 250, 110), centred, their tops 45
+    // px down the button (baseline = ascent + 45).
+    for (i, b) in VtButton::ALL.into_iter().enumerate() {
+        let (x, y, w, _) = bay_rect(i);
+        let mut l = label(
+            RoundFont::Tiny,
+            texts.get(bar_texts(b).0),
+            (x + w / 2, y + 45),
+            H::Centre,
+            V::Top,
+            BAR_GREEN,
+            5.3,
+        );
+        if !v.bar_enabled(b, tank) {
+            l.alpha = 120;
         }
-        PetCard::Choose(n) => {
-            let s = if n == 1 { "" } else { "s" };
-            for (t, y) in [
-                (format!("Choose {n} more pet{s}"), 84),
-                ("to display in your tank".to_string(), 100),
-            ] {
+        labels.push(l);
+    }
+    // The tooltip at (bx + 15, by + 60) while the pointer is over a button.
+    // Its look (a pale box, black FONT_TINY) is the port's: the tooltip
+    // widget's drawing wasn't decoded.
+    if v.dialog.is_none()
+        && let Some((cx, cy)) = cursor
+        && let Some(i) = VtButton::ALL.iter().position(|&b| bay_at(cx, cy) == Some(b))
+    {
+        let (bx, by, ..) = bay_rect(i);
+        let tip = texts.get(bar_texts(VtButton::ALL[i]).1);
+        let w = fonts.tiny.as_ref().map_or(6 * tip.len() as i32, |f| f.width(tip.as_bytes()));
+        let h = line_height(fonts, RoundFont::Tiny) + 4;
+        let (x, y) = (bx + 15, by + 60);
+        pics.push((Pic::Fill([255, 255, 200], w + 8, h), x, y, 5.8));
+        pics.push((Pic::Outline([0, 0, 0], w + 8, h), x, y, 5.81));
+        labels.push(label(RoundFont::Tiny, tip, (x + 4, y + 2), H::Left, V::Top, [0; 3], 5.82));
+    }
+    // The shell counter (`board+0x438`, (535, 40, 80), mode 5's colour).
+    labels.push(label(
+        RoundFont::C12,
+        shells.to_string(),
+        (615, 40),
+        H::Right,
+        V::Top,
+        [250, 155, 150],
+        5.3,
+    ));
+    if v.feed_bar {
+        // FoodDialog: ARGB 0xB0000000 with a white outline, the caption's
+        // two lines at x 10 in JF12outline yellow.
+        let (x, y, w, h) = FEED_STRIP;
+        pics.push((Pic::Shade(0xb0, w, h), x, y, 5.5));
+        pics.push((Pic::Outline(WHITE, w, h), x, y, 5.51));
+        for (k, s) in [VtStr::FoodLine1, VtStr::FoodLine2].into_iter().enumerate() {
+            labels.push(label(
+                RoundFont::J12,
+                texts.get(s),
+                (10, y + 22 + 16 * k as i32),
+                H::Left,
+                V::Base,
+                [255, 255, 0],
+                5.52,
+            ));
+        }
+    }
+    // Names (`GameObject::DrawName`): as stored, JF10outline, centred on
+    // the body, baseline 2 px above its bottom; white, or (214, 207, 41)
+    // with the hungry look.
+    if tank.settings.show_names {
+        for f in tank.fish.iter().filter(|f| !f.hidden && !f.name.is_empty()) {
+            if let Some((x, y)) = v.body(f.id) {
+                let size = if f.species == Species::Ultravore { 160 } else { 80 };
+                let colour = if v.hungry_look(tank, f.id) {
+                    HUNGRY_NAME
+                } else {
+                    WHITE
+                };
                 labels.push(label(
                     RoundFont::J10,
-                    t,
-                    (318, y),
+                    f.name.clone(),
+                    (x + size / 2, y + size - 2),
                     H::Centre,
-                    V::Mid,
-                    white,
-                    1.0,
+                    V::Base,
+                    colour,
+                    3.5,
                 ));
             }
         }
-        PetCard::Full => labels.push(label(
-            RoundFont::J10,
-            "Your tank is full of pets.",
-            (318, 92),
-            H::Centre,
-            V::Mid,
-            white,
-            1.0,
-        )),
     }
-    button(
-        PETS_RETURN,
-        "Return to Tank",
-        cursor,
-        true,
-        1.0,
-        pics,
-        labels,
-    );
-}
-
-/// "Tank Setup" (`VV _draw_setup`): help line, creases, the backdrop
-/// preview and its buttons, the screensaver line, the checkboxes.
-fn setup_overlay(
-    v: &VirtualScreen,
-    tank: &VirtualTank,
-    cursor: Option<(i32, i32)>,
-    help: &str,
-    pics: &mut Vec<Placed>,
-    labels: &mut Vec<Label>,
-) {
-    copper("Tank Setup", pics, labels);
-    // The help line, each paragraph wrapped to ~520 px, centred on y 68.
-    let lines: Vec<String> = help.split('\n').flat_map(|p| wrap_tiny(p, 84)).collect();
-    let n = lines.len() as i32;
-    for (k, l) in lines.into_iter().enumerate() {
-        let y = 68 + (2 * k as i32 - (n - 1)) * 15 / 2;
+    // "+N" after a pickup: rising 30 px/s, left-aligned on its baseline at
+    // the drop's top-left.
+    for p in v.popups.iter().filter(|p| p.age < POPUP_TICKS) {
+        let rise = p.age * 30 * 28 / 1000;
         labels.push(label(
-            RoundFont::J10,
-            l,
-            (316, y),
-            H::Centre,
-            V::Mid,
-            [255, 255, 170],
-            1.0,
+            RoundFont::J12,
+            p.reason.map_or_else(|| format!("+{}", p.shells), str::to_string),
+            (p.x, p.y - 12 - rise),
+            H::Left,
+            V::Top,
+            [255, 240, 120],
+            3.6,
         ));
     }
-    let (dark, light) = ([128, 77, 13], [255, 209, 115]);
-    for y in [104, 402] {
-        pics.push((Pic::Fill(dark, 611, 2), 10, y, -0.4));
-        pics.push((Pic::Fill(light, 611, 1), 10, y + 2, -0.4));
-    }
-    pics.push((Pic::Fill(dark, 2, 298), 310, 104, -0.4));
-    pics.push((Pic::Fill(light, 1, 298), 312, 104, -0.4));
-    labels.push(label(
-        RoundFont::J12,
-        "Current Backdrop",
-        (168, 129),
-        H::Centre,
-        V::Mid,
-        [255; 3],
-        1.0,
-    ));
-    pics.push((Pic::Fill([219, 173, 56], 202, 128), 66, 141, -0.3));
-    pics.push((Pic::Fill([140, 97, 20], 196, 122), 69, 144, -0.29));
-    let on = if tank.settings.screensaver {
-        "The Screensaver is enabled"
-    } else {
-        "The Screensaver is disabled"
-    };
-    labels.push(label(
-        RoundFont::J10,
-        on,
-        (168, 368),
-        H::Centre,
-        V::Mid,
-        [255; 3],
-        1.0,
-    ));
-    for (i, c) in SETUP_CHECKS.into_iter().enumerate() {
-        let tint = if c.enabled(tank) {
-            [255; 3]
-        } else {
-            [178, 153, 128]
-        };
-        let text = c.label();
-        let y = CHECK_Y[i];
-        if text.len() > 26 {
-            // Two lines, split at the first space from the middle − 4.
-            let cut = text[text.len() / 2 - 4..]
-                .find(' ')
-                .map_or(text.len(), |k| k + text.len() / 2 - 4);
-            let (a, b) = text.split_at(cut);
-            labels.push(label(
-                RoundFont::J10,
-                a,
-                (383, y - 8),
-                H::Left,
-                V::Mid,
-                tint,
-                1.0,
-            ));
-            labels.push(label(
-                RoundFont::J10,
-                b.trim_start(),
-                (383, y + 8),
-                H::Left,
-                V::Mid,
-                tint,
-                1.0,
-            ));
-        } else {
-            labels.push(label(
-                RoundFont::J10,
-                text,
-                (383, y),
-                H::Left,
-                V::Mid,
-                tint,
-                1.0,
-            ));
+    // The help arrow's two lines while the tank has no fish.
+    if help_arrow(v, tank) {
+        for (s, at) in [(VtStr::HelpArrow1, (125, 95)), (VtStr::HelpArrow2, (140, 107))] {
+            labels.push(label(RoundFont::J10, texts.get(s), at, H::Left, V::Base, BAR_GREEN, 5.3));
         }
-    }
-    for b in buttons(v, tank) {
-        button(b.rect, b.text, cursor, true, 1.0, pics, labels);
     }
 }
 
-/// Greedy word wrap at `chars` characters (the notes' 160 px column).
-fn wrap_tiny(text: &str, chars: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for w in text.split_whitespace() {
-        if !line.is_empty() && line.len() + 1 + w.len() > chars {
-            out.push(std::mem::take(&mut line));
+/// The help arrow under the Store button: shown while the tank has no fish
+/// and no dialog is open.
+fn help_arrow(v: &VirtualScreen, tank: &VirtualTank) -> bool {
+    tank.fish.is_empty() && v.dialog.is_none() && !v.feed_bar
+}
+
+/// Fish Setup's texts (`0x528dd0` and the info card).
+fn fish_overlay(v: &VirtualScreen, tank: &VirtualTank, fonts: &Fonts, labels: &mut Vec<Label>) {
+    let texts = &fonts.vt_texts;
+    let t = |s: VtStr| texts.get(s).to_string();
+    // A hidden fish's red word at (x + 13, y + 50).
+    for (i, id) in v.fish_slots.iter().enumerate() {
+        if let Some(f) = id.and_then(|id| tank.fish(id))
+            && f.hidden
+        {
+            let (x, y, ..) = fish_slot_rect(i);
+            labels.push(label(
+                RoundFont::J12,
+                t(VtStr::Hidden),
+                (x + 13, y + 50),
+                H::Left,
+                V::Base,
+                [255, 96, 96],
+                5.2,
+            ));
         }
-        if !line.is_empty() {
-            line.push(' ');
+    }
+    let Some(f) = v.selected_fish().and_then(|id| tank.fish(id)) else {
+        // No selection: JF15outline gold, wrapped in (230, 180, 180, 100).
+        wrapped(
+            fonts,
+            RoundFont::J15,
+            texts.get(VtStr::SelectFish),
+            (230, 180, 180),
+            LABEL_GOLD,
+            5.4,
+            255,
+            labels,
+        );
+        return;
+    };
+    // The name: JF15outline gold, centred at y 80.
+    labels.push(label(
+        RoundFont::J15,
+        f.name.clone(),
+        (320, 80),
+        H::Centre,
+        V::Base,
+        LABEL_GOLD,
+        5.4,
+    ));
+    // The fields cross-fade with the price panel while Sell is hovered:
+    // the info at `info_fade·255/8`, the prices at the rest.
+    let ia = (v.info_fade.clamp(0, INFO_FADE) * 255 / INFO_FADE) as u8;
+    let pa = 255 - ia;
+    let lh = line_height(fonts, RoundFont::J10);
+    let step = lh + (lh as f32 * 1.75).round() as i32;
+    let field = |head: String, value: String, y: i32, alpha: u8, labels: &mut Vec<Label>| {
+        for (text, dy, colour) in [(head, 0, LABEL_GOLD), (value, lh, WHITE)] {
+            let mut l = label(RoundFont::J10, text, (320, y + dy), H::Centre, V::Base, colour, 5.4);
+            l.alpha = alpha;
+            labels.push(l);
         }
-        line.push_str(w);
+    };
+    if ia > 0 {
+        let mut y = 180;
+        field(t(VtStr::PurchaseDate), purchase_date(f.born), y, ia, labels);
+        y += step;
+        field(t(VtStr::Hometown), texts.hometown(f.hometown).to_string(), y, ia, labels);
+        y += step;
+        field(t(VtStr::MentalState), texts.mood(f.mood_label()).to_string(), y, ia, labels);
+        y += step;
+        let mut l = label(
+            RoundFont::J10,
+            t(VtStr::Notes),
+            (320, y),
+            H::Centre,
+            V::Base,
+            LABEL_GOLD,
+            5.4,
+        );
+        l.alpha = ia;
+        labels.push(l);
+        let notes = texts.likes(f.interests);
+        wrapped(fonts, RoundFont::J10, &notes, (234, y + 5, 172), WHITE, 5.4, ia, labels);
     }
-    if !line.is_empty() {
-        out.push(line);
+    if pa > 0 {
+        let price = if f.purchase_price > 0 {
+            texts.format(VtStr::ShellsFormat, f.purchase_price)
+        } else {
+            t(VtStr::NotApplicable)
+        };
+        field(t(VtStr::PurchasePrice), price, 190, pa, labels);
+        let resale = match f.resale(v.now) {
+            -1 => t(VtStr::FullRefund),
+            n => texts.format(VtStr::ShellsFormat, n),
+        };
+        field(t(VtStr::ResaleValue), resale, 190 + step, pa, labels);
     }
-    out
+}
+
+/// Tank Setup's texts (`0x52a6d0`): the checkbox labels, the help line
+/// and the screensaver's status line.
+fn setup_overlay(
+    _v: &VirtualScreen,
+    tank: &VirtualTank,
+    fonts: &Fonts,
+    help: &str,
+    labels: &mut Vec<Label>,
+) {
+    let texts = &fonts.vt_texts;
+    for (i, c) in SETUP_CHECKS.into_iter().enumerate() {
+        let (x, y, ..) = check_rect(i);
+        let lines: Vec<(String, i32)> = if c == SetupCheck::AlwaysShowHungry {
+            vec![
+                (texts.get(VtStr::HungryLine1).to_string(), y + 15),
+                (texts.get(VtStr::HungryLine2).to_string(), y + 30),
+            ]
+        } else {
+            vec![(c.label().to_string(), y + 24)]
+        };
+        for (text, ly) in lines {
+            labels.push(label(RoundFont::J10, text, (x + 43, ly), H::Left, V::Base, WHITE, 5.3));
+        }
+    }
+    // The help line: wrapped to 520 and centred on (60, 70 − h/2, 520).
+    let n = wrap(fonts, RoundFont::J10, help, 520).len() as i32;
+    let h = n * line_height(fonts, RoundFont::J10);
+    wrapped(fonts, RoundFont::J10, help, (60, 70 - h / 2, 520), [255, 255, 170], 5.3, 255, labels);
+    // The status line, centred under the Screensaver button. The port has
+    // no screensaver, so it always reads disabled.
+    let (x, y, w, h) = SETUP_SCREENSAVER;
+    let state = if tank.settings.screensaver { "enabled" } else { "disabled" };
+    let mut text = texts.get(VtStr::ScreensaverIs).to_string();
+    text = match text.find("%s") {
+        Some(k) => format!("{}{state}{}", &text[..k], &text[k + 2..]),
+        None => text,
+    };
+    labels.push(label(RoundFont::J10, text, (x + w / 2, y + h + 20), H::Centre, V::Base, WHITE, 5.3));
 }
 
 impl Fonts {
     /// Render whatever the Virtual Tank shows and isn't cached yet.
-    fn update_vt(&mut self, pics: &[Placed], labels: &[Label], images: &GameImages) {
+    fn update_vt(&mut self, v: &VirtualScreen, pics: &[Placed], labels: &[Label], images: &GameImages) {
         for l in labels {
             self.round_label(l.font, l.text.clone());
+            if l.alpha < 255 {
+                let key = faded_key(l);
+                if !self.vt.contains_key(&key)
+                    && let Some((img, _)) = self.round_labels.get(&(l.font, l.text.clone()))
+                {
+                    let mut r = (**img).clone();
+                    for p in &mut r.pixels {
+                        p[3] = (u32::from(p[3]) * u32::from(l.alpha) / 255) as u8;
+                    }
+                    self.vt.insert(key, Arc::new(r));
+                }
+            }
         }
         for (p, ..) in pics {
             let key = format!("{p:?}");
@@ -854,6 +710,23 @@ impl Fonts {
                 Pic::Fill(c, w, h) => {
                     let mut r = Rgba::new_transparent(*w as u32, *h as u32);
                     r.pixels.fill([c[0], c[1], c[2], 255]);
+                    Some(r)
+                }
+                Pic::Shade(a, w, h) => {
+                    let mut r = Rgba::new_transparent(*w as u32, *h as u32);
+                    r.pixels.fill([0, 0, 0, *a]);
+                    Some(r)
+                }
+                Pic::Outline(c, w, h) => {
+                    let (w, h) = (*w as u32, *h as u32);
+                    let mut r = Rgba::new_transparent(w, h);
+                    for y in 0..h {
+                        for x in 0..w {
+                            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                                r.pixels[(y * w + x) as usize] = [c[0], c[1], c[2], 255];
+                            }
+                        }
+                    }
                     Some(r)
                 }
                 Pic::Boxed {
@@ -869,18 +742,97 @@ impl Fonts {
                     r.draw_image_box(&part, (0, 0, *w, *h));
                     r
                 }),
-                Pic::Hint => self
-                    .message_fonts
-                    .as_ref()
-                    .map(|f| render_message(f, HINT, false)),
+                Pic::Background(bg) => self.vt_background(*bg, images),
             };
             if let Some(img) = img {
                 self.vt.insert(key, Arc::new(img));
             }
         }
+        // Add/Remove Pets: the Adventure pet screen's card and prompt.
+        if let Some(ps) = &v.pet_screen
+            && let (Some([_, f15, ..]), Some(tiny)) = (&self.hatch_fonts, &self.tiny)
+        {
+            for id in [ps.card(), ps.fallback] {
+                if id >= 0 && !self.pets_info.contains_key(&id) {
+                    let img = render_pet_info(f15, tiny, &pet_name_lines(&self.pet_texts, id));
+                    self.pets_info.insert(id, Arc::new(img));
+                }
+            }
+            let key = vt_pet_prompt(ps, &self.vt_texts);
+            if !key.0.is_empty() && !self.pets_prompt.contains_key(&format!("{}\n{}", key.0, key.1)) {
+                let img = render_pet_prompt(tiny, &key.0, &key.1);
+                self.pets_prompt.insert(format!("{}\n{}", key.0, key.1), Arc::new(img));
+            }
+        }
     }
 
-    fn vt_text(&self, pics: &[Placed], labels: &[Label]) -> Vec<Text> {
+    /// A sub-screen's static layer.
+    fn vt_background(&self, bg: Bg, img: &GameImages) -> Option<Rgba> {
+        let [f17, f12, ..] = self.hatch_fonts.as_ref()?;
+        let texts = &self.vt_texts;
+        let white = [255; 3];
+        let all = (0, 0, WIDTH as i32, HEIGHT as i32);
+        let mut out = Rgba::new_transparent(WIDTH, HEIGHT);
+        out.draw_image_box(img.get("IMAGE_SCREENBACK")?, (-5, -5, 650, 490));
+        let title = img.get("IMAGE_SCREENTITLE")?;
+        out.draw_image_box(title, (20, 0, 600, title.height as i32));
+        let put = |out: &mut Rgba, id: &str, (x, y): (i32, i32)| -> Option<()> {
+            let i = img.get(id)?;
+            out.blit(i, (0, 0, i.width as i32, i.height as i32), (x, y), white, all);
+            Some(())
+        };
+        let centred = |out: &mut Rgba, f: &ImageFont, text: &str, cx: i32, y: i32, c: [u8; 3]| {
+            let w = f.width(text.as_bytes());
+            f.draw(out, text.as_bytes(), cx - w / 2, y, c);
+        };
+        match bg {
+            Bg::Fish => {
+                let hole = img.get("IMAGE_SCREENTITLEHOLE")?;
+                let (x, y, w, h) = FISH_HIDE_ALL;
+                out.draw_image_box(hole, (x - 1, y - 1, w + 2, h + 2));
+                let fb = img.get("IMAGE_FISHBOX")?;
+                let (x, y, w, h) = FISH_CARD;
+                let _ = w;
+                out.draw_image_box(fb, (x, y, fb.width as i32, h));
+                put(&mut out, "IMAGE_FISHBOXBUTTON", (221, 385))?;
+                cut_holes(&mut out, img.get("IMAGE_PETBUTTONHOLE")?, (0..FISH_SLOTS).map(fish_slot_rect));
+                centred(&mut out, f17, texts.get(VtStr::FishTitle), 320, 25, LABEL_GOLD);
+            }
+            Bg::Pets => {
+                // The Adventure pet screen's, with no hole around Menu and
+                // the VT title (`0x528690`).
+                put(&mut out, "IMAGE_FISHBOX", (216, 48))?;
+                put(&mut out, "IMAGE_FISHBOXBUTTON", (221, 243))?;
+                cut_holes(
+                    &mut out,
+                    img.get("IMAGE_PETBUTTONHOLE")?,
+                    (0..24).map(pet_screen::bubble),
+                );
+                f17.draw(&mut out, texts.get(VtStr::TipPets).as_bytes(), 215, 25, LABEL_GOLD);
+            }
+            Bg::Setup => {
+                let hc = img.get("IMAGE_HORZCREASE")?;
+                for y in [100, 400] {
+                    let s = hc.tile(614, hc.height);
+                    out.blit(&s, (0, 0, 614, s.height as i32), (13, y), white, all);
+                }
+                let vc = img.get("IMAGE_VERTCREASE")?;
+                let s = vc.tile(vc.width, 298);
+                out.blit(&s, (0, 0, s.width as i32, 298), (310, 105), white, all);
+                for at in [(33, 115), (587, 115), (33, 385), (587, 385)] {
+                    put(&mut out, "IMAGE_BOLT", at)?;
+                }
+                put(&mut out, "IMAGE_TANKCHOOSER", TANK_CHOOSER)?;
+                let chooser = img.get("IMAGE_TANKCHOOSER")?;
+                let cx = TANK_CHOOSER.0 + chooser.width as i32 / 2;
+                centred(&mut out, f12, texts.get(VtStr::CurrentBackdrop), cx, 135, white);
+                centred(&mut out, f17, texts.get(VtStr::SetupTitle), 320, 25, LABEL_GOLD);
+            }
+        }
+        Some(out)
+    }
+
+    fn vt_text(&self, v: &VirtualScreen, pics: &[Placed], labels: &[Label]) -> Vec<Text> {
         let mut out = Vec::new();
         for (p, x, y, z) in pics {
             if let Some(img) = self.vt.get(&format!("{p:?}")) {
@@ -894,7 +846,7 @@ impl Fonts {
             }
         }
         for l in labels {
-            let Some((img, _)) = self.round_labels.get(&(l.font, l.text.clone())) else {
+            let Some((img, ascent)) = self.round_labels.get(&(l.font, l.text.clone())) else {
                 continue;
             };
             let (w, h) = (img.width as i32 - 8, img.height as i32 - 8);
@@ -906,16 +858,85 @@ impl Fonts {
             let y = match l.v {
                 V::Top => l.y,
                 V::Mid => l.y - h / 2,
+                V::Base => l.y - ascent,
+            };
+            let image = if l.alpha < 255 {
+                match self.vt.get(&faded_key(l)) {
+                    Some(i) => i.clone(),
+                    None => continue,
+                }
+            } else {
+                img.clone()
             };
             out.push(Text {
-                image: img.clone(),
+                image,
                 x: (x - 4) as f32,
                 y: (y - 4) as f32,
                 z: l.z,
                 colour: l.colour,
             });
         }
+        // Add/Remove Pets: the card cross-fades with the fade countdown as
+        // in Adventure; the prompt over it.
+        if let Some(ps) = &v.pet_screen {
+            let at = |image: &Arc<Rgba>, z: f32, alpha: u8| Text {
+                image: image.clone(),
+                x: 0.0,
+                y: 0.0,
+                z,
+                colour: [alpha; 3],
+            };
+            let c = ps.fade;
+            let a = if (1..=4).contains(&c) {
+                (c * 255 / 5) as u8
+            } else {
+                255
+            };
+            if let Some(img) = self.pets_info.get(&ps.card()) {
+                out.push(at(img, 5.3, a));
+            }
+            if (1..=4).contains(&c)
+                && let Some(img) = self.pets_info.get(&ps.fallback)
+            {
+                out.push(at(img, 5.31, 255 - a));
+            }
+            let (l1, l2) = vt_pet_prompt(ps, &self.vt_texts);
+            if let Some(img) = self.pets_prompt.get(&format!("{l1}\n{l2}")) {
+                out.push(at(img, 5.4, 255));
+            }
+        }
         out
+    }
+}
+
+/// The cache key of a label's faded copy.
+fn faded_key(l: &Label) -> String {
+    format!("fade:{:?}:{}:{}", l.font, l.alpha, l.text)
+}
+
+/// The VT pets prompt: the Adventure first line and the exe's mode-5
+/// second line (`0x528690`); empty when nothing more may be chosen.
+fn vt_pet_prompt(ps: &PetScreen, texts: &VtTexts) -> (String, String) {
+    match ps.prompt() {
+        Some(l1) => (l1, texts.get(VtStr::PetsLine2).to_string()),
+        None => (String::new(), String::new()),
+    }
+}
+
+/// Cut `PETBUTTONHOLE`'s shape out of `bg` at each rect's top-left.
+fn cut_holes(bg: &mut Rgba, cut: &Rgba, at: impl Iterator<Item = Rect>) {
+    for (x, y, ..) in at {
+        for j in 0..cut.height as i32 {
+            for i in 0..cut.width as i32 {
+                let (px, py) = (x + i, y + j);
+                if cut.pixels[(j as u32 * cut.width + i as u32) as usize][3] != 0
+                    && (0..WIDTH as i32).contains(&px)
+                    && (0..HEIGHT as i32).contains(&py)
+                {
+                    bg.pixels[(py as u32 * WIDTH + px as u32) as usize][3] = 0;
+                }
+            }
+        }
     }
 }
 
@@ -930,24 +951,128 @@ pub(super) fn frame(
     images: &GameImages,
 ) -> Frame {
     let help = fonts.vt_texts.help(v.setup_help()).to_string();
-    // The selected fish's mood label, loaded from the exe.
-    let mood = tank
-        .fish
-        .get(v.selected)
-        .map_or(String::new(), |f| fonts.vt_texts.mood(f.mood_label()).to_string());
-    let (pics, labels) = overlay(v, tank, shells, cursor, &help, &mood);
-    fonts.update_vt(&pics, &labels, images);
+    let (pics, labels) = overlay(v, tank, shells, cursor, down, fonts, &help);
+    fonts.update_vt(v, &pics, &labels, images);
     let mut cels = Vec::new();
     match v.view {
         VtView::Tank => tank_cels_vt(v, tank, cursor, down, &mut cels),
         VtView::Store => store_cels(v, tank, &mut cels),
-        VtView::Fish => fish_screen_cels(v, tank, cursor, &mut cels),
-        VtView::Pets => pets_screen_cels(v, tank, cursor, &mut cels),
-        VtView::Setup => setup_cels(tank, &mut cels),
+        VtView::Fish => fish_screen_cels(v, tank, cursor, down, &mut cels),
+        VtView::Pets => {
+            if let Some(ps) = &v.pet_screen {
+                pets_screen_cels(ps, cursor, down, &mut cels);
+            }
+        }
+        VtView::Setup => setup_cels(v, tank, &mut cels),
     }
     Frame {
         cels,
-        texts: fonts.vt_text(&pics, &labels),
+        texts: fonts.vt_text(v, &pics, &labels),
+    }
+}
+
+
+/// The store's texts and panels (vti-store's).
+fn store_overlay(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    shells: i32,
+    cursor: Option<(i32, i32)>,
+    down: bool,
+    pics: &mut Vec<Placed>,
+    labels: &mut Vec<Label>,
+) {
+    // Behind the store's windows (the remaster's `storebg`).
+    pics.push((Pic::Fill([10, 40, 70], 640, 480), 0, 0, -1.0));
+    if let Some(stock) = &v.stock {
+        for (s, o) in stock.slots.iter().enumerate() {
+            let (px, py) = match s {
+                0..=2 => (68, LEFT_PRICE_Y[s]),
+                3..=6 => (TOP_X[s - 3], 155),
+                _ => (547, 433),
+            };
+            if tank.sold(v.day, s) {
+                labels.push(label(
+                    RoundFont::J10,
+                    "SOLD",
+                    (px, py - 5),
+                    H::Centre,
+                    V::Top,
+                    [255; 3],
+                    2.1,
+                ));
+            } else {
+                labels.push(label(
+                    RoundFont::J12,
+                    o.price.to_string(),
+                    (px - 12, py - 5),
+                    H::Left,
+                    V::Top,
+                    [178, 255, 102],
+                    2.1,
+                ));
+            }
+        }
+    }
+    // remaster: (290, 449) left-aligned on the remaster's `storebg`;
+    // centred in the original art's red counter box here.
+    labels.push(label(
+        RoundFont::J12,
+        shells.to_string(),
+        (281, 444),
+        H::Centre,
+        V::Mid,
+        [255, 242, 204],
+        2.1,
+    ));
+    // A refused purchase's reason, rising (`VV _draw_store` 1410).
+    for p in v.popups.iter().filter(|p| p.age < POPUP_TICKS) {
+        if let Some(r) = p.reason {
+            let rise = p.age * 30 * 28 / 1000;
+            labels.push(label(
+                RoundFont::J12,
+                r.to_string(),
+                (p.x, p.y - 12 - rise),
+                H::Left,
+                V::Top,
+                [255, 240, 120],
+                2.2,
+            ));
+        }
+    }
+    button(
+        STORE_BACK,
+        "IMAGE_MAINBUTTON",
+        "Back",
+        cursor,
+        down,
+        2.0,
+        pics,
+        labels,
+    );
+    // The shopkeeper (`VV _draw_speech` 1439–1463): ContinuumBold12
+    // black, centred on x 493.
+    if let Some(text) = v.speech(tank) {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let n = lines.len();
+        let mut y = if n == 1 { 250 } else { 235 };
+        if n < 3 {
+            y += 10;
+        } else if n > 3 {
+            y -= 5;
+        }
+        for l in lines {
+            labels.push(label(
+                RoundFont::C12,
+                l,
+                (493, y),
+                H::Centre,
+                V::Top,
+                [0, 0, 0],
+                2.6,
+            ));
+            y += 15;
+        }
     }
 }
 
@@ -1065,16 +1190,6 @@ fn body_cels(f: &Fish, rec: Option<&VtFish>, z: f32, cels: &mut Vec<Cel>) {
                 .alpha(f.fade.clamp(0, 5) * 255 / 5),
         );
     }
-}
-
-/// Where a record's body centre is (the name goes under it).
-fn body_centre(f: &VtFish, x: i32, y: i32) -> (i32, i32) {
-    let half = if f.species == Species::Ultravore {
-        80
-    } else {
-        40
-    };
-    (x + half, y + half)
 }
 
 /// A species icon (cel 2 of its sheet; variants at stage 1) centred on
@@ -1227,13 +1342,11 @@ fn tank_cels_vt(
             ));
         }
     }
-    // The displayed pets (spec §5.6), drawn as in Adventure. remaster: on
-    // the pet layer, which only exists once the hidden board does.
-    let pet_layer = !b.rules.remaster || v.pet_layer_visible();
-    for (i, p) in b.pets.iter().enumerate().filter(|_| pet_layer) {
+    // The displayed pets, drawn as in Adventure.
+    for (i, p) in b.pets.iter().enumerate() {
         pet_cels(p, 2.7 + i as f32 * 0.001, cels);
     }
-    for (i, f) in b.fish_pets.iter().enumerate().filter(|_| pet_layer) {
+    for (i, f) in b.fish_pets.iter().enumerate() {
         let z = 2.75 + i as f32 * 0.001;
         cels.push(match f.kind {
             FishKind::Prego => prego_cel(f, z),
@@ -1284,64 +1397,183 @@ fn tank_cels_vt(
             ));
         }
     }
-    // The menubar and its six bays, over the tank.
-    cels.push(Cel::new("IMAGE_MENUBAR", 0, 0, 0, 0, 5.0));
-    let tick = b.level_ticks;
+
+    // IMAGE_TROPHYBAR and the six buttons (`MenuButtonWidget` draw
+    // `0x530540`: the state image, the TROPHYBUTTONS icon at (5, 1), the
+    // label (an overlay text) and MENUBUTTONREFLECTION).
+    cels.push(Cel::new("IMAGE_TROPHYBAR", 0, 0, 0, 0, 5.0));
     for (i, btn) in VtButton::ALL.into_iter().enumerate() {
         let r = bay_rect(i);
         let (bx, by) = (r.0, r.1);
-        let hot = btn.enabled() && cursor.is_some_and(|c| inside(r, c));
+        let enabled = v.bar_enabled(btn, tank);
+        let hot = enabled && v.dialog.is_none() && cursor.is_some_and(|c| inside(r, c));
         let art = match (hot, down) {
             (true, true) => "IMAGE_MENUBTND",
             (true, false) => "IMAGE_MENUBTNO",
             _ => "IMAGE_MENUBTNU",
         };
-        let a = if btn.enabled() { 255 } else { 120 };
+        // A disabled button's look wasn't decoded: drawn faded.
+        let a = if enabled { 255 } else { 120 };
         cels.push(Cel::new(art, 0, 0, bx, by, 5.1).alpha(a));
-        let mut icon = match btn {
-            VtButton::Store => Cel::new("IMAGE_STORESHELL", 0, 0, bx + 17, by + 12, 5.2),
-            VtButton::Fish => {
-                Cel::new("IMAGE_SMALLSWIM", (tick / 2) % 10, 0, bx - 12, by - 18, 5.2)
-            }
-            VtButton::Pets => {
-                let mut c = Cel::new("IMAGE_SCL_STINKY", 0, 0, bx + 9, by + 2, 5.2);
-                c.size = Some((40, 40));
-                c
-            }
-            VtButton::Feed => Cel::new("IMAGE_FOOD", (tick / 2) % 10, 0, bx + 9, by + 2, 5.2),
-            VtButton::Tank => {
-                let mut c = Cel::new(
-                    "IMAGE_STOREBACKDROPS",
-                    tank.selected_backdrop.clamp(0, 5),
-                    0,
-                    bx + 7,
-                    by + 10,
-                    5.2,
-                );
-                c.size = Some((44, 26));
-                c
-            }
-            VtButton::Back => Cel::new("IMAGE_HELPARROW", 0, 0, bx + 13, by + 8, 5.2),
-        };
-        icon.alpha = a as u8;
-        cels.push(icon);
+        cels.push(Cel::new("IMAGE_TROPHYBUTTONS", btn.icon_col(), 0, bx + 5, by + 1, 5.2).alpha(a));
+        cels.push(Cel::new("IMAGE_MENUBUTTONREFLECTION", 0, 0, bx, by, 5.35).alpha(a));
+    }
+    if help_arrow(v, tank) {
+        cels.push(Cel::new("IMAGE_HELPARROW", 0, 0, 100, 70, 5.3));
     }
     if v.feed_bar {
-        let opts = tank.feed_bar_options();
-        for (i, &o) in opts.iter().enumerate() {
-            let (x, y, w, _) = feed_option_rect(opts.len(), i);
-            let (cx, cy) = (x + w / 2, y + 21);
-            cels.push(Cel::new("IMAGE_PETBTNU", 0, 0, cx - 25, cy - 25, 5.6));
-            let (sheet, col, row) = match o {
-                0 => ("IMAGE_SMALLSWIM", 0, 0),
-                1 => ("IMAGE_MONEY", 0, 2),
-                2 => ("IMAGE_MONEY", 0, 5),
-                _ => ("IMAGE_SMALLSWIM", 0, 4),
+        // FoodDialog's cells: PETBTNU, pressed at (+1, +1), PETBTNO under
+        // the pointer; the category's icon and a 40 px reflection.
+        let cells = v.feed_cells(tank);
+        for (i, &k) in cells.iter().enumerate() {
+            let r = feed_option_rect(cells.len(), i);
+            let (x, y) = (r.0, r.1);
+            let hot = v.dialog.is_none() && cursor.is_some_and(|c| inside(r, c));
+            let (art, d) = match (hot, down) {
+                (true, true) => ("IMAGE_PETBTNU", 1),
+                (true, false) => ("IMAGE_PETBTNO", 0),
+                _ => ("IMAGE_PETBTNU", 0),
             };
-            let mut c = Cel::new(sheet, col, row, cx - 20, cy - 20, 5.7);
-            c.size = Some((40, 40));
-            cels.push(c);
+            cels.push(Cel::new(art, 0, 0, x + d, y + d, 5.6));
+            let (sheet, row, (dx, dy)) = match k {
+                0 => ("IMAGE_SMALLSWIM", 0, (-10, -17)),
+                1 => ("IMAGE_MONEY", 2, (-8, -12)),
+                2 => ("IMAGE_MONEY", 5, (-8, -15)),
+                3 => ("IMAGE_SCL_OSCAR", 0, (8, 3)),
+                4 => ("IMAGE_SCL_ULTRA", 0, (8, 3)),
+                5 => ("IMAGE_CHICKEN", 0, (6, 0)),
+                6 => ("IMAGE_PIZZA", 0, (8, 2)),
+                _ => ("IMAGE_ICECREAM", 0, (13, 0)),
+            };
+            cels.push(Cel::new(sheet, 0, row, x + d + dx, y + d + dy, 5.7));
+            let mut refl = Cel::new("IMAGE_MENUBUTTONREFLECTION", 0, 0, x + d, y + d, 5.75);
+            refl.size = Some((r.2, 40));
+            cels.push(refl);
         }
+    }
+}
+
+/// Fish Setup's slots (`FishButtonWidget`, under the background's holes),
+/// their rings and reflections, and the card's swimming preview.
+fn fish_screen_cels(
+    v: &VirtualScreen,
+    tank: &VirtualTank,
+    cursor: Option<(i32, i32)>,
+    down: bool,
+    cels: &mut Vec<Cel>,
+) {
+    // The slot icons swim: a cel per 2 updates of the screen.
+    let col = ((v.fish_anim / 2) % 10) as i32;
+    let open = v.dialog.is_none();
+    for i in 0..FISH_SLOTS {
+        let r = fish_slot_rect(i);
+        let (x, y) = (r.0, r.1);
+        let f = v.fish_slots[i].and_then(|id| tank.fish(id));
+        let hot = open && cursor.is_some_and(|c| inside(r, c));
+        // PETBUTTON: 0 disabled (empty), 1 normal, 3 over, 2 down or
+        // selected.
+        let cel = match (f, v.selected == Some(i), hot, down) {
+            (None, ..) => 0,
+            (_, true, ..) | (_, _, true, true) => 2,
+            (_, _, true, false) => 3,
+            _ => 1,
+        };
+        cels.push(Cel::new("IMAGE_PETBUTTON", cel, 0, x, y, 1.0));
+        if let Some(f) = f {
+            // Icon mode 3: the 80×80 icon at (5, 0); a hidden fish keeps
+            // its full icon.
+            icon_cels(f, (x + 45, y + 40), 80, col, 1.1, 255, cels);
+            cels.push(Cel::new("IMAGE_PETBUTTONREFLECT", 0, 0, x, y, 5.11));
+        }
+        cels.push(Cel::new("IMAGE_PETBUTTONRING", 0, 0, x, y, 5.1));
+    }
+    if let Some(f) = v.selected_fish().and_then(|id| tank.fish(id)) {
+        // The preview: icon mode 4 at (320, 90), animated like the slots.
+        let (px, py) = FISH_PREVIEW;
+        icon_cels(f, (px + 40, py + 40), 80, col, 5.3, 255, cels);
+    }
+}
+
+/// Add/Remove Pets' bubbles (the Adventure pet screen's: `PETBUTTON`
+/// cels, a chosen bubble pressed), each owned pet's animated `SCL_*` icon,
+/// the rings and reflections over the background and the card's picture.
+fn pets_screen_cels(s: &PetScreen, cursor: Option<(i32, i32)>, down: bool, cels: &mut Vec<Cel>) {
+    let hovered = cursor.and_then(|(x, y)| pet_at(x, y));
+    let anim = (s.ticks / 2) % 10;
+    for id in 0..24 {
+        let (x, y, _, _) = pet_screen::bubble(id);
+        let owned = s.owned[id as usize];
+        let chosen = s.chosen[id as usize];
+        let under = hovered == Some(id);
+        let cel = match (owned, chosen, under, down) {
+            (false, ..) => 0,
+            (true, true, true, true) => 1,
+            (true, true, ..) => 2,
+            (true, false, true, true) => 2,
+            (true, false, true, false) => 3,
+            (true, false, false, _) => 1,
+        };
+        cels.push(Cel::new("IMAGE_PETBUTTON", cel, 0, x, y, 1.0));
+        if owned && let Some(icon) = pet_scl(id) {
+            cels.push(Cel::new(icon, anim, 0, x + 14, y + 10, 1.1));
+        }
+        cels.push(Cel::new("IMAGE_PETBUTTONRING", 0, 0, x, y, 5.1));
+        if owned {
+            cels.push(Cel::new("IMAGE_PETBUTTONREFLECT", 0, 0, x, y, 5.11));
+        }
+    }
+    let c = s.fade;
+    let a = if (1..=4).contains(&c) {
+        (c * 255 / 5) as u8
+    } else {
+        255
+    };
+    let mut picture = |id: i32, alpha: u8, z: f32| {
+        let Some(sheet) = pet_sheet(id) else { return };
+        let t = s.ticks;
+        let f = match id {
+            1 | 6 => {
+                let f = t % 18;
+                if f > 9 { 18 - f } else { f }
+            }
+            5 | 10 | 11 | 14 => (t % 40) / 4,
+            _ => (t % 20) / 2,
+        };
+        let (x, y) = match id {
+            1 => (280, 85),
+            16 => (240, 90),
+            _ => (280, 90),
+        };
+        cels.push(Cel::new(sheet, f, 0, x, y, z).alpha(i32::from(alpha)));
+    };
+    picture(s.card(), a, 5.2);
+    if (1..=4).contains(&c) {
+        picture(s.fallback, 255 - a, 5.21);
+    }
+}
+
+/// Tank Setup's pictures: the shown backdrop's `TANKBACKDROPn` in the
+/// chooser and the checkboxes as they stand on the screen.
+fn setup_cels(v: &VirtualScreen, tank: &VirtualTank, cels: &mut Vec<Cel>) {
+    const BACKDROPS: [&str; 6] = [
+        "IMAGE_TANKBACKDROP1",
+        "IMAGE_TANKBACKDROP2",
+        "IMAGE_TANKBACKDROP3",
+        "IMAGE_TANKBACKDROP4",
+        "IMAGE_TANKBACKDROP5",
+        "IMAGE_TANKBACKDROP6",
+    ];
+    let (x, y) = BACKDROP_PICTURE;
+    let id = tank.selected_backdrop.clamp(0, 5) as usize;
+    cels.push(Cel::new(BACKDROPS[id], 0, 0, x, y, 5.2));
+    for i in 0..SETUP_CHECKS.len() {
+        let img = if v.setup_boxes[i] {
+            "IMAGE_CHECKED"
+        } else {
+            "IMAGE_UNCHECKED"
+        };
+        let (cx, cy, ..) = check_rect(i);
+        cels.push(Cel::new(img, 0, 0, cx, cy, 5.2));
     }
 }
 
@@ -1401,118 +1633,65 @@ fn store_cels(v: &VirtualScreen, tank: &VirtualTank, cels: &mut Vec<Cel>) {
     }
 }
 
-/// The fish screen's slots and the selected fish's sprite (spec §5.5).
-fn fish_screen_cels(
-    v: &VirtualScreen,
-    tank: &VirtualTank,
-    cursor: Option<(i32, i32)>,
-    cels: &mut Vec<Cel>,
-) {
-    for i in 0..FISH_SLOTS {
-        let (cx, cy) = fish_slot_centre(i);
-        let f = tank.fish.get(i);
-        let hot = cursor.is_some_and(|c| inside(fish_slot_rect(i), c));
-        let state = match (f, i == v.selected, hot) {
-            (None, ..) => 0,
-            (_, true, _) => 2,
-            (_, false, true) => 3,
-            _ => 1,
-        };
-        cels.push(Cel::new("IMAGE_PETBUTTONRING", 0, 0, cx - 45, cy - 41, 0.9));
-        cels.push(Cel::new(
-            "IMAGE_PETBUTTON",
-            state,
-            0,
-            cx - 45,
-            cy - 41,
-            0.91,
-        ));
-        if let Some(f) = f {
-            let a = if f.hidden { 102 } else { 255 };
-            icon_cels(f, (cx, cy), 72, 2, 0.92, a, cels);
-        }
-        cels.push(Cel::new("IMAGE_PETBUTTONREFLECT", 0, 0, cx - 45, cy - 41, 0.95).additive());
-    }
-    if let Some(f) = tank.fish.get(v.selected) {
-        // The card's preview swims: the 10-cel swim cycle, a cel every 2
-        // ticks like a fish in the tank (`Fish::cel = swim_cycle / 2`). The
-        // remaster draws a still cel 2 here; animated at the user's request.
-        let col = ((v.ticks / 2) % 10) as i32;
-        icon_cels(f, (320, 125), 56, col, 1.0, 255, cels);
-    }
-}
-
-/// The pets screen's bubbles (`VV _draw_slot`): ring, `IMAGE_PETBUTTON`
-/// (0 not earned, 1 earned, 2 in the tank, 3 hovered), the pet's animated
-/// `IMAGE_SCL_*` icon and the reflection; the card's pet picture.
-fn pets_screen_cels(
-    v: &VirtualScreen,
-    tank: &VirtualTank,
-    cursor: Option<(i32, i32)>,
-    cels: &mut Vec<Cel>,
-) {
-    let hovered = cursor.and_then(|(x, y)| pet_at(x, y));
-    let cel = ((v.ticks * 28 / 80) % 10) as i32;
-    for id in 0..PET_COUNT as i32 {
-        let (cx, cy) = pet_slot_centre(id as usize);
-        let owned = v.owns_pet(id);
-        let state = match (owned, tank.pets.contains(&id), hovered == Some(id)) {
-            (false, ..) => 0,
-            (true, true, _) => 2,
-            (true, false, true) => 3,
-            _ => 1,
-        };
-        cels.push(Cel::new("IMAGE_PETBUTTONRING", 0, 0, cx - 45, cy - 41, 0.9));
-        cels.push(Cel::new(
-            "IMAGE_PETBUTTON",
-            state,
-            0,
-            cx - 45,
-            cy - 41,
-            0.91,
-        ));
-        if owned && let Some(sheet) = pet_scl(id) {
-            let mut c = Cel::new(sheet, cel, 0, cx - 29, cy - 30, 0.92);
-            c.size = Some((58, 58));
-            cels.push(c);
-            cels.push(Cel::new("IMAGE_PETBUTTONREFLECT", 0, 0, cx - 45, cy - 41, 0.95).additive());
-        }
-    }
-    if let PetCard::Pet(id) = v.pet_card(tank)
-        && let Some(sheet) = pet_scl(id)
-    {
-        let mut c = Cel::new(sheet, cel, 0, 318 - 35, 125 - 35, 1.0);
-        c.size = Some((70, 70));
-        cels.push(c);
-    }
-}
-
-/// Tank Setup's pictures: the selected backdrop's preview and the
-/// checkboxes (`IMAGE_CHECKED` / `IMAGE_UNCHECKED`, 46×45, centred at
-/// (352, y)).
-fn setup_cels(tank: &VirtualTank, cels: &mut Vec<Cel>) {
-    let (aq, _) = vt_backdrop_images(tank.selected_backdrop);
-    let mut c = Cel::new(aq, 0, 0, 76, 150, 0.5);
-    c.size = Some((184, 110));
-    cels.push(c);
-    for (i, c) in SETUP_CHECKS.into_iter().enumerate() {
-        let img = if c.get(tank) {
-            "IMAGE_CHECKED"
-        } else {
-            "IMAGE_UNCHECKED"
-        };
-        let mut cel = Cel::new(img, 0, 0, 352 - 23, CHECK_Y[i] - 22, 1.0);
-        if !c.enabled(tank) {
-            cel = cel.alpha(140);
-        }
-        cels.push(cel);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use insaniquarium_sim::virtual_screen::VtInput;
+
     #[test]
     fn layout_menu_box_is_the_bars() {
         assert_eq!(crate::vt_layout::MENU_BOX, crate::menus::TANK_MENU_BUTTON);
+    }
+
+    /// The Deluxe rects (`virtual-tank-screens.md`): the top bar's six
+    /// buttons, Fish Setup's column-major slots, the pet bubbles 20–23 and
+    /// Tank Setup's checkboxes.
+    #[test]
+    fn deluxe_layout() {
+        let xs: Vec<i32> = (0..6).map(|i| bay_rect(i).0).collect();
+        assert_eq!(xs, [70, 144, 216, 290, 364, 438]);
+        assert_eq!(bay_rect(0), (70, 2, 58, 60));
+        assert_eq!(bay_at(100, 30), Some(VtButton::Store));
+        assert_eq!(bay_at(135, 30), None, "between buttons");
+        assert_eq!(fish_slot_rect(0), (25, 41, 90, 83));
+        assert_eq!(fish_slot_rect(4), (25, 41 + 83 * 4, 90, 83));
+        assert_eq!(fish_slot_rect(5), (119, 41, 90, 83));
+        assert_eq!(fish_slot_rect(10), (425, 41, 90, 83));
+        assert_eq!(fish_slot_rect(19), (519, 41 + 83 * 4, 90, 83));
+        assert_eq!(fish_slot_at(30, 50), Some(0));
+        assert_eq!(pet_slot_rect(20).0, 226);
+        assert_eq!(pet_slot_rect(22).0, 323);
+        assert_eq!(check_rect(0), (340, 140, 46, 45));
+        assert_eq!(check_rect(4), (340, 320, 46, 45));
+        // The food strip's cells: from 300 − n·56/2, 56 apart.
+        assert_eq!(feed_option_rect(2, 0), (244, 67, 50, 50));
+        assert_eq!(feed_option_rect(2, 1), (300, 67, 50, 50));
+        assert_eq!(button_art(VtInput::FishHide), "IMAGE_LEFTBUTTON");
+        assert_eq!(button_art(VtInput::SetupSell), "IMAGE_CENTERBUTTON");
+        assert_eq!(button_art(VtInput::FishReturn), "IMAGE_DIALOGBUTTON");
+    }
+
+    /// No game text is compiled in: without the exe the dialogs' texts are
+    /// empty or the short fallback labels.
+    #[test]
+    fn dialog_texts_come_from_the_exe() {
+        let mut tank = VirtualTank::new(1);
+        let v = VirtualScreen::new(&mut tank, sexy_core::rand::MtRand::new(1), 20_000);
+        let none = VtTexts::default();
+        let (title, body, labels) = dialog_text(&VtDialog::Welcome, &v, &tank, &none);
+        assert!(title.is_empty());
+        assert!(body.trim().is_empty(), "{body:?}");
+        assert_eq!(labels, [none.get(VtStr::Ok)]);
+        let (_, body, labels) = dialog_text(&VtDialog::SellFish(1), &v, &tank, &none);
+        assert!(body.is_empty());
+        assert_eq!(labels.len(), 2);
+        // With the install, the welcome is the exe's.
+        if let Some(d) = sexy_core::data_dir::test_data_dir() {
+            let texts = VtTexts::load(d.root());
+            let (title, body, _) = dialog_text(&VtDialog::Welcome, &v, &tank, &texts);
+            assert!(!title.is_empty() && body.len() > 100);
+            let (_, body, _) = dialog_text(&VtDialog::SellBackdrop, &v, &tank, &texts);
+            assert!(body.contains("10000"), "{body}");
+        }
     }
 }

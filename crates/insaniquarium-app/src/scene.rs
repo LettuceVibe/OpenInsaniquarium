@@ -207,6 +207,19 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_STOREBACKDROPS",
     "IMAGE_PETBTNU",
     "IMAGE_HELPSHELL",
+    // Virtual Tank as Deluxe draws it (`docs/re/screens/virtual-tank-screens.md`).
+    "IMAGE_TROPHYBAR",
+    "IMAGE_TROPHYBUTTONS",
+    "IMAGE_PETBTNO",
+    "IMAGE_CHICKEN",
+    "IMAGE_PIZZA",
+    "IMAGE_ICECREAM",
+    "IMAGE_TANKBACKDROP1",
+    "IMAGE_TANKBACKDROP2",
+    "IMAGE_TANKBACKDROP3",
+    "IMAGE_TANKBACKDROP4",
+    "IMAGE_TANKBACKDROP5",
+    "IMAGE_TANKBACKDROP6",
 ];
 
 /// A sheet cels are cut from: the image, one cel's size and the grid

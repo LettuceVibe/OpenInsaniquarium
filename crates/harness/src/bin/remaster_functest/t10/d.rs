@@ -475,6 +475,7 @@ pub fn register(r: &mut Reg) {
         json!({"adventure_food": b.foods.len(), "mouse_down": b.feed_hold.is_some(),
             "virtual_food": v.foods.len(), "virtual_money": v.money})
     });
+    r.vt_deluxe(508, "Virtual Tank pellets are free (the spend routine returns at once in mode 5)");
     r.skip(509, Skip::NoEquivalent, "the bonus-round click (BonusRound::click) has no food or held-press path; shells: T0517-T0523");
     r.skip(510, Skip::NoEquivalent, "Amp's charged clicks crackle then zap (pet-amp.md), no confirmation step; covered by the Amp pet tests");
     r.skip_range(511, 512, Skip::RemasterOnly, "tank 6");

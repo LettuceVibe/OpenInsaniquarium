@@ -9,18 +9,20 @@ use insaniquarium_sim::virtual_tank::{
 
 use crate::vt_text;
 
-/// A mood label's text from the install's exe ("" without it).
-fn mood_text(l: MoodLabel) -> String {
+/// The install exe's Virtual Tank texts (empty without it).
+pub(crate) fn texts() -> &'static vt_text::VtTexts {
     use std::sync::OnceLock;
     static TEXTS: OnceLock<vt_text::VtTexts> = OnceLock::new();
-    TEXTS
-        .get_or_init(|| {
-            sexy_core::data_dir::DataDir::resolve(None)
-                .map(|d| vt_text::VtTexts::load(d.root()))
-                .unwrap_or_default()
-        })
-        .mood(l)
-        .to_string()
+    TEXTS.get_or_init(|| {
+        sexy_core::data_dir::DataDir::resolve(None)
+            .map(|d| vt_text::VtTexts::load(d.root()))
+            .unwrap_or_default()
+    })
+}
+
+/// A mood label's text from the install's exe ("" without it).
+fn mood_text(l: MoodLabel) -> String {
+    texts().mood(l).to_string()
 }
 use insaniquarium_sim::vt_bio;
 use insaniquarium_sim::vt_store::{self, FishOffer, Offer, OfferKind, Upgrade};
@@ -280,8 +282,10 @@ pub fn register(r: &mut Reg) {
 
     // --- fish bio ---
     r.run(2501, || {
-        json!({"hometowns": vt_bio::HOMETOWNS.len(), "interests": vt_bio::INTERESTS.len(), "first": vt_bio::HOMETOWNS[0],
-            "second": vt_bio::HOMETOWNS[1], "interest0": vt_bio::INTERESTS[0]})
+        // The bio strings are the exe's (vt_text.rs); "" without the install.
+        let t = texts();
+        json!({"hometowns": vt_bio::HOMETOWN_COUNT, "interests": vt_bio::INTEREST_COUNT, "first": t.hometown(0),
+            "second": t.hometown(1), "interest0": t.interest(0)})
     });
     r.run(2502, || {
         let mut t = vstate();
@@ -290,12 +294,12 @@ pub fn register(r: &mut Reg) {
             let f = t.new_fish(&FishOffer::plain(Species::Guppy), 25, 100, &mut rng);
             let i = f.interests;
             let h = f.hometown as usize;
-            (1..vt_bio::HOMETOWNS.len()).contains(&h)
+            (1..vt_bio::HOMETOWN_COUNT).contains(&h)
                 && i[0] != i[1]
                 && i[0] != i[2]
                 && i[1] != i[2]
                 && i.iter()
-                    .all(|&v| (0..vt_bio::INTERESTS.len() as i32).contains(&v))
+                    .all(|&v| (0..vt_bio::INTEREST_COUNT as i32).contains(&v))
                 && (0..1000).contains(&f.mood_variant)
         });
         json!(good)
@@ -306,7 +310,7 @@ pub fn register(r: &mut Reg) {
         json!([0, 1, 3, 374].map(|h| {
             let f = fish(&mut t, id);
             f.hometown = h;
-            f.hometown()
+            texts().hometown(f.hometown).to_string()
         }))
     });
     r.run(2504, || {
@@ -315,7 +319,7 @@ pub fn register(r: &mut Reg) {
         json!([[0, 1, 2], [330, 100, 7]].map(|i| {
             let f = fish(&mut t, id);
             f.interests = i;
-            f.likes()
+            texts().likes(f.interests)
         }))
     });
 

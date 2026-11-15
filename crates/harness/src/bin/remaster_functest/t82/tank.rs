@@ -477,22 +477,30 @@ pub fn register(r: &mut Reg) {
         json!({"shells": g.shells, "drops": g.s.drops.len(), "pellets_dropped": g.s.board.foods.len()})
     });
     r.skip(3518, Skip::Deviation, "twin-board diamonds (pet/carnivore coins worth 5 shells) are deliberately not ported, spec 3.5");
-    r.run(3519, || {
-        let mut g = one("guppy");
-        g.shells = 0;
-        g.ticks(149);
-        let before = g.s.hint;
-        g.ticks(1);
-        let at150 = g.s.hint;
-        g.ticks(185);
-        json!({"hint_before": before, "hint_at_150": at150, "hint_after_185_more": g.s.hint})
-    });
-    r.run(3520, || {
-        let mut g = one("guppy");
-        g.shells = 5;
-        g.ticks(160);
-        json!({"hint": g.s.hint, "ticks": g.s.board.tick})
-    });
+    r.skip_range(
+        3519,
+        3520,
+        Skip::Deviation,
+        "VT follows Deluxe (user's choice 2026-11-15): the remaster's first-visit hint line is \
+         not in Deluxe's tank",
+    );
+    // Where Deluxe's tank differs from the remaster's
+    // (`docs/re/screens/virtual-tank-screens.md`).
+    for (n, what) in [
+        (3447, "the tank plays no music, and the welcome title is the exe's text (read by the app)"),
+        (3448, "disabled top-bar buttons take no clicks, and Menu is the app's Options button"),
+        (3462, "Fish Setup opens with no fish selected"),
+        (3463, "the Pets button is disabled while no pet is owned"),
+        (3464, "Feed drops the food directly when the fish eat one diet (no strip)"),
+        (3468, "the Fish Setup button is disabled while the tank has no fish"),
+        (3470, "disabled top-bar buttons take no clicks; the strip has one cell per diet present"),
+        (3471, "Feed drops the food directly when the fish eat one diet (no strip)"),
+        (3484, "Feed drops only the food that is short, directly, when the fish eat one diet"),
+        (3490, "the tank is Deluxe's board: a click drops a pellet even with no fish"),
+        (3491, "a click is clamped to Deluxe's pellet bounds x 31..586, y >= 61 (not the remaster's 576 / 60)"),
+    ] {
+        r.vt_deluxe(n, what);
+    }
     // --- gadgets and aliens ---
     r.skip_range(
         3521,

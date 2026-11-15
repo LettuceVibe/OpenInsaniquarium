@@ -519,6 +519,23 @@ impl Game {
             }
             return;
         }
+        if let Screen::Virtual(v) = &self.screen {
+            // The VT's Menu (`board+0x114`) opens the Options dialog and
+            // stays in the tank; Back to Main Menu leaves at once in mode
+            // 5 (`options-dialog.md#buttons`), saving as BACK does.
+            match (self.options, i) {
+                (None, OptionsInput::Open) if v.dialog.is_none() => {
+                    self.options = Some(Options::Open);
+                }
+                (Some(Options::Open), OptionsInput::Ok) => self.options = None,
+                (Some(Options::Open), OptionsInput::BackToMainMenu) => {
+                    self.vt_dirty = true;
+                    self.show_menu();
+                }
+                _ => {}
+            }
+            return;
+        }
         let Screen::Tank(b) = &self.screen else {
             return;
         };
@@ -992,9 +1009,8 @@ impl Game {
         self.music.update();
     }
 
-    /// Enter the Virtual Tank on local day `day`. Music: none
-    /// (`docs/re`: `PlayTankMusic` stops all music in mode 5; the remaster
-    /// plays Insaniq2 49→50, spec §5.8).
+    /// Enter the Virtual Tank on local day `day`. Music: none (`0x54b2d0`
+    /// stops all music in mode 5, `virtual-tank-screens.md`).
     pub fn open_virtual(&mut self, rng: MtRand, day: i64) {
         let now = self.virtual_tank.saved_at.max(day * 86_400);
         self.open_virtual_at(rng, day, now);
@@ -1007,15 +1023,13 @@ impl Game {
         let mut s = VirtualScreen::new_at(&mut self.virtual_tank, rng, day, now);
         s.baby_suffix = self.vt_baby_suffix.clone();
         s.board.rules = self.rules;
-        // The pets screen offers the profile's pets (spec §5.6).
-        let limit = crate::virtual_tank::pet_limit(self.profile.bonus_purchases);
+        // The pets screen offers the profile's pets up to its pet limit
+        // (`profile+0xb4`, `virtual-tank-screens.md#addremove-pets`).
+        let limit = self.profile.pet_slots.max(0) as usize;
         s.set_pets(&self.virtual_tank, self.profile.pets, limit);
         self.screen = Screen::Virtual(Box::new(s));
         self.vt_dirty = true;
-        // remaster: Insaniq2 from order 49 (running into 50), as the
-        // remaster plays; docs/re has the original stop all music here.
         self.music.stop_all();
-        self.music.play(2, 0x36, 1.0);
     }
 
     /// One tick of the Virtual Tank on local day `day`. BACK returns to
@@ -1033,6 +1047,11 @@ impl Game {
         let Screen::Virtual(v) = &mut self.screen else {
             return;
         };
+        // The Menu button's Options dialog covers the tank: it waits.
+        if self.options.is_some() {
+            self.music.update();
+            return;
+        }
         // Shells live in the Adventure profile (the app's autosave keeps them).
         let out = v.step_at(&mut self.virtual_tank, &mut self.profile.shells, inputs, day, now);
         // The Attractor's alien music (`0x0054c480`) and back to the VT's
@@ -1047,6 +1066,25 @@ impl Game {
         }
         if std::mem::take(&mut v.dirty) {
             self.vt_dirty = true;
+        }
+        match v.music.take() {
+            // A setup screen: stop all, then the menu song (2, 0).
+            Some(crate::virtual_screen::VtMusic::Menu) => {
+                self.music.stop_all();
+                self.music.play(2, 0, 1.0);
+            }
+            // The board music (`0x538940`): in mode 5 it stops all music,
+            // or plays the alien music while the Attractor's alien is due
+            // (its countdown past the 275-tick AWOOGA) or in.
+            Some(crate::virtual_screen::VtMusic::Board) => {
+                let vt = &v.board.vt;
+                if vt.attractor && (v.board.aliens_in() || vt.alien_countdown <= 275) {
+                    self.music.alien();
+                } else {
+                    self.music.stop_all();
+                }
+            }
+            None => {}
         }
         if out == VtOut::Leave {
             self.vt_dirty = true;
@@ -1370,12 +1408,31 @@ mod tests {
         );
         g.open_virtual(MtRand::new(1), 20_000);
         assert!(matches!(g.screen, Screen::Virtual(_)));
-        // Insaniq2 from order 49 (request (2, 0x36)), as the remaster plays.
-        let main = &g.music.tracks[crate::music::remap(2, 0x36).0 as usize];
-        assert!(main.playing && main.order == 0x31, "virtual tank song");
+        // The tank is silent (mode 5 stops all music).
+        assert!(g.music.tracks.iter().all(|t| !t.playing), "no music");
         g.vt_dirty = false;
         use crate::virtual_screen::VtButton;
         g.step_virtual(&[VtInput::DialogOk], 20_000);
+        // Tank Setup plays the menu song; Return stops it again.
+        g.step_virtual(&[VtInput::Bar(VtButton::Tank)], 20_000);
+        let menu = &g.music.tracks[crate::music::remap(2, 0).0 as usize];
+        assert!(menu.playing, "menu song on Tank Setup");
+        g.step_virtual(&[VtInput::SetupReturn], 20_000);
+        assert!(g.music.tracks.iter().all(|t| !t.playing), "board music");
+        // Menu opens Options over the tank, which waits; OK resumes.
+        g.options_input(OptionsInput::Open);
+        assert_eq!(g.options, Some(Options::Open));
+        let ticks = |g: &Game| match &g.screen {
+            Screen::Virtual(v) => v.board.tick,
+            _ => 0,
+        };
+        let tick = ticks(&g);
+        g.step_virtual(&[], 20_000);
+        assert_eq!(ticks(&g), tick);
+        g.options_input(OptionsInput::Ok);
+        g.step_virtual(&[], 20_000);
+        assert_eq!(ticks(&g), tick + 1);
+        assert!(matches!(g.screen, Screen::Virtual(_)), "stays in the tank");
         g.step_virtual(&[VtInput::Bar(VtButton::Back)], 20_000);
         assert!(matches!(g.screen, Screen::Menu(_)));
         assert!(g.vt_dirty);
