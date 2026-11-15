@@ -101,8 +101,10 @@ fn live_round_trip(tank: i32, level: i32) -> Value {
             b.step_tank(&[]);
         }
         let same1 = board_digest(&a).is_some() && board_digest(&a) == board_digest(&b);
+        // The resumed board's generator: draws since the level's seed.
+        let draws = b.board().map(|bd| super::draws(77, &bd.rng));
         out = json!({"ok": ok, "level": format!("{}-{}", back.tank, back.level),
-            "same after load": same0, "same after 300 more ticks": same1});
+            "same after load": same0, "same after 300 more ticks": same1, "draws": draws});
     }
     out
 }
@@ -264,9 +266,9 @@ pub fn register(r: &mut Reg) {
     });
 
     // --- shell transfer ---
-    // "6-3" is the remaster's tank 6 and "no level" has no counterpart (a profile always
-    // has a level).
-    r.partial(2744, || {
+    // "no level": a saved profile without a level isn't a save; the app gives that player
+    // a new profile (`players_store.rs` `load`).
+    r.run(2744, || {
         let at = |tank, level, completed| {
             can_transfer(&Profile {
                 tank,
@@ -275,8 +277,11 @@ pub fn register(r: &mut Reg) {
                 ..Profile::default()
             })
         };
+        let no_level =
+            Profile::parse("shells=500\n").unwrap_or_else(insaniquarium_sim::players::new_profile);
         json!({"1-1": at(1, 1, false), "1-5": at(1, 5, false), "2-1": at(2, 1, false),
-            "4-5": at(4, 5, false), "5-1": at(5, 1, false), "1-1 after final boss": at(1, 1, true)})
+            "4-5": at(4, 5, false), "5-1": at(5, 1, false), "6-3": at(6, 3, false),
+            "1-1 after final boss": at(1, 1, true), "no level": can_transfer(&no_level)})
     });
     r.run(2745, || {
         let mut r = with(&["Al", "Bea"]);
@@ -333,8 +338,8 @@ pub fn register(r: &mut Reg) {
         let first = back.log.global_rng.clone().next_u31();
         json!({"is generator": true, "next five": next, "draws": draws, "nested first": first})
     });
-    // "digest" is the remaster's hash of its board dictionary; "draws" its RNG count after
-    // 400 ticks, which depends on the board's own draw order (C01-C04), not on saving.
+    // "digest" is the remaster's MD5 of the JSON of its board dictionary (NativeTank's
+    // field names and layout); our Board is another structure, so it has no counterpart.
     for (n, t, l) in [(2799, 1, 1), (2800, 2, 3), (2801, 4, 5)] {
         r.partial(n, move || live_round_trip(t, l));
     }

@@ -6,6 +6,7 @@
 use super::{DAY, Rig, TICK_S, add_fish, brief, tank, upgrades_json, view_name};
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::virtual_screen::{VtButton, VtDialog, VtInput, VtView};
+use insaniquarium_sim::virtual_tank::NAME_MAX;
 use insaniquarium_sim::virtual_tank::VirtualTank;
 use insaniquarium_sim::vt_store::{self, Offer, OfferKind, Upgrade};
 use serde_json::{Value, json};
@@ -133,8 +134,15 @@ pub fn register(r: &mut Reg) {
         let mut g = Rig::open(fresh());
         open_store(&mut g);
         g.step(&[VtInput::StoreBuy(1)]);
+        // The panel is the app's layout (`vt_layout::dialog_frame`). Our name line is
+        // drawn in the dialog's text, so the remaster's LineEdit rect has no counterpart.
+        let panel = g.s.dialog.as_ref().map(|d| {
+            let ((x, y, _, _), _) = super::vt_layout::dialog_frame(d);
+            [f64::from(x), f64::from(y)]
+        });
         g.step(&[VtInput::DialogCancel]);
-        json!({"shells": g.shells, "fish": g.t.fish.len(), "dialogs": g.dialogs(), "sold": g.t.sold_slots})
+        json!({"shells": g.shells, "fish": g.t.fish.len(), "dialogs": g.dialogs(), "sold": g.t.sold_slots,
+            "max_length": NAME_MAX, "panel_pos": panel})
     });
     r.run(3566, || {
         let mut g = Rig::open(fresh());

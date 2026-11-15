@@ -1206,11 +1206,13 @@ fn tank_cels_vt(
             ));
         }
     }
-    // The displayed pets (spec §5.6), drawn as in Adventure.
-    for (i, p) in b.pets.iter().enumerate() {
+    // The displayed pets (spec §5.6), drawn as in Adventure. remaster: on
+    // the pet layer, which only exists once the hidden board does.
+    let pet_layer = !b.rules.remaster || v.pet_layer_visible();
+    for (i, p) in b.pets.iter().enumerate().filter(|_| pet_layer) {
         pet_cels(p, 2.7 + i as f32 * 0.001, cels);
     }
-    for (i, f) in b.fish_pets.iter().enumerate() {
+    for (i, f) in b.fish_pets.iter().enumerate().filter(|_| pet_layer) {
         let z = 2.75 + i as f32 * 0.001;
         cels.push(match f.kind {
             FishKind::Prego => prego_cel(f, z),

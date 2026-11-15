@@ -47,6 +47,26 @@ fn label(p: &Profile) -> String {
     format!("{}-{}", p.tank, p.level)
 }
 
+/// The level as the remaster stores it: while a bonus round is pending (our level 6)
+/// it keeps the tank's last stage, "t-5".
+fn remaster_level(p: &Profile) -> String {
+    if p.pending_bonus() > 0 {
+        format!("{}-5", p.tank)
+    } else {
+        label(p)
+    }
+}
+
+/// `best_time`: each level's best winning time in seconds.
+fn best_time(p: &Profile) -> Value {
+    Value::Object(
+        p.best_ticks
+            .iter()
+            .map(|(&(t, l), &n)| (format!("{t}-{l}"), json!(insaniquarium_sim::profile::ticks_to_seconds(n))))
+            .collect(),
+    )
+}
+
 /// Finish the bonus round of `tank` (profile at `tank`-6, 200 shells) with `shells` collected.
 fn bonus_round(tank: i32, shells: i32) -> Profile {
     let p = Profile {
@@ -117,12 +137,16 @@ pub fn register(r: &mut Reg) {
     );
 
     // --- storage ---
-    // Only the fields our Profile has (level, shells, pet slots, bonus purchases, final boss, Presto).
+    // Only the fields our Profile has: no stage `done` list, Time Trial / Challenge records,
+    // pending hatch / story / final boss, or the remaster's tank-5 (`t6_*`) state.
     r.partial(2714, || {
         // A new player's progress (`players::new_profile`, the remaster's `new_progress`).
         let p = insaniquarium_sim::players::new_profile();
         json!({"level": label(&p), "shells": p.shells, "pet_limit": p.adventure_pet_limit(), "store": p.bonus_purchases,
-            "final_boss_done": p.completed, "presto": p.pets[19]})
+            "final_boss_done": p.completed, "presto": p.pets[19], "best_time": best_time(&p),
+            "bonuses": p.bonuses(), "pending_bonus": p.pending_bonus(), "relief": p.relief,
+            "selected_pets": p.picks.iter().map(|&id| pet_key(id)).collect::<Vec<_>>(),
+            "story_mask": p.story.mask, "story_extra": i32::from(p.story.extra), "story_last": p.story.last})
     });
     r.skip(
         2719,
@@ -143,18 +167,36 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "the remaster's stage select (unlocked / finished stage lists)",
     );
-    // Our profile has no done list, bonus list or remaster tank 5; compare the pets earned.
+    // Each stage won in turn under the remaster rules, and each bonus round finished with
+    // 100 shells per tank (`Profiles.complete_bonus`). Our profile has no stage `done`
+    // list, and tank 4's bonus round leads to the final battle (5-1), not to the
+    // remaster's tank 5 ("6-1").
     r.partial(2749, || {
-        let mut p = Profile::default();
+        let mut p = insaniquarium_sim::players::new_profile();
+        let mut stages = Vec::new();
         for tank in 1..=4 {
             for level in 1..=5 {
-                p.finish_level(tank, level);
-                if p.is_bonus_round() {
-                    p.advance();
+                let id = p.finish_level_rules(tank, level, true);
+                let bonus = p.pending_bonus();
+                let next = if bonus > 0 { String::new() } else { label(&p) };
+                let mut row = vec![
+                    json!(format!("{tank}-{level}")),
+                    json!(pet_key(id)),
+                    json!(next),
+                    json!(bonus),
+                    json!(remaster_level(&p)),
+                    json!(bonus),
+                ];
+                if bonus > 0 {
+                    let to = p.complete_bonus(bonus, 100 * bonus).map(|(t, l)| format!("{t}-{l}"));
+                    row.push(json!(to.unwrap_or_default()));
+                    row.push(json!(remaster_level(&p)));
                 }
+                stages.push(Value::Array(row));
             }
         }
-        json!({"end": {"pets": p.pet_count()}})
+        json!({"stages": stages, "end": {"level": remaster_level(&p), "shells": p.shells, "bonuses": p.bonuses(),
+            "pets": p.pet_count(), "pending_bonus": p.pending_bonus()}})
     });
     r.skip_range(
         2750,
@@ -163,10 +205,14 @@ pub fn register(r: &mut Reg) {
         "stage replays and best times per stage",
     );
     // Our bonus rounds follow tanks 1-3 only (the original goes from 4-5 to the final boss).
+    // "again": `complete_bonus` a second time with no shells.
     for tank in 1..=3 {
-        r.partial(2751 + tank as u32, move || {
-            let p = bonus_round(tank, 250);
-            json!({"level": label(&p), "next": label(&p), "shells": p.shells})
+        r.run(2751 + tank as u32, move || {
+            let mut p = bonus_round(tank, 250);
+            let next = label(&p);
+            let again = p.complete_bonus(tank, 0).map(|(t, l)| format!("{t}-{l}"));
+            json!({"level": label(&p), "next": next, "shells": p.shells, "bonuses": p.bonuses(),
+                "pending_bonus": p.pending_bonus(), "again": again.unwrap_or_default()})
         });
     }
     r.skip_range(

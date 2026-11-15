@@ -840,7 +840,7 @@ impl Board {
     }
 
     /// The pet id of fish pet `f` (`+0x234`).
-    fn fish_pet_id(f: &Fish) -> i32 {
+    pub fn fish_pet_id(f: &Fish) -> i32 {
         use crate::fish::FishKind as K;
         use crate::itchy::*;
         match f.kind {

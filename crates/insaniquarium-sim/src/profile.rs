@@ -166,11 +166,38 @@ impl Profile {
     /// collected: bank them and advance. remaster: C50 the round is also
     /// recorded as played (`Profiles.complete_bonus`'s `bonuses`).
     pub fn finish_bonus_round(&mut self, shells: i32, remaster: bool) {
+        if remaster && self.complete_bonus(self.tank, shells).is_some() {
+            return;
+        }
         if remaster && (1..=8).contains(&self.tank) {
             self.bonus_rounds |= 1 << (self.tank - 1);
         }
         self.shells += shells;
         self.advance();
+    }
+
+    /// remaster: C50 `Profiles.complete_bonus(tank, shells)`: tank `tank`'s
+    /// bonus round is over. It is recorded as played (once), the shells
+    /// are banked, and the next level is set to the first of the next tank
+    /// whatever the level was, so finishing it again changes nothing but
+    /// the shells. Returns that level. Tank 4 leads to the final battle
+    /// (the remaster's "6-1" is its tank 5, not ported); other tanks have
+    /// no bonus round here (`None`, nothing changes).
+    pub fn complete_bonus(&mut self, tank: i32, shells: i32) -> Option<(i32, i32)> {
+        if !(1..=4).contains(&tank) {
+            return None;
+        }
+        self.bonus_rounds |= 1 << (tank - 1);
+        self.shells += shells;
+        (self.tank, self.level) = (tank + 1, 1);
+        Some((self.tank, self.level))
+    }
+
+    /// remaster: C50 `pending_bonus`, the tank whose bonus round is next
+    /// (0 for none). Our profile marks it by sitting at level 6; the
+    /// remaster keeps the level at "t-5" and sets this instead.
+    pub fn pending_bonus(&self) -> i32 {
+        if self.is_bonus_round() { self.tank } else { 0 }
     }
 
     /// remaster: C50 the tanks whose bonus round was played, in order.
@@ -339,6 +366,29 @@ mod tests {
         assert_eq!(p.bonuses(), vec![1, 3]);
         assert_eq!(Profile::parse(&p.to_text()), Some(p));
         assert_eq!(Profile::parse("junk"), None);
+    }
+
+    #[test]
+    fn remaster_bonus_round_sets_the_next_tank_once() {
+        let mut p = Profile {
+            tank: 2,
+            level: 6,
+            shells: 200,
+            ..Profile::default()
+        };
+        assert_eq!(p.pending_bonus(), 2);
+        p.finish_bonus_round(250, true);
+        assert_eq!((p.tank, p.level, p.shells, p.pending_bonus()), (3, 1, 450, 0));
+        assert_eq!(p.complete_bonus(2, 0), Some((3, 1)), "again: same level");
+        assert_eq!(p.bonuses(), vec![2]);
+        assert_eq!(p.complete_bonus(6, 10), None);
+        let mut q = Profile {
+            tank: 4,
+            level: 6,
+            ..Profile::default()
+        };
+        q.finish_bonus_round(0, true);
+        assert_eq!((q.tank, q.level), (5, 1));
     }
 
     #[test]

@@ -6,6 +6,8 @@ use super::{
 };
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::virtual_screen::{VtButton, VtDrop, VtInput, VtView};
+use insaniquarium_sim::board::Board;
+use insaniquarium_sim::profile::PET_COUNT;
 use insaniquarium_sim::virtual_tank::{VirtualTank, drop_interval};
 use serde_json::{Value, json};
 use sexy_core::rand::MtRand;
@@ -308,17 +310,24 @@ pub fn register(r: &mut Reg) {
         json!({"pellets": g.s.board.foods.len()})
     });
     r.partial(3490, || {
-        let mut g = Rig::open(tank());
+        let mut g = Rig::open_unbuilt(tank(), super::SHELLS, false);
         g.frozen(&[VtInput::Click { x: 20, y: 60 }, VtInput::Click { x: 300, y: 200 }]);
         assert!(g.s.board.foods.is_empty(), "no pellet in an empty tank");
+        let built = g.s.twin_built;
         add_fish(&mut g.t, "guppy");
+        g.board();
         g.frozen(&[VtInput::Click { x: 20, y: 60 }]);
         let after_ignored = g.s.board.foods.len();
         g.s.feed_bar = true;
         g.frozen(&[VtInput::Click { x: 300, y: 100 }]);
         let under = g.s.board.foods.len();
         g.frozen(&[VtInput::Click { x: 300, y: 114 }]);
-        json!({"after_bar_and_right_click": after_ignored, "under_feed_bar": under, "below_feed_bar": g.s.board.foods.len()})
+        let below = g.s.board.foods.len();
+        // `v._show_screen("setup")`, then a click where the tank was.
+        g.s.view = VtView::Setup;
+        g.step(&[VtInput::Click { x: 300, y: 200 }]);
+        json!({"after_bar_and_right_click": after_ignored, "under_feed_bar": under, "below_feed_bar": below,
+            "board_created_for_empty_tank": built, "on_setup_screen": g.s.board.foods.len()})
     });
     r.run(3491, || {
         let mut g = one("guppy");
@@ -371,16 +380,28 @@ pub fn register(r: &mut Reg) {
         for k in ["guppy", "oscar", "gekko", "penta", "grubber", "breeder", "ultra", "bifish"] {
             add_fish(&mut t, k);
         }
+        t.pets = vec![0, 1];
         let mut g = Rig::open(t);
+        g.s.set_pets(&g.t, [true; PET_COUNT], 3);
         let twins = |g: &Rig| g.t.fish.iter().filter(|f| g.s.body(f.id).is_some()).count();
-        // `pet_layer_children` (the view's pet layer node) is Godot-only.
+        let pets = |g: &Rig| g.s.board.pets.len() + g.s.board.fish_pets.len();
         let mut out = json!({"board_mode": if g.s.board.virtual_mode { "virtual" } else { "adventure" }, "food_capacity": g.s.board.max_food,
             "weapon": g.s.board.laser, "wave_timer": g.s.board.wave_countdown,
-            "twins": twins(&g), "board_fish": g.board_fish()});
+            "twins": twins(&g), "board_fish": g.board_fish(), "pets": pets(&g),
+            "pet_layer_children": g.s.twin_built});
+        // Stinky out, Zorf in (the pets screen), and the last fish sold.
+        g.step(&[VtInput::Bar(VtButton::Pets)]);
+        g.step(&[VtInput::PetToggle(0), VtInput::PetToggle(4), VtInput::PetsReturn]);
         g.step(&[VtInput::Bar(VtButton::Fish)]);
         g.step(&[VtInput::FishSelect(7), VtInput::FishSell]);
         g.step(&[VtInput::DialogOk, VtInput::FishReturn]);
-        out["after"] = json!({"twins": twins(&g), "board_fish": g.board_fish()});
+        // The board's pets in the order they were added (their insertion numbers).
+        let b = &g.s.board;
+        let mut added: Vec<(u64, i32)> = b.pets.iter().map(|p| (p.seq, p.id)).collect();
+        added.extend(b.fish_pets.iter().map(|f| (f.seq, Board::fish_pet_id(f))));
+        added.sort();
+        let pet_keys: Vec<&str> = added.iter().map(|&(_, id)| super::screens::pet_key(id)).collect();
+        out["after"] = json!({"twins": twins(&g), "board_fish": g.board_fish(), "pets": pets(&g), "pet_keys": pet_keys});
         g.ticks(3);
         out["synced"] = json!(g.t.fish.iter().all(|f| g.s.body(f.id) == Some((f.x, f.y))));
         out

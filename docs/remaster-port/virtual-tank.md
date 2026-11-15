@@ -902,12 +902,51 @@ the app's `menus.rs` unchanged).
     harness names the original's IMAGE_AQUARIUM1–6 by the remaster's sheet names for the same
     pictures, aquarium1, aquarium2, aquarium_castle, aquarium3, aquarium4, aquarium6).
 - **Music** (T3447): read from `Game::open_virtual`'s main track (order 49, the remaster's `vtank`).
-- **Left failing, no counterpart**: unknown species/kinds and the tank-5 backdrop (T2505, T2637,
-  T2675, T2704); remaster-only profile fields and its JSON save file (T2714, T2715, T2717, T2744,
-  T2749, T2752–T2754: tank 6, best times, challenge records, the bonus-round list); board-save
-  digests of Godot dicts (T2799–T2801); tank-5 story pages (T2805, T2812, T2825); the lazily made
-  twin board and pet layer node (T3490, T3496, T3607); Godot `LineEdit` geometry (T3565,
-  T3592–T3594); the real-time hover timer (T3576–T3585).
+- **Left failing, no counterpart**: see §5.13.
+
+### 5.13 Port status: the pet layer, bonus records, remaining t_70/t_82 gaps
+
+`static` (read from `VV`, `PR`, `VM`, `VS`, `ST`), checked by the remaster tests named.
+
+- **Hidden board and pet layer** (T3490, T3496, T3607): `VirtualScreen::twin_built` is the
+  remaster's `_nb` existing. `VV _nb_ensure` makes the hidden board and its pet layer
+  (`_pet_view`) lazily: on the first tank tick (`_nb_step`), on a pellet click with fish in the
+  tank (`VV 847`), on a feeder drop (`_drop_special(0)`), or for a combat (which runs in a tick).
+  A click in an empty tank doesn't make it. `pet_layer_visible()` = made and on the tank view;
+  `VV _show_screen` / `_tick` keep `_pet_view.visible = (_screen == "tank")`, so this always
+  holds. Under the remaster rules `vt_scene.rs` draws the VT pets only when the layer is
+  visible, so pets wait behind the welcome dialog of an empty tank until the first tank tick.
+  The functest rig's `board()` (`seed(82)` + `_nb_ensure`) is `Rig::board` → `reseed_twin`.
+- **Bonus-round records** (T2749, T2752–T2754, see also players.md and
+  remaster-rules-screens.md §10): `Profile::complete_bonus(tank, shells)` (`PR complete_bonus`)
+  records the tank's round once, banks the shells and sets the next level to the first of the
+  next tank whatever it was (finishing again changes only the shells); tank 4 → 5-1; tanks
+  outside 1–4 return `None`. `finish_bonus_round` under the remaster rules calls it with the
+  profile's tank (same result as before for one call). `Profile::pending_bonus()` is the
+  remaster's `pending_bonus`: our profile marks a pending round by level 6, the remaster by
+  keeping "t-5" and setting this field.
+- **Left failing, no counterpart** (strict comparison):
+  - T2505 backdrop 6 "Tank 5" (tank 6), and the unknown fish key "kraken" (T2505); unknown
+    species 99 (T2637), upgrade "warp_drive" and kind "hat" (T2675, T2704). These are dictionaries
+    the test makes up. The remaster's own offers come from fixed tables every day
+    (`VM daily_offers`, `VS build`) and are never saved or loaded, so these values never happen
+    in its game. Our offers are typed enums.
+  - T2714: tank-6 (`t6_*`), Time Trial / Challenge (`tt_best`, `challenge_*`), pending hatch /
+    story / final boss and the stage `done` list aren't in our profile. T2749: the same `done`
+    list, and tank 4's round leads to 5-1, not "6-1". T2715 "file written", T2717 (the stored
+    active-name text, the backup file, the dictionary's field count): app file I/O
+    (`players_store.rs`, tested there) or the remaster's JSON layout.
+  - T2799–T2801 `digest`: the MD5 of Godot's JSON text of NativeTank's board dictionary (its
+    own field names). Our Board is another structure. `draws` (the resumed board's generator count
+    from seed 77) is reported and matches.
+  - T2805, T2812, T2825: story pages 33–39 are the remaster's tank-6 pages (`t6_story`).
+  - T3490 now matches. T3565 `edit_rect`: our name dialog draws the typed name in the dialog's
+    text, with no edit box. T3592–T3594 `rect`: our `RENAME_EDIT` is the remaster's requested
+    180×28; Godot's LineEdit minimum height (from its theme font) makes it 31. Taking 31 would mean
+    copying the observed number, so it stays at 28.
+  - T3576–T3585 `hover_time`: `VV _process` adds the frame's real delta. The test calls it with
+    0.3 s three times (reset, +0.3, +0.3 = 0.6). Our timer counts 28 ms ticks with the same
+    0.42 s threshold, so an elapsed hover is a multiple of 0.028 s and 0.6 s can't be reached.
 
 ## 6. Mapping to the Rust engine
 

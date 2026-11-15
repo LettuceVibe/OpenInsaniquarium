@@ -376,6 +376,11 @@ pub struct VirtualScreen {
     pub hint: i32,
     /// Persistent state changed: the app should save.
     pub dirty: bool,
+    /// remaster: the hidden board and its pet layer exist (`VV _nb_ensure`
+    /// made `_nb` and `_pet_view`). The remaster makes them lazily: on the
+    /// first tank tick, a pellet or feeder drop with fish in the tank, or a
+    /// combat. Until then no pet is drawn (e.g. behind the welcome dialog).
+    pub twin_built: bool,
 }
 
 impl VirtualScreen {
@@ -422,6 +427,7 @@ impl VirtualScreen {
             setup_hover: None,
             hint: 0,
             dirty: true,
+            twin_built: false,
         };
         for f in &tank.fish {
             s.spawn(f);
@@ -488,6 +494,7 @@ impl VirtualScreen {
     /// remaster seeds `_nb` with `randi()`, `VV 1068`; its tests fix that
     /// with `seed(82)`): every record's body, then the displayed pets.
     pub fn reseed_twin(&mut self, tank: &VirtualTank, seed: u32) {
+        self.twin_built = true;
         let b = &mut self.board;
         b.rng = MtRand::new(seed);
         for l in [
@@ -516,6 +523,13 @@ impl VirtualScreen {
         self.pets_owned = owned;
         self.pet_limit = limit;
         self.respawn_pets(tank);
+    }
+
+    /// The pet layer is shown (`VV _pet_view.visible`): it exists once the
+    /// hidden board does ([`Self::twin_built`]) and is visible on the tank
+    /// view only (`VV _show_screen`, `_nb_ensure`, `_tick`).
+    pub fn pet_layer_visible(&self) -> bool {
+        self.twin_built && self.view == VtView::Tank
     }
 
     fn respawn_pets(&mut self, tank: &VirtualTank) {
@@ -673,6 +687,8 @@ impl VirtualScreen {
         } else if self.hint > 0 {
             self.hint -= 1;
         }
+        // `VV _nb_step` → `_nb_ensure` every tank tick.
+        self.twin_built = true;
         self.board.update();
         // Meals → the records (`VV _nb_meals`): credited up to 3 a day.
         let nutrition = i32::from(tank.upgrades.food_upgrade);
@@ -1107,6 +1123,8 @@ impl VirtualScreen {
             return;
         }
         if !tank.fish.is_empty() {
+            // `VV 847`: `_nb_ensure`, then the pellet.
+            self.twin_built = true;
             // The board's food quality follows the upgrade (`VV 848`).
             self.board.food_level = i32::from(tank.upgrades.food_upgrade);
             self.board.vt_drop_pellet(x, y, self.board.food_level, MAX_PELLETS);
@@ -1119,6 +1137,8 @@ impl VirtualScreen {
     /// no limit. DROPFOOD either way.
     pub fn drop_special(&mut self, tank: &VirtualTank, option: i32) {
         if option == 0 {
+            // `VV 296`: `_nb_ensure` before counting the feeders.
+            self.twin_built = true;
             if self.board.feeders.len() < MAX_FEEDERS {
                 let x = 60.0 + f64::from(self.vt_rng.randf()) * 440.0;
                 self.board.vt_add_feeder(x);
@@ -1317,6 +1337,28 @@ mod tests {
         );
         assert!(s.board.foods.is_empty(), "no fish, no food");
         assert_eq!(s.board.tick, 2);
+    }
+
+    #[test]
+    fn pet_layer_waits_for_the_first_tank_tick_and_shows_on_the_tank_only() {
+        let mut t = VirtualTank::new(1);
+        t.pets = vec![0];
+        let mut s = VirtualScreen::new(&mut t, MtRand::new(2), DAY);
+        s.set_pets(&t, [true; PET_COUNT], 3);
+        let mut shells = 0;
+        // Behind the welcome dialog the hidden board isn't made yet, and a
+        // click in the empty tank doesn't make it.
+        s.step(
+            &mut t,
+            &mut shells,
+            &[VtInput::Click { x: 300, y: 200 }],
+            DAY,
+        );
+        assert!(!s.twin_built && !s.pet_layer_visible());
+        s.step(&mut t, &mut shells, &[VtInput::DialogOk], DAY);
+        assert!(s.pet_layer_visible());
+        s.step(&mut t, &mut shells, &[VtInput::Bar(VtButton::Pets)], DAY);
+        assert!(s.twin_built && !s.pet_layer_visible());
     }
 
     #[test]

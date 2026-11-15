@@ -44,13 +44,19 @@ fn setup_screen(upgrades: bool) -> Rig {
 }
 
 /// The displayed pets under the remaster's keys.
+const PET_KEYS: [&str; PET_COUNT] = [
+    "stinky", "niko", "itchy", "prego", "zorf", "clyde", "vert", "rufus", "meryl", "wadsworth",
+    "seymour", "shrapnel", "gumbo", "blip", "rhubarb", "nimbus", "amp", "gash", "angie", "presto",
+    "brinkley", "nostradamus", "stanley", "walter",
+];
+
+/// The remaster's key of pet `id`.
+pub fn pet_key(id: i32) -> &'static str {
+    PET_KEYS[id as usize]
+}
+
 fn pet_keys(t: &VirtualTank) -> Vec<&'static str> {
-    const KEYS: [&str; PET_COUNT] = [
-        "stinky", "niko", "itchy", "prego", "zorf", "clyde", "vert", "rufus", "meryl", "wadsworth",
-        "seymour", "shrapnel", "gumbo", "blip", "rhubarb", "nimbus", "amp", "gash", "angie",
-        "presto", "brinkley", "nostradamus", "stanley", "walter",
-    ];
-    t.pets.iter().map(|&p| KEYS[p as usize]).collect()
+    t.pets.iter().map(|&p| pet_key(p)).collect()
 }
 
 fn fish_screen(t: VirtualTank, shells: i32) -> Rig {
@@ -95,7 +101,8 @@ pub fn register(r: &mut Reg) {
         let b: Vec<bool> = g.t.fish.iter().map(|f| f.hidden).collect();
         json!({"first_click": a, "second_click": b})
     });
-    // The edit box's rect is app layout (`vt_scene.rs`).
+    // The edit box's rect is the app's layout (`vt_layout::RENAME_EDIT`, what `vt_scene.rs`
+    // draws); the remaster asks for 180×28 and Godot's LineEdit minimum height makes it 31.
     for (k, typed) in [" Nemo ", "   ", "A name that is exactly 32 chars!"]
         .into_iter()
         .enumerate()
@@ -111,8 +118,10 @@ pub fn register(r: &mut Reg) {
             keys.extend(typed.chars().map(VtInput::Char));
             keys.push(VtInput::Enter);
             g.step(&keys);
+            let (x, y, w, h) = super::vt_layout::RENAME_EDIT;
             json!({"prefilled": prefilled, "max_length": NAME_MAX, "edit_boxes_after_second_click": edits,
-                "name": g.t.fish[0].name, "edit_closed": !g.s.renaming})
+                "name": g.t.fish[0].name, "edit_closed": !g.s.renaming,
+                "rect": ([x, y, w, h].map(f64::from))})
         });
     }
     for (n, idx) in [(3595, 0), (3596, 1), (3597, 2)] {
@@ -167,15 +176,16 @@ pub fn register(r: &mut Reg) {
         json!({"limit": g.s.pet_limit, "pets": pet_keys(&g.t)})
     });
     r.skip(3606, Skip::RemasterOnly, "hovers the tank-6 pets and measures pet description wrapping (app text)");
-    // Whether the pet layer is drawn is the app's.
     r.partial(3607, || {
         let mut g = pets_screen(0);
         g.step(&[VtInput::PetToggle(0)]);
         g.step(&[VtInput::PetToggle(1)]);
+        let on_pets = g.s.pet_layer_visible();
         g.step(&[VtInput::PetsReturn]);
         g.ticks(3);
         let b = &g.s.board;
-        json!({"pets": pet_keys(&g.t), "board_pets": b.pets.len() + b.fish_pets.len()})
+        json!({"pets": pet_keys(&g.t), "board_pets": b.pets.len() + b.fish_pets.len(),
+            "pet_layer_visible_on_pets_screen": on_pets, "pet_layer_visible_on_tank": g.s.pet_layer_visible()})
     });
     // --- tank setup ---
     for (i, _) in SETUP_CHECKS.iter().enumerate() {

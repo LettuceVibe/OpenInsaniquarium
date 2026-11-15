@@ -65,12 +65,16 @@ pub struct Rig {
 
 impl Rig {
     /// Open the screen; the welcome dialog is dismissed (as the rig does) unless `keep`.
-    pub fn open_with(mut t: VirtualTank, shells: i32, keep_welcome: bool) -> Rig {
+    pub fn open_with(t: VirtualTank, shells: i32, keep_welcome: bool) -> Rig {
+        let mut g = Rig::open_unbuilt(t, shells, keep_welcome);
+        g.board();
+        g
+    }
+
+    /// [`Rig::open_with`] before the rig's `board()`: the hidden board isn't made yet.
+    pub fn open_unbuilt(mut t: VirtualTank, shells: i32, keep_welcome: bool) -> Rig {
         let mut s = VirtualScreen::new(&mut t, MtRand::new(82), DAY);
         s.board.rules = crate::reg::RULES;
-        // The rig's `seed(82)`: the twin board is seeded with the first `randi()` after it
-        // (`VV _nb_ensure`), and `v._rng.seed = 82`.
-        s.reseed_twin(&t, GodotRng::new(82).randi() & 0x7fff_ffff);
         s.vt_rng = GodotRng::new(82);
         if !keep_welcome && s.dialog == Some(VtDialog::Welcome) {
             s.dialog = None;
@@ -82,6 +86,13 @@ impl Rig {
             day: DAY,
             backs: 0,
         }
+    }
+
+    /// The rig's `board()`: `seed(82)`, then `VV _nb_ensure` makes the hidden board,
+    /// seeded with the first `randi()` after it.
+    pub fn board(&mut self) {
+        self.s
+            .reseed_twin(&self.t, GodotRng::new(82).randi() & 0x7fff_ffff);
     }
 
     pub fn open(t: VirtualTank) -> Rig {
