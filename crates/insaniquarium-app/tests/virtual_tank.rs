@@ -227,6 +227,25 @@ fn renders_the_virtual_tank_screens() {
     game.step_virtual(&[VtInput::FishSelect(1)], DAY);
     let fish = shot.save(&game, "07_fish_screen", Some((68, 81)));
     assert!(has_cel(&fish, "IMAGE_PETBUTTON"));
+    // The card's preview (z 1.0, centred on (320, 125)) swims: its cel
+    // changes as the screen ticks; the slot icons (z 0.92) stay on cel 2.
+    let preview_cols = |f: &Frame| -> Vec<i32> {
+        f.cels
+            .iter()
+            .filter(|c| c.z == 1.0 && c.y < 125 && c.y + 60 > 125)
+            .map(|c| c.col)
+            .collect()
+    };
+    let before = preview_cols(&fish);
+    assert!(!before.is_empty(), "preview drawn");
+    game.step_virtual(&[], DAY);
+    game.step_virtual(&[], DAY);
+    let after = preview_cols(&shot.frame(&game, Some((68, 81))));
+    assert_ne!(before, after, "preview animates");
+    assert!(
+        fish.cels.iter().filter(|c| c.z == 0.92).all(|c| c.col == 2),
+        "slot icons still"
+    );
     game.step_virtual(&[VtInput::FishSell], DAY);
     shot.save(&game, "08_sell", None);
     game.step_virtual(&[VtInput::DialogOk], DAY);

@@ -69,6 +69,9 @@ pub fn store_slot_at(x: i32, y: i32) -> Option<usize> {
 /// Fish setup (`VV 505–562`, 1706–1740).
 pub const SLOT_X: [i32; 4] = [68, 163, 469, 564];
 pub const SLOT_Y: [i32; 5] = [81, 164, 247, 331, 414];
+/// The tank-6 pets' column on the pets screen: the centre of the
+/// widescreen view's 107-px left margin ([`pet_slot_centre`]).
+pub const TANK6_PET_X: i32 = -54;
 pub const FISH_CARD: Rect = (224, 51, 192, 334);
 pub const FISH_HIDE: Rect = (226, 390, 64, 28);
 pub const FISH_RENAME: Rect = (290, 390, 72, 28);
@@ -91,15 +94,20 @@ pub fn fish_slot_rect(i: usize) -> Rect {
 
 /// Pets screen (`VV _pet_slot`, `_pet_slot_of`, `_build_pets`): pets 0–19
 /// in the fish screen's four columns, five a column; 20–23 in two pairs
-/// under the card. (The remaster's tank-6 pets 24+ aren't ported.)
+/// under the card; the tank-6 pets 24–28 in a column of their own.
 pub fn pet_slot_centre(id: usize) -> (i32, i32) {
     if id < 20 {
         (SLOT_X[id / 5], SLOT_Y[id % 5])
     } else if id < 24 {
         ([266, 361][id % 2], SLOT_Y[3 + (id - 20) / 2])
     } else {
-        // remaster: tank 6's pets (`VV _pet_slot_of`).
-        (258, SLOT_Y[(id - 24).min(4)])
+        // remaster: tank 6's pets (`VV _pet_slot_of`) sit at x = 258 plus
+        // the left anchor's shift, which in its wide layout also moves the
+        // left columns out of the way. Our pets screen keeps the 640
+        // layout, where x = 258 lies under the card, so the column goes in
+        // the widescreen view's left margin (107 px) instead: reachable in
+        // widescreen only. Deviation: docs/remaster-port/virtual-tank.md.
+        (TANK6_PET_X, SLOT_Y[(id - 24).min(4)])
     }
 }
 

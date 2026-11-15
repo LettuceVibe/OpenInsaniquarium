@@ -948,6 +948,19 @@ the app's `menus.rs` unchanged).
     0.3 s three times (reset, +0.3, +0.3 = 0.6). Our timer counts 28 ms ticks with the same
     0.42 s threshold, so an elapsed hover is a multiple of 0.028 s and 0.6 s can't be reached.
 
+### 5.14 Port deviations: tank-6 pet column, swimming preview
+
+- **Tank-6 pets on the pets screen.** The remaster puts pets 24–28 at x = 258 plus the left
+  anchor's shift (`VV _pet_slot_of`); in its wide layout that shift also moves the left columns
+  aside, and at 640 the card covers them. Our pets screen keeps the 640 layout, so the column is
+  drawn and hit-tested in the widescreen view's left margin (`vt_layout::TANK6_PET_X`, x = −54).
+  Without `--wide` those five bubbles are off screen.
+- **Fish Setup preview.** The card's fish (320, 125) cycles the 10-cel swim animation, one cel
+  every 2 ticks, as a fish in the tank does. The remaster draws a still cel 2; animated at the
+  user's request (2026-11-15). The slot icons stay still.
+
+`static`
+
 ## 6. Mapping to the Rust engine
 
 | VT feature | Reuse | New |

@@ -1073,7 +1073,16 @@ fn body_centre(f: &VtFish, x: i32, y: i32) -> (i32, i32) {
 
 /// A species icon (cel 2 of its sheet; variants at stage 1) centred on
 /// (cx, cy), at most `max` px.
-fn icon_cels(f: &VtFish, (cx, cy): (i32, i32), max: i32, z: f32, alpha: i32, cels: &mut Vec<Cel>) {
+/// `col` is the swim cel: 2 for a still icon (the remaster's `frame = 2`).
+fn icon_cels(
+    f: &VtFish,
+    (cx, cy): (i32, i32),
+    max: i32,
+    col: i32,
+    z: f32,
+    alpha: i32,
+    cels: &mut Vec<Cel>,
+) {
     let start = cels.len();
     let species = f.species;
     let (sheet, row, size) = match species {
@@ -1091,9 +1100,9 @@ fn icon_cels(f: &VtFish, (cx, cy): (i32, i32), max: i32, z: f32, alpha: i32, cel
     if f.variant && matches!(species, Species::Guppy | Species::Carnivore) {
         let mut r = f.clone();
         r.stage = r.stage.max(1);
-        variant_cels(&r, 2, x, y, z, false, cels);
+        variant_cels(&r, col, x, y, z, false, cels);
     } else {
-        let mut c = Cel::new(sheet, 2, row, x, y, z);
+        let mut c = Cel::new(sheet, col, row, x, y, z);
         if is_placeholder(species) {
             c = c.tint(PLACEHOLDER_TINT);
         }
@@ -1353,7 +1362,7 @@ fn store_cels(v: &VirtualScreen, tank: &VirtualTank, cels: &mut Vec<Cel>) {
                 let mut r =
                     VirtualTank::new(1).new_fish(f, 0, 0, &mut sexy_core::rand::MtRand::new(1));
                 r.stage = 1;
-                icon_cels(&r, (cx, cy), 90, 1.0, 255, cels);
+                icon_cels(&r, (cx, cy), 90, 2, 1.0, 255, cels);
             }
             OfferKind::Upgrade(u) => {
                 let (sheet, w, h) = match u {
@@ -1414,12 +1423,16 @@ fn fish_screen_cels(
         ));
         if let Some(f) = f {
             let a = if f.hidden { 102 } else { 255 };
-            icon_cels(f, (cx, cy), 72, 0.92, a, cels);
+            icon_cels(f, (cx, cy), 72, 2, 0.92, a, cels);
         }
         cels.push(Cel::new("IMAGE_PETBUTTONREFLECT", 0, 0, cx - 45, cy - 41, 0.95).additive());
     }
     if let Some(f) = tank.fish.get(v.selected) {
-        icon_cels(f, (320, 125), 56, 1.0, 255, cels);
+        // The card's preview swims: the 10-cel swim cycle, a cel every 2
+        // ticks like a fish in the tank (`Fish::cel = swim_cycle / 2`). The
+        // remaster draws a still cel 2 here; animated at the user's request.
+        let col = ((v.ticks / 2) % 10) as i32;
+        icon_cels(f, (320, 125), 56, col, 1.0, 255, cels);
     }
 }
 
