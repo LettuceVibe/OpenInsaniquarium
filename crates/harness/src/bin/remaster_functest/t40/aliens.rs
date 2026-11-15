@@ -10,7 +10,7 @@
 //! for volleys), so those tests run whole ticks.
 
 use super::{alien, bare, coins, fish, hold, new_alien, types};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_counts, ev_types, events_json};
 use insaniquarium_sim::Fish;
 use insaniquarium_sim::alien::{Alien, AlienOut, DeadAlien, FoodView};
 use insaniquarium_sim::bilaterus::{BilOut, Bilaterus};
@@ -135,6 +135,16 @@ fn killed(kind: i32) -> Board {
     b
 }
 
+/// remaster `_alien_death` alone on a fresh alien of `kind` (seed 13).
+fn killed_direct(kind: i32) -> Board {
+    let mut b = bare(13, 1, 1);
+    let i = alien(&mut b, kind, 300, 150, false);
+    hold(&mut b);
+    b.aliens[i].cel = 4;
+    b.kill_alien_only(i);
+    b
+}
+
 fn dead(b: &Board) -> Vec<Value> {
     b.dead_aliens
         .iter()
@@ -251,11 +261,12 @@ pub fn register(r: &mut Reg) {
 
     // --- contact ---
     r.partial(1083, || {
-        let mut rng = MtRand::new(1);
-        let f = Fish::new(240, 190, &mut rng);
-        let mut a = new_alien(&mut rng, 1, 200, 150, false);
-        let ate = tick(&mut a, &[&f], &mut rng).ate.is_some();
-        json!({"fish": if ate { 0 } else { 1 }, "hp": a.health})
+        let mut b = bare(1, 1, 1);
+        fish(&mut b, 240, 190, 0);
+        alien(&mut b, 1, 200, 150, false);
+        hold(&mut b);
+        b.update_alien_only(0);
+        json!({"fish": b.guppies.len(), "hp": b.aliens[0].health, "events": events_json(&b.events)})
     });
     for (n, (dx, dy)) in (1084..).zip([
         (44, 0),
@@ -375,6 +386,7 @@ pub fn register(r: &mut Reg) {
             "pets": b.fish_pets.len() + b.pets.len(),
             "pets_lost": b.pets_lost,
             "fish_left": b.guppies.len(),
+            "events": ev_types(&b.events),
         })
     });
     r.run(1115, || {
@@ -494,16 +506,20 @@ pub fn register(r: &mut Reg) {
     });
     for (n, kind) in (1132..).zip([1, 2, 3, 4, 5, 6, 7, 20]) {
         r.partial(n, move || {
-            let mut rng = MtRand::new(21);
-            let mut a = new_alien(&mut rng, kind, 300, 150, true);
+            let mut b = bare(21, 1, 1);
+            alien(&mut b, kind, 300, 150, true);
+            hold(&mut b);
             let mut snap = Vec::new();
             for i in 0..400 {
-                tick(&mut a, &[], &mut rng);
+                b.update_alien_only(0);
+                let a = &b.aliens[0];
                 if matches!(i, 49 | 149 | 399) {
                     snap.push(json!([a.x, a.y, a.vx, a.vy, a.cel, a.mode]));
                 }
             }
-            json!({"snap": snap, "heal": a.invulnerable, "div": a.divisor})
+            let a = &b.aliens[0];
+            json!({"snap": snap, "heal": a.invulnerable, "div": a.divisor,
+                "events": ev_counts(&b.events)})
         });
     }
     r.skip_range(
@@ -514,17 +530,21 @@ pub fn register(r: &mut Reg) {
     );
     for (n, kind) in (1143..).zip([1, 2, 3, 4, 7, 20]) {
         r.partial(n, move || {
-            let mut rng = MtRand::new(21);
-            let f = Fish::new(450, 250, &mut rng);
-            let mut a = new_alien(&mut rng, kind, 50, 100, true);
+            let mut b = bare(21, 1, 1);
+            fish(&mut b, 450, 250, 0);
+            alien(&mut b, kind, 50, 100, true);
+            hold(&mut b);
             let mut eaten = -1;
             for i in 0..1500 {
-                if tick(&mut a, &[&f], &mut rng).ate.is_some() {
+                b.update_alien_only(0);
+                if b.guppies.is_empty() {
                     eaten = i + 1;
                     break;
                 }
             }
-            json!({"eaten_at": eaten, "x": a.x, "y": a.y, "hp": a.health})
+            let a = &b.aliens[0];
+            json!({"eaten_at": eaten, "x": a.x, "y": a.y, "hp": a.health,
+                "events": ev_counts(&b.events)})
         });
     }
     r.skip_range(
@@ -553,12 +573,14 @@ pub fn register(r: &mut Reg) {
     });
     r.skip(1153, Skip::RemasterOnly, "wide (1120 px) tank");
     r.partial(1154, || {
-        let mut rng = MtRand::new(4);
-        let mut a = new_alien(&mut rng, 7, 300, 150, false);
+        let mut b = bare(4, 1, 1);
+        alien(&mut b, 7, 300, 150, false);
+        hold(&mut b);
         let mut flips = Vec::new();
         for i in 0..1300 {
-            let was = a.invulnerable;
-            tick(&mut a, &[], &mut rng);
+            let was = b.aliens[0].invulnerable;
+            b.update_alien_only(0);
+            let a = &b.aliens[0];
             if a.invulnerable != was {
                 flips.push(json!([
                     i + 1,
@@ -569,7 +591,7 @@ pub fn register(r: &mut Reg) {
                 ]));
             }
         }
-        json!({"flips": flips})
+        json!({"flips": flips, "events": ev_counts(&b.events)})
     });
     r.skip_range(
         1155,
@@ -583,7 +605,8 @@ pub fn register(r: &mut Reg) {
         b.aliens[i].health = 0.0;
         hold(&mut b);
         b.update_alien_only(i);
-        json!({"aliens": b.aliens.len(), "coins": coins(&b), "dead": b.dead_aliens.len()})
+        json!({"aliens": b.aliens.len(), "coins": coins(&b), "dead": b.dead_aliens.len(),
+            "events": ev_types(&b.events)})
     });
     r.skip_range(1158, 1161, Skip::RemasterOnly, "brutal difficulty");
     r.skip(1162, Skip::RemasterOnly, "tank-6 JAW (type 28)");
@@ -610,7 +633,7 @@ pub fn register(r: &mut Reg) {
             let a = &b.aliens[0];
             json!({
                 "missiles": missiles(&b), "shot": a.fire_timer, "shot_thr": a.fire_interval,
-                "iy": a.widget_y,
+                "iy": a.widget_y, "atk": a.fire_anim, "events": ev_types(&b.events),
             })
         });
     }
@@ -654,9 +677,11 @@ pub fn register(r: &mut Reg) {
                 break;
             }
         }
+        let ms: Vec<[i32; 3]> = b.missiles.iter().map(|m| [m.widget_x, m.widget_y, m.kind]).collect();
         json!({
             "windup_tick": windup, "fire_tick": fire,
-            "shot_thr": b.aliens[0].fire_interval,
+            "shot_thr": b.aliens[0].fire_interval, "atk": b.aliens[0].fire_anim,
+            "missiles": ms, "events": ev_types(&b.events),
         })
     });
     r.run(1172, || {
@@ -717,8 +742,9 @@ pub fn register(r: &mut Reg) {
     // --- death ---
     for (n, kind) in (1197..).zip([1, 2, 3, 4, 5, 6, 7, 20]) {
         r.partial(n, move || {
-            let b = killed(kind);
-            json!({"aliens_left": types(&b), "coins": coins(&b), "dead": dead(&b)})
+            let mut b = killed_direct(kind);
+            json!({"aliens_left": types(&b), "coins": coins(&b), "dead": dead(&b),
+                "events": events_json(&b.events), "rand_next": b.rng.next_u31()})
         });
     }
     r.skip_range(
@@ -730,9 +756,8 @@ pub fn register(r: &mut Reg) {
     r.partial(1208, || {
         let mut b = boss_board(13, 0, 100, 500, 350);
         let i = alien(&mut b, 3, 300, 150, false);
-        b.aliens[i].health = 1.0;
-        b.click(380, 230);
-        json!({"coins": b.coins.len(), "dead": b.dead_aliens.len()})
+        b.kill_alien_only(i);
+        json!({"coins": b.coins.len(), "dead": b.dead_aliens.len(), "events": ev_types(&b.events)})
     });
     r.partial(1209, || {
         let mut b = killed(3);
@@ -758,6 +783,7 @@ pub fn register(r: &mut Reg) {
         json!({
             "types": types(&b), "unlocked": unlocked, "coins": b.coins.len(),
             "dead": b.dead_aliens.len(), "defeated": b.boss.is_none(),
+            "events": ev_types(&b.events),
         })
     });
     r.skip_range(
@@ -768,11 +794,12 @@ pub fn register(r: &mut Reg) {
     );
     for (n, kind) in (1214..).zip([1, 5, 6]) {
         r.partial(n, move || {
-            let mut b = killed(kind);
+            let mut b = killed_direct(kind);
+            b.events.clear();
             let mut snap = Vec::new();
             let mut n = 0;
             while !b.dead_aliens.is_empty() && n < 500 {
-                b.update();
+                b.update_dead_aliens_only();
                 n += 1;
                 if let Some(d) = b.dead_aliens.first()
                     && matches!(n, 1 | 21 | 60 | 125)
@@ -780,7 +807,8 @@ pub fn register(r: &mut Reg) {
                     snap.push(json!([d.x, d.y, d.vy, d.fade, d.life]));
                 }
             }
-            json!({"ticks": n, "snap": snap})
+            json!({"ticks": n, "snap": snap, "events": ev_counts(&b.events),
+                "rand_next": b.rng.next_u31()})
         });
     }
     r.run(1217, || {
@@ -859,7 +887,8 @@ pub fn register(r: &mut Reg) {
         let i = alien(&mut b, 1, 200, 100, false);
         b.aliens[i].health = 6.0;
         b.click(280, 180);
-        json!({"killed": b.aliens.is_empty(), "aliens": b.aliens.len(), "coins": coins(&b)})
+        json!({"killed": b.aliens.is_empty(), "aliens": b.aliens.len(), "coins": coins(&b),
+            "events": ev_types(&b.events)})
     });
     r.partial(1238, || {
         let mut o = Map::new();
@@ -909,7 +938,7 @@ pub fn register(r: &mut Reg) {
         b.laser = 10;
         b.click(280, 180);
         let boss = b.boss.as_ref().unwrap();
-        json!({"hp": boss.health, "inv": boss.cooldown})
+        json!({"hp": boss.health, "inv": boss.cooldown, "events": ev_types(&b.events)})
     });
     r.skip(
         1243,
@@ -928,7 +957,7 @@ pub fn register(r: &mut Reg) {
         let i = alien(&mut b, 1, 300, 100, false);
         b.click(380, 180);
         let a = &b.aliens[i];
-        json!({"hp_lost": hp_lost(a), "inv": a.cooldown})
+        json!({"hp_lost": hp_lost(a), "inv": a.cooldown, "events": ev_types(&b.events)})
     });
     r.partial(1246, || {
         let mut b = bare(19, 1, 1);
@@ -943,7 +972,7 @@ pub fn register(r: &mut Reg) {
         let hp2 = b.aliens[1].health;
         b.click(380, 180);
         let left = b.aliens.last().map_or(0.0, |a| hp2 - a.health);
-        json!({"both": both, "after_kill": [b.aliens.len(), left]})
+        json!({"both": both, "after_kill": [b.aliens.len(), left], "events": ev_types(&b.events)})
     });
     r.partial(1247, || {
         let mut b = bare(19, 4, 2);
@@ -955,7 +984,7 @@ pub fn register(r: &mut Reg) {
         let (hp, x, y) = (h.hp, h.x as i32 + 40, h.y as i32 + 40);
         b.click(x, y);
         let now = b.bilaterus[0].head_a.as_ref().map_or(0.0, |h| h.hp);
-        json!({"hp_lost": hp - now})
+        json!({"hp_lost": hp - now, "events": ev_types(&b.events)})
     });
     r.partial(1248, || {
         let mut b = bare(19, 1, 1);
@@ -967,7 +996,7 @@ pub fn register(r: &mut Reg) {
         b.missiles.push(m);
         b.guppies[0].missile = Some(id);
         b.click(140, 140);
-        json!({"fish_free": b.guppies[0].missile.is_none()})
+        json!({"fish_free": b.guppies[0].missile.is_none(), "events": ev_types(&b.events)})
     });
     r.skip(1249, Skip::RemasterOnly, "tank-6 JAW (type 28)");
     r.skip(

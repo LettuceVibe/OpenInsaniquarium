@@ -164,9 +164,36 @@ pub struct Prey {
     pub gone: bool,
 }
 
+/// remaster: one record of the remaster's event queue a Bilaterus tick
+/// makes, in order (the board turns them into `event::Event`s).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BilEvent {
+    /// `_bil_swap` / the spawn's "rattle".
+    Rattle,
+    /// `_bil_contact` ate prey `i` ("eaten" at the fish).
+    Ate(usize),
+    /// `_bil_head_dies`: "explosion" at the head's position.
+    Explosion(f64, f64),
+}
+
+impl BilEvent {
+    /// The remaster record; `prey_at` is where the eaten prey was (`None`
+    /// for a pet, whose record `_lose_pet` makes).
+    pub fn record(self, prey_at: Option<(f64, f64)>) -> Option<crate::event::Event> {
+        use crate::event::Event;
+        match self {
+            BilEvent::Rattle => Some(Event::new("rattle")),
+            BilEvent::Explosion(x, y) => Some(Event::at("explosion", x, y)),
+            BilEvent::Ate(_) => prey_at.map(|(x, y)| Event::at("eaten", x, y)),
+        }
+    }
+}
+
 /// What a Bilaterus tick asks the board to do.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct BilOut {
+    /// remaster: the event records of this tick, in order.
+    pub events: Vec<BilEvent>,
     /// RATTLE sounds (spawn, swaps).
     pub rattles: u32,
     /// Fish eaten this tick (indices into the prey list), in order.
@@ -218,6 +245,7 @@ impl Bilaterus {
             bil.swap(out);
         } else {
             out.rattles += 1;
+            out.events.push(BilEvent::Rattle);
         }
         bil
     }
@@ -225,6 +253,7 @@ impl Bilaterus {
     /// `_bil_swap` + `_bil_head_aim` (tank4.md §4.3). No RNG.
     fn swap(&mut self, out: &mut BilOut) {
         out.rattles += 1;
+        out.events.push(BilEvent::Rattle);
         std::mem::swap(&mut self.head_a, &mut self.head_b);
         let (Some(a), Some(b)) = (&mut self.head_a, &mut self.head_b) else {
             return;
@@ -434,6 +463,7 @@ impl Bilaterus {
             if -lim < dx && dx < lim && -lim < dy && dy < lim {
                 f.gone = true;
                 out.ate.push(i);
+                out.events.push(BilEvent::Ate(i));
                 return;
             }
         }
@@ -448,11 +478,13 @@ impl Bilaterus {
             // remaster: the explosion is at the surviving (new leading) head.
             if let Some(a) = &self.head_a {
                 out.explosion = Some((a.widget_x, a.widget_y));
+                out.events.push(BilEvent::Explosion(a.x, a.y));
             }
             return;
         }
         if let Some(a) = self.head_a.take() {
             out.died = Some((a.widget_x + 25, a.widget_y + 25));
+            out.events.push(BilEvent::Explosion(a.x, a.y));
         }
     }
 

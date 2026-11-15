@@ -2,7 +2,7 @@
 //! (T0588–T0615).
 
 use super::{brd, corpse, obj, unlocked};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_types};
 use insaniquarium_sim::Board;
 use insaniquarium_sim::board::FishList;
 use insaniquarium_sim::coin::Coin;
@@ -133,7 +133,8 @@ pub fn register(r: &mut Reg) {
         b.shop.reveal(Slot::Starcatcher, false);
         b.money = 1000;
         b.purchase(Slot::Starcatcher);
-        json!({"money": b.money, "fish": penta_obs(&b.starcatchers[0]), "unlocked": unlocked(&b)})
+        json!({"money": b.money, "fish": penta_obs(&b.starcatchers[0]), "unlocked": unlocked(&b),
+               "events": ev_types(&b.events)})
     });
     r.run(555, || {
         let mut b1 = brd(7, 2, 1);
@@ -267,13 +268,15 @@ pub fn register(r: &mut Reg) {
         let mut b = brd(9, 2, 3);
         let mut s = Starcatcher::bought(&mut b.rng);
         (s.x, s.y) = (300.0, 360.0);
+        let r0 = s.hunger;
         b.starcatchers.push(s);
         let mut n = 0;
         while !b.starcatchers.is_empty() && n < 2000 {
             penta_tick(&mut b, 0);
             n += 1;
         }
-        json!({"dead": b.dead_fish.iter().map(|d| corpse(d, WIDGET)).collect::<Vec<_>>()})
+        json!({"dead": b.dead_fish.iter().map(|d| corpse(d, WIDGET)).collect::<Vec<_>>(),
+               "reserve0": r0, "ticks": n, "events": ev_types(&b.events)})
     });
     r.run(582, || {
         let mut b = brd(1, 2, 2);
@@ -328,7 +331,8 @@ pub fn register(r: &mut Reg) {
             b.shop.reveal(Slot::Guppycruncher, false);
             b.money = 800;
             b.purchase(Slot::Guppycruncher);
-            json!({"money": b.money, "fish": grub_obs(&b.guppycrunchers[0]), "unlocked": unlocked(&b)})
+            json!({"money": b.money, "fish": grub_obs(&b.guppycrunchers[0]), "unlocked": unlocked(&b),
+                   "events": ev_types(&b.events)})
         });
     }
     r.run(590, || {
@@ -409,7 +413,7 @@ pub fn register(r: &mut Reg) {
         grub_tick(&mut b, i);
         let (g, c) = (&b.guppycrunchers[i], &b.coins[0]);
         json!({"coin": [c.kind, c.widget_x - g.widget_x, c.widget_y - g.widget_y], "vy": c.vy,
-            "value": c.value(), "larva_thr": g.drop_interval})
+            "value": c.value(), "larva_thr": g.drop_interval, "events": ev_types(&b.events)})
     });
     r.partial(600, || {
         let mut b = brd(3, 3, 1);
@@ -459,7 +463,8 @@ pub fn register(r: &mut Reg) {
             guppy(&mut b, 100, 150, 2);
             b.update();
             let hint = if b.message.text.is_empty() { "" } else { b.message.text.as_str() };
-            json!({"dead": b.dead_fish.iter().map(|d| corpse(d, WIDGET)).collect::<Vec<_>>(), "hint": hint})
+            json!({"dead": b.dead_fish.iter().map(|d| corpse(d, WIDGET)).collect::<Vec<_>>(), "hint": hint,
+                   "events": ev_types(&b.events)})
         });
     }
     r.partial(615, || {

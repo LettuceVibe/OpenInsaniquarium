@@ -14,6 +14,7 @@ use sexy_core::rand::MtRand;
 use super::{Board, ClickResult, Dialog};
 use crate::alien::{Alien, AlienOut, DeadAlien, Shot, Warp};
 use crate::coin::CoinStep;
+use crate::event::{Event, alien_event};
 use crate::fish::Fish;
 use crate::pet::{NIKO, PetOut};
 use crate::shop::Slot;
@@ -131,6 +132,8 @@ impl Board {
         {
             self.paused = true;
             self.dialog = Some(Dialog::GameOver);
+            // remaster: the board is over ("over" queued).
+            self.log(crate::event::Event::new("over"));
         }
         self.message.update();
         self.tick += 1;
@@ -161,6 +164,7 @@ impl Board {
                 }
                 self.music = Some(Music::Alien);
                 // remaster: its own "warning" sound; the original's AWOOGA.
+                self.log(Event::new("warning"));
                 self.play(0x106, Sound::Awooga);
                 self.wave_a = (
                     self.rng.next_range(450) as i32 + 20,
@@ -181,6 +185,7 @@ impl Board {
                     boss.health = f64::from(5000 - relief * 2500 / 20);
                     boss.max_health = boss.health;
                 }
+                self.log(alien_event(BOSS, f64::from(x), f64::from(y)));
                 self.warps.push(Warp::for_alien(&boss));
                 self.boss = Some(boss);
                 self.boss_summon = 0;
@@ -254,9 +259,11 @@ impl Board {
         for &(kind, x) in spawns {
             if kind == 8 {
                 self.spawn_bilaterus(x, y);
+                self.log(alien_event(8, f64::from(x), f64::from(y)));
                 continue;
             }
             let a = self.new_alien(x, y, kind); // C06
+            self.log(alien_event(kind, f64::from(x), f64::from(y)));
             self.warps.push(Warp::for_alien(&a));
             self.aliens.push(a);
             let arrival = match kind {
@@ -284,6 +291,8 @@ impl Board {
         // Stanley's balls (kind 2) aimed at the aliens go with them.
         self.missiles.retain(|m| m.kind != 2);
         self.death_debris(boss.widget_x, boss.widget_y, false);
+        // remaster: `_alien_death_effects` queues the explosion.
+        self.log(Event::at("explosion", boss.x, boss.y));
         self.play(0x11d, Sound::Explode);
         self.play(0x11e, Sound::Explosion1);
         // remaster: a 150-px explosion at his centre (a cosmetic boom).
@@ -340,6 +349,9 @@ impl Board {
             let mut out = AlienOut::default();
             self.aliens[i].remaster = self.rules.remaster;
             self.aliens[i].update_with_food(&prey, &[], None, &[], &mut self.rng, &mut out);
+            if let Some((x, y)) = out.toggled {
+                self.log(alien_event(7, x, y));
+            }
             if out.became_normal {
                 self.message.timer = 0;
                 self.play(0x135, Sound::Roar3);
@@ -399,7 +411,8 @@ impl Board {
                 if self.boss.is_none() {
                     self.aliens[a].health -= damage;
                 }
-                self.pet_punch(10);
+                let at = (self.aliens[a].x, self.aliens[a].y);
+                self.pet_punch(10, at);
             }
         } else {
             self.pets[i].update(false, &[], &[], &[], &mut self.rng, &mut out);
@@ -420,8 +433,8 @@ impl Board {
             let c = &mut self.coins[i];
             if !c.collected {
                 c.collect();
-                let kind = c.kind;
-                self.play_collect_sound(kind);
+                let (kind, cx, cy) = (c.kind, c.x, c.y);
+                self.collect_coin_sound(kind, cx, cy);
             }
             return ClickResult::CoinCollected;
         }
@@ -511,12 +524,12 @@ impl Board {
     /// counted lost, with the eat sound and gore. With `drop_missile`, a
     /// missile homing on it explodes (a missile hit removes its own).
     pub(super) fn lose_pet(&mut self, l: u8, j: usize, drop_missile: bool) {
-        let (id, wx, wy) = if l == 4 {
+        let (id, wx, wy, x, y) = if l == 4 {
             let f = self.fish_pets.remove(j);
-            (Self::fish_pet_id(&f), f.widget_x, f.widget_y)
+            (Self::fish_pet_id(&f), f.widget_x, f.widget_y, f.x, f.y)
         } else {
             let p = self.pets.remove(j);
-            (p.id, p.widget_x, p.widget_y)
+            (p.id, p.widget_x, p.widget_y, p.x, p.y)
         };
         if !self.pets_lost.contains(&id) {
             self.pets_lost.push(id);
@@ -535,6 +548,8 @@ impl Board {
                 }
             }
         }
+        // remaster: `_lose_pet` queues "eaten" at the pet.
+        self.log(crate::event::Event::at("eaten", x, y));
         self.eat_gore(wx, wy);
     }
 }

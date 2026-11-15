@@ -9,7 +9,7 @@
 //! are applied by the board).
 
 use super::{brd, obj};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_types};
 use insaniquarium_sim::Board;
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::board::Input;
@@ -456,7 +456,7 @@ pub fn register(r: &mut Reg) {
     r.partial(787, || {
         let mut b = presto_board(1, 1, 1, 200, 200);
         b.presto_change(PRESTO);
-        json!({"pets": b.pets.len() + b.fish_pets.len()})
+        json!({"pets": b.pets.len() + b.fish_pets.len(), "events": ev_types(&b.events)})
     });
     r.run(788, || recharge_run(2));
     r.run(789, || recharge_run(0));
@@ -466,9 +466,10 @@ pub fn register(r: &mut Reg) {
         for _ in 0..400 {
             b.update();
         }
+        b.events.clear();
         b.presto_change(6);
         let cd = presto_recharge(&mut b).map(|c| *c);
-        json!({"morph_cd": cd, "still_same": presto_id(&b) == Some(2)})
+        json!({"morph_cd": cd, "still_same": presto_id(&b) == Some(2), "events": ev_types(&b.events)})
     });
     r.run(791, || {
         let mut b = presto_board(1, 1, 1, 200, 200);

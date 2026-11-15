@@ -881,7 +881,20 @@ fn step(
         mermaid.update();
     }
     step_screen(&mut sim, &mut exit, &auto_pets);
+    drain_events(&mut sim);
     save_virtual(&mut sim);
+}
+
+/// remaster: the remaster's view drains its board's event queue every
+/// frame (docs/remaster-port/remaster-rules.md#board-events). We play
+/// sounds from `sounds`, so the queue is only emptied here.
+fn drain_events(sim: &mut Sim) {
+    match &mut sim.game.screen {
+        Screen::Tank(b) => b.events.clear(),
+        Screen::BonusRound(r) => r.round.events.clear(),
+        Screen::Virtual(v) => v.board.events.clear(),
+        _ => {}
+    }
 }
 
 fn step_screen(sim: &mut Sim, exit: &mut MessageWriter<AppExit>, auto_pets: &AutoPets) {

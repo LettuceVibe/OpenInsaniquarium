@@ -9,7 +9,7 @@
 //! the update's own hunger tick, the comment says how it is set.
 
 use super::{Prey, Tick, brd, corpse, fish_tick, obj, place_fish, unlocked};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_types, events_json};
 use insaniquarium_sim::Board;
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::board::ClickResult;
@@ -61,7 +61,7 @@ fn fish_obs(f: &Fish) -> Value {
         "iy": f.widget_y, "w": size, "h": size, "vx": f.vx, "vy": f.vy, "div": f.divisor,
         "reserve": f.hunger, "state": f.mode, "thresh": f.growth_needed, "imp_v": f.vy_damp_timer,
         "ymin": f.ceil_y, "ymax": f.floor_y, "xmin": f.min_x, "xmax": f.max_x, "face": f.facing,
-        "progress": f.growth});
+        "progress": f.growth, "flag228": f.announces});
     let key = if f.is_breeder() {
         "birth_thr"
     } else {
@@ -293,7 +293,9 @@ pub fn register(r: &mut Reg) {
         let mut b = brd(4, 3, 2);
         let mut f = mk(&mut b, K::Gekko, 100.0, 150.0, 450);
         add_prey(&mut b, K::Gekko, 350, 300);
-        run_until_eaten(&mut b, &mut f, K::Gekko, |b| beetles(b) == 0)
+        let mut o = run_until_eaten(&mut b, &mut f, K::Gekko, |b| beetles(b) == 0);
+        o["events"] = ev_types(&b.events);
+        o
     });
 
     // ---- Breeder
@@ -319,7 +321,7 @@ pub fn register(r: &mut Reg) {
         b.shop.reveal(Slot::Breeder, false);
         b.money = 200;
         b.purchase(Slot::Breeder);
-        json!({"fish": b.breeders.first().map(fish_obs)})
+        json!({"fish": b.breeders.first().map(fish_obs), "events": ev_types(&b.events)})
     });
     // Our pellet levels 2 and up feed the same (quality 3 = a level-3 pellet).
     for (n, level) in [(628, 0), (629, 1), (630, 2), (631, 3)] {
@@ -329,7 +331,7 @@ pub fn register(r: &mut Reg) {
             f.growth_needed = 99;
             food(&mut b, 220, 220, level);
             tick(&mut b, &mut f, K::Breeder);
-            json!({"reserve": f.hunger, "progress": f.growth, "eat": f.eat_timer})
+            json!({"reserve": f.hunger, "progress": f.growth, "eat": f.eat_timer, "events": ev_types(&b.events)})
         });
     }
     r.run(632, || {
@@ -363,6 +365,7 @@ pub fn register(r: &mut Reg) {
         f.growth = 500;
         food(&mut b, 220, 220, 0);
         tick(&mut b, &mut f, K::Breeder);
+        // No "events": ours grows only through a meal, which queues "eat".
         json!({"stage": f.stage})
     });
     r.run(634, || {
@@ -380,7 +383,7 @@ pub fn register(r: &mut Reg) {
             f.coin_timer = f.coin_interval - 1;
             tick(&mut b, &mut f, K::Breeder);
             let baby = b.guppies.last().map(|g| json!([g.widget_x, g.widget_y]));
-            json!({"baby": baby})
+            json!({"baby": baby, "events": ev_types(&b.events)})
         });
     }
     r.run(637, || {
@@ -422,7 +425,8 @@ pub fn register(r: &mut Reg) {
             let mut f = mk(&mut b, K::Breeder, 200.0, 200.0, 1);
             f.stage = stage;
             let t = tick(&mut b, &mut f, K::Breeder);
-            json!({"dead": corpses(&t, f.size())})
+            let kind = events_json(&b.events).first().map(|e| e["kind"].clone());
+            json!({"dead": corpses(&t, f.size()), "events": ev_types(&b.events), "event_kind": kind})
         });
     }
 
@@ -432,7 +436,7 @@ pub fn register(r: &mut Reg) {
         b.shop.reveal(Slot::Ultravore, false);
         b.money = 10000;
         b.purchase(Slot::Ultravore);
-        json!({"fish": b.ultravores.first().map(fish_obs), "unlocked": unlocked(&b)})
+        json!({"fish": b.ultravores.first().map(fish_obs), "unlocked": unlocked(&b), "events": ev_types(&b.events)})
     });
     r.run(643, || {
         let mut b = brd(7, 4, 1);
@@ -513,7 +517,8 @@ pub fn register(r: &mut Reg) {
             b.shop.reveal(Slot::Carnivore, false);
             b.money = 1500;
             b.purchase(Slot::Carnivore);
-            json!({"fish": b.carnivores.first().map(fish_obs), "unlocked": unlocked(&b)})
+            json!({"fish": b.carnivores.first().map(fish_obs), "unlocked": unlocked(&b),
+                   "events": ev_types(&b.events)})
         });
     }
     r.run(654, || {
@@ -567,7 +572,7 @@ pub fn register(r: &mut Reg) {
             let mut f = mk(&mut b, K::Oscar, 300.0, 200.0, res);
             guppy(&mut b, 300, 205, 0);
             tick(&mut b, &mut f, K::Oscar);
-            json!({"reserve": f.hunger})
+            json!({"reserve": f.hunger, "events": ev_types(&b.events)})
         });
     }
     // Eat timer left out as in T0619.
@@ -610,7 +615,9 @@ pub fn register(r: &mut Reg) {
         let mut b = brd(4, 1, 3);
         let mut f = mk(&mut b, K::Oscar, 60.0, 120.0, 450);
         guppy(&mut b, 400, 300, 0);
-        run_until_eaten(&mut b, &mut f, K::Oscar, |b| b.guppies.is_empty())
+        let mut o = run_until_eaten(&mut b, &mut f, K::Oscar, |b| b.guppies.is_empty());
+        o["events"] = ev_types(&b.events);
+        o
     });
     // `Board::add_carnivore` is BuyCarnivore's spawn (the remaster's
     // `spawn_bought_oscar`); the fish is then updated on its own.
@@ -668,7 +675,8 @@ pub fn register(r: &mut Reg) {
             for _ in 0..2 {
                 dead.dead.extend(tick(&mut b, &mut f, k).dead);
             }
-            json!({"dead": corpses(&dead, f.size())})
+            let kind = events_json(&b.events).first().map(|e| e["kind"].clone());
+            json!({"dead": corpses(&dead, f.size()), "events": ev_types(&b.events), "kind": kind})
         });
         r.run(base + 3, move || {
             let mut b = brd(1, 4, 2);

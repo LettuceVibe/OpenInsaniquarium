@@ -221,6 +221,7 @@ impl Board {
                 sample_last: &mut self.sample_last,
                 sample_stamps: &mut self.sample_stamps,
                 sounds: &mut self.sounds,
+                events: &mut self.events,
                 stage_ups: &mut stage_ups,
                 message: &mut self.message,
                 hints: &mut self.hints,
@@ -502,6 +503,11 @@ impl Board {
     /// death). False when it died.
     pub fn update_alien_only(&mut self, i: usize) -> bool {
         self.update_alien_at(i)
+    }
+
+    /// The dead aliens' update alone (the remaster's dead-alien step).
+    pub fn update_dead_aliens_only(&mut self) {
+        self.update_dead_aliens();
     }
 
     /// Alien `i`'s death alone (drop, effects, remains), as the

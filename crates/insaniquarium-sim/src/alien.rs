@@ -80,6 +80,9 @@ pub struct AlienOut {
     pub died: bool,
     /// Kind 7 just transitioned from invulnerable to normal.
     pub became_normal: bool,
+    /// remaster: kind 7 flipped state at this position (its "alien"
+    /// record).
+    pub toggled: Option<(f64, f64)>,
 }
 
 /// What Gus sees of a pellet (`board+0xac`, alien-kind4.md#31).
@@ -257,6 +260,7 @@ impl Alien {
                 }
                 self.state_timer = rng.next_range(100) as i32;
                 self.fire_anim = 10;
+                out.toggled = Some((self.x, self.y));
                 if was_inv && !self.invulnerable {
                     out.became_normal = true;
                 }

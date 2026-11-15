@@ -113,6 +113,7 @@ pub fn fish_tick(b: &mut Board, f: &mut Fish, prey: Prey) -> Tick {
             sample_last: &mut b.sample_last,
             sample_stamps: &mut b.sample_stamps,
             sounds: &mut b.sounds,
+            events: &mut b.events,
             stage_ups: &mut stage_ups,
             message: &mut b.message,
             hints: &mut b.hints,

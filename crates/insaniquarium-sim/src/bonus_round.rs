@@ -4,6 +4,7 @@
 //! §1), **not** replay-tested against the original.
 
 use crate::board::Rules;
+use crate::event::{Event, Val};
 use crate::sound::{Played, Sound};
 use sexy_core::rand::MtRand;
 
@@ -59,6 +60,9 @@ pub struct BonusRound {
     /// The last tick that spawned shells.
     pub last_spawn: u32,
     pub sounds: Vec<Played>,
+    /// remaster: the board's event queue (event.rs), filled only under
+    /// `rules.remaster` and never cleared here.
+    pub events: Vec<Event>,
     /// The game's rules (`Game::rules`).
     pub rules: Rules,
     /// remaster: C04, the tick each collect sound last played (the
@@ -81,6 +85,7 @@ impl BonusRound {
             won_ticks: 0,
             last_spawn: 0,
             sounds: Vec::new(),
+            events: Vec::new(),
             rules: Rules::default(),
             sound_last: [None; 4],
             extra: 0,
@@ -142,13 +147,21 @@ impl BonusRound {
             };
             let tick = self.tick;
             let last = &mut self.sound_last[slot];
+            let mut snd = "";
             if last.is_none_or(|t| tick - t >= 3) {
                 *last = Some(tick);
                 if slot == 0 {
                     self.rng.next_u31();
                 }
                 self.sounds.push(Played { sound, volume: 1.0 });
+                snd = ["points", "diamond", "pearl", "bonuscollect"][slot];
             }
+            // remaster: `collect_coin` queues "coin".
+            let c = &self.coins[i];
+            let e = Event::at("coin", c.x, c.y)
+                .with("kind", Val::I(i64::from(kind)))
+                .with("snd", Val::S(snd));
+            self.events.push(e);
             return;
         }
         let sound = match kind {
@@ -214,6 +227,11 @@ impl BonusRound {
         }
         if expired && self.coins.is_empty() {
             self.won = true;
+            // remaster: `_update_bonus` queues "bonus_done".
+            if self.rules.remaster {
+                let e = Event::new("bonus_done").with("shells", Val::I(i64::from(self.shells)));
+                self.events.push(e);
+            }
         }
     }
 

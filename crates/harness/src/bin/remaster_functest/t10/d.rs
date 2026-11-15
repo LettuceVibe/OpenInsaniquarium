@@ -1,7 +1,7 @@
 //! t_10d_coins_input: coins, money, mouse input, bonus round, board update.
 
 use super::*;
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_counts, ev_types, events_json};
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::board::{ClickResult, Dialog, Input};
 use insaniquarium_sim::bonus_round::{BonusRound, shells_for};
@@ -70,10 +70,14 @@ fn bonus(tank: i32, collect: bool) -> Value {
             }
         }
     }
+    let events = events_json(&b.events);
     if collect {
-        json!({"end_tick": n, "shells": b.shells, "spawned_by_kind": by_kind})
+        // The remaster test drops the "coin" records of its own collecting.
+        let events: Vec<Value> = events.into_iter().filter(|e| e["type"] != "coin").collect();
+        json!({"end_tick": n, "shells": b.shells, "spawned_by_kind": by_kind, "events": events})
     } else {
-        json!({"end_tick": n, "first_shell_tick": first, "last_shell_tick": last, "shells_spawned": spawned})
+        json!({"end_tick": n, "first_shell_tick": first, "last_shell_tick": last, "shells_spawned": spawned,
+               "events": events})
     }
 }
 
@@ -83,6 +87,7 @@ fn bonus(tank: i32, collect: bool) -> Value {
 fn script(tank: i32, stage: i32) -> Value {
     let mut b = level(100 + tank as u64 * 10 + stage as u64, tank, stage);
     b.wave_countdown = 500;
+    let mut ev = Vec::new();
     for i in 0..900 {
         if b.dialog.is_some() && !is_over(&b) {
             b.apply_inputs(&[Input::DismissDialog]);
@@ -116,8 +121,10 @@ fn script(tank: i32, stage: i32) -> Value {
             b.click(x, y);
             b.stamp_new();
         }
+        ev.append(&mut b.take_events());
     }
-    json!({"won": b.level_complete, "over": is_over(&b), "wave_count": b.waves})
+    ev.append(&mut b.take_events());
+    json!({"won": b.level_complete, "over": is_over(&b), "wave_count": b.waves, "events": ev_counts(&ev)})
 }
 
 pub fn register(r: &mut Reg) {
@@ -283,7 +290,7 @@ pub fn register(r: &mut Reg) {
         let mut b = quiet(1, 1, 2);
         b.click(300, 200);
         let f = &b.foods[0];
-        json!({"money": b.money, "pellet": [f.widget_x, f.widget_y, f.level, f.delay]})
+        json!({"money": b.money, "pellet": [f.widget_x, f.widget_y, f.level, f.delay], "events": ev_types(&b.events)})
     });
     r.run(497, || {
         let mut b = quiet(1, 1, 2);
@@ -318,7 +325,7 @@ pub fn register(r: &mut Reg) {
         assert!(!b.coins[0].collected && b.coins[1].collected && b.foods.is_empty());
         b.click(130, 220);
         assert!(b.coins[0].collected);
-        json!({"money": b.money})
+        json!({"money": b.money, "events": ev_types(&b.events)})
     });
     r.partial(502, || {
         let mut o = Map::new();
@@ -369,7 +376,7 @@ pub fn register(r: &mut Reg) {
         b.click(380, 230);
         b.click(50, 300);
         assert!(b.foods.is_empty());
-        json!({"boss_damage": hp0 - b.boss.as_ref().unwrap().health})
+        json!({"boss_damage": hp0 - b.boss.as_ref().unwrap().health, "events": ev_types(&b.events)})
     });
     r.skip(507, Skip::NoEquivalent, "click outcome events; Bilaterus-only waves fire the laser via Board::aliens_in (tank4.md §4.5), covered by the tank-4 tests (t_20c)");
     r.partial(508, || {
@@ -409,7 +416,7 @@ pub fn register(r: &mut Reg) {
         let mut b = level(5, 2, 1);
         b.guppies.clear();
         b.update();
-        json!({"over": b.dialog == Some(Dialog::GameOver)})
+        json!({"over": b.dialog == Some(Dialog::GameOver), "events": events_json(&b.events)})
     });
     r.skip_range(536, 537, Skip::NotInPort, "Time Trial / Challenge modes");
     r.skip(
@@ -425,7 +432,8 @@ pub fn register(r: &mut Reg) {
         let boss = Alien::new(300, 150, 21, &mut b.rng);
         b.boss = Some(boss);
         b.update();
-        json!({"without_boss": no_boss, "with_boss_no_pets": b.dialog == Some(Dialog::GameOver)})
+        json!({"without_boss": no_boss, "with_boss_no_pets": b.dialog == Some(Dialog::GameOver),
+               "events": ev_types(&b.events)})
     });
     r.skip(540, Skip::RemasterOnly, "tank 6");
     for (i, (t, s)) in [
@@ -448,13 +456,15 @@ pub fn register(r: &mut Reg) {
     r.skip_range(550, 551, Skip::RemasterOnly, "tank 6");
     r.partial(552, || {
         let mut b = level(55, 5, 1);
+        let mut ev = Vec::new();
         for _ in 0..500 {
             b.update();
+            ev.append(&mut b.take_events());
             if is_over(&b) || b.level_complete {
                 break;
             }
         }
-        json!({"over": is_over(&b), "weapon": b.laser})
+        json!({"over": is_over(&b), "weapon": b.laser, "events": ev_counts(&ev)})
     });
     r.partial(553, || {
         let mut b = level(9, 1, 1);
@@ -467,6 +477,6 @@ pub fn register(r: &mut Reg) {
                 hints.push(json!([n, last]));
             }
         }
-        json!({"game_over_tick": n, "hints": hints})
+        json!({"game_over_tick": n, "hints": hints, "events": ev_types(&b.events)})
     });
 }

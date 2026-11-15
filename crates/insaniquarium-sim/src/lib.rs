@@ -9,6 +9,7 @@ pub mod bonus_round;
 pub mod coin;
 pub mod difficulty;
 pub mod ending;
+pub mod event;
 pub mod fish;
 pub mod food;
 pub mod game;

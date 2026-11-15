@@ -9,7 +9,7 @@
 //! `bounced`, frame → `cel`, rot → `spin`, div → `divisor`, mkind → `kind`.
 
 use super::{alien, bare, fish, hold, level, types};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_tuples, ev_types};
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::bilaterus::{BilOut, Bilaterus};
 use insaniquarium_sim::board::Board;
@@ -306,7 +306,7 @@ pub fn register(r: &mut Reg) {
             b.wave_countdown = 1;
             (b.wave_a, b.wave_b) = ((100, 150), (300, 200));
             b.update();
-            json!({"aliens": alien_list(&b), "weapon": b.laser, "selector_after": b.wave_kind})
+            json!({"aliens": alien_list(&b), "weapon": b.laser, "selector_after": b.wave_kind, "events": ev_tuples(&b.events)})
         });
     }
     r.partial(1278, || {
@@ -316,7 +316,7 @@ pub fn register(r: &mut Reg) {
         b.wave_countdown = 1;
         (b.wave_a, b.wave_b) = ((100, 150), (300, 200));
         b.update();
-        json!({"aliens": alien_list(&b), "weapon": b.laser, "selector_after": b.wave_kind})
+        json!({"aliens": alien_list(&b), "weapon": b.laser, "selector_after": b.wave_kind, "events": ev_tuples(&b.events)})
     });
     r.skip_range(
         1279,
@@ -543,7 +543,7 @@ pub fn register(r: &mut Reg) {
         b.missiles[0].launch = 15;
         b.update_missiles_only();
         let alive = b.guppies.iter().filter(|f| !f.dead).count();
-        json!({"fish": alive, "missiles": b.missiles.len()})
+        json!({"fish": alive, "missiles": b.missiles.len(), "events": ev_types(&b.events)})
     });
     // The blast box: our hit test on the missile's own target.
     for (n, c) in (1360..).zip([69, 70, 11, 10]) {
@@ -597,7 +597,8 @@ pub fn register(r: &mut Reg) {
         b.missiles.push(m);
         b.pet_targets.push((id, 2));
         b.update();
-        json!({"pets": b.fish_pets.len() + b.pets.len(), "pets_lost": b.pets_lost})
+        json!({"pets": b.fish_pets.len() + b.pets.len(), "pets_lost": b.pets_lost,
+            "events": ev_types(&b.events)})
     });
     r.skip(
         1371,
@@ -642,7 +643,7 @@ pub fn register(r: &mut Reg) {
             }
             b.update_missiles_only();
         }
-        json!({"aliens": b.aliens.len(), "coins": super::coins(&b)})
+        json!({"aliens": b.aliens.len(), "coins": super::coins(&b), "events": ev_types(&b.events)})
     });
     r.run(1376, || {
         let mut o = Map::new();
@@ -672,7 +673,7 @@ pub fn register(r: &mut Reg) {
             b.update_missiles_only();
             n += 1;
         }
-        json!({"fish_dies_at": gone_at, "missile_gone_at": n})
+        json!({"fish_dies_at": gone_at, "missile_gone_at": n, "events": ev_types(&b.events)})
     });
 
     // --- pet missile (Stanley's ball, kind 2) against a still alien ---
@@ -722,7 +723,8 @@ pub fn register(r: &mut Reg) {
         b.missiles.push(m);
         b.update_missiles_only();
         b.update_missiles_only();
-        json!({"aliens": b.aliens.len(), "coins": super::coins(&b), "missiles": b.missiles.len()})
+        json!({"aliens": b.aliens.len(), "coins": super::coins(&b), "missiles": b.missiles.len(),
+            "events": ev_types(&b.events)})
     });
     r.partial(1381, || {
         let mut b = bare(6, 1, 1);
@@ -730,7 +732,7 @@ pub fn register(r: &mut Reg) {
         let m = Missile::new_ball(60, 320, 0, &mut b.rng).remastered();
         b.missiles.push(m);
         b.update_missiles_only();
-        json!({"missiles": b.missiles.len()})
+        json!({"missiles": b.missiles.len(), "events": ev_types(&b.events)})
     });
     r.skip(
         1382,

@@ -123,11 +123,69 @@ under any rules, so the Rust tests can ask the same question: `static`
 | `update_alien_only(i)` | one alien's update with its effects |
 | `alien_shoot_only(i)` | an alien's shot counter and volley, without moving it or stepping the missiles (`Alien::fire_step`) |
 | `kill_alien_only(i)` | an alien's death: drop, effects, remains |
+| `update_dead_aliens_only()` | the dead aliens' update only |
+| `complete_level()` | the level's end: money settled, `level_complete`, paused, "won" |
+| `bilaterus_hit(k, x, y)` | a laser click on Bilaterus `k`'s head (with its "hit" record) |
 | `update_dead_fish_only()` | the dead-fish fade only |
 | `boss_counters_only()` | the final-battle boss counters only |
 | `stamp_new()`, `fish_order()`, `find_fish(seq)`, `no_fish()` | the insertion order helpers |
 
-## 5. Open questions
+## 5. Board events
+
+The remaster's board keeps `board["events"]`: a list of plain records (`type` plus fields) that
+its view drains every frame to play sounds and effects. The sim never reads or clears it. Ours
+is `Board::events` (also on `BonusRound`), a `Vec<event::Event>` filled only under
+`rules.remaster` (`Board::log`); the Deluxe path never pushes to it. Each record is logged at
+the point where the remaster appends it, with the same `type`, field names and order (floats
+for `x`/`y`). `take_events()` empties it; the app clears it after every step
+(`drain_events`). The functest turns it into the remaster's JSON (`reg::events_json`, and
+`ev_types`, `ev_counts`, `ev_tuples` for the tests' other views). `static`
+
+### 5.1 Records and where they are logged
+
+Read from NT (`native_tank.gd`); each row's point is the matching remaster line. `static`
+
+| type | fields | logged |
+|---|---|---|
+| `starved` | x, y, kind (creature name from the corpse class) | a fish dies (`Fish::die`, missile/bomb kills, starcatcher and guppycruncher deaths) |
+| `revive` | x, y | a corpse revived |
+| `eat` | food: true, x, y / x, y | a fish eats a pellet; breeders, beetlemunchers, carnivores, starcatchers eat |
+| `grew` | x, y, stage | a growth stage-up (meal, potion, breeder) |
+| `eaten` | x, y | a fish eaten by a carnivore, Bilaterus or alien (at the victim); a pet lost on tank 5 |
+| `birth`, `larva` | x, y | a breeder's birth; a guppycruncher's bug coin |
+| `drop` | x, y | a pellet dropped (`add_food`) |
+| `coin` | x, y, kind, snd | a coin collected (click, pet pickup, pearl); `snd` names the sample played, `""` when throttled |
+| `buy` | action | a shop purchase, then `snd_grow` (creatures) and `splashbig` (a carnivore) |
+| `won`, `over` | — | the level's end; no fish left (tank 5: no pets with the boss in) |
+| `bonus_done` | shells | the bonus round won |
+| `laser`, `hit`, `zap` | x, y (zap: zz, rico) | a laser click: `laser` per alien/boss hit, `hit` for a missile or Bilaterus head; with no `laser` the click's `zap` record. zz/rico are our one zap draw pair |
+| `explode` | x, y, kind | a missile explodes |
+| `explosion`, `snd_explosion4` | x, y | an alien's death after its debris draws (mini: `snd_explosion4`); the boss's death; a missile hitting its target |
+| `snd_explode` | — | every dead alien, each 5th tick above 50 |
+| `gus_eat` | x, y | Gus eats a pellet, after a star potion's draws |
+| `alien` | kind, x, y | a wave alien, a boss summon, Cyrax's arrival (21), a psychosquid flipping state (7) |
+| `warning`, `sonar` | — | the wave warning (countdown 275); Blip's ping (225) |
+| `missile`, `unleash`, `snd_grow` | x, y | a Destructor missile, an Ulysses ball, Stanley's ball made |
+| `hit` | x, y | Stanley's ball hitting its alien (at the ball's centre) |
+| `itchy` | x, y, snd | a pet punch (Rufus, Itchy, Gash; at the alien or head punched); `snd`: PUNCH played |
+| `rattle` | — | a Bilaterus made or swapping heads |
+| `recharging`, `presto` | x, y | Presto still recharging; Presto changed (at the new pet) |
+
+### 5.2 Not logged
+
+Tank 6 (`t6_*`) and the time trial (`tt_done`) have no counterpart, so their records are not
+logged. These are not logged yet: Walter's `punch`/`glove_hit`, Niko's `niko_open`/`close`,
+Amp's `amp_boom`/`eel2`/`eel3`, Meryl's `sing`, the Virtual Tank's records and `button`. A test
+that checks one of them still fails. `static`
+
+### 5.3 Known deviations
+
+- `zap`'s zz/rico come from our click's own two zap draws, so they match only where those
+  draws do.
+- The game-over check runs at the end of our full update; remaster tests that call one helper
+  (`_bil_contact`, `_alien_contact`) see no `over` record.
+
+## 6. Open questions
 
 - How the remaster's ghost update behaves for fish eaten by the Bilaterus or by missiles
   outside the fish pass (not covered by tests). `guess`

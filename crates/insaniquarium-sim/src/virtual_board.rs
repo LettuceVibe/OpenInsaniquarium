@@ -90,6 +90,7 @@ impl Board {
                     sample_last: &mut self.sample_last,
                     sample_stamps: &mut self.sample_stamps,
                     sounds: &mut self.sounds,
+                    events: &mut self.events,
                     stage_ups: &mut stage_ups,
                     message: &mut self.message,
                     hints: &mut self.hints,

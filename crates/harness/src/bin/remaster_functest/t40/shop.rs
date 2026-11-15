@@ -9,7 +9,7 @@
 //! with plenty of money.
 
 use super::{alien, bare, fish, level};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_types, events_json};
 use insaniquarium_sim::Coin;
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::board::{Board, ClickResult, Dialog, Input};
@@ -132,6 +132,7 @@ fn buy_obs(b: &mut Board, s: usize) -> Value {
     let unl0 = unlocked(b);
     let money0 = b.money;
     let p = price(b, s);
+    b.events.clear();
     let ok = matches!(b.purchase(ALL[s]), ClickResult::Bought(_));
     let mut changed = Map::new();
     for ((k, v0), (_, v)) in before.iter().zip(scalars(b)) {
@@ -150,6 +151,7 @@ fn buy_obs(b: &mut Board, s: usize) -> Value {
     json!({
         "ok": ok, "price": p, "paid": money0 - b.money, "changed": changed,
         "spawned": spawned, "newly_unlocked": newly, "hint": hint(b),
+        "events": events_json(&b.events),
     })
 }
 
@@ -289,6 +291,7 @@ pub fn register(r: &mut Reg) {
                 let mut b = level(31, tank, stage);
                 unlock_all(&mut b);
                 b.money = 500_000;
+                b.events.clear();
                 // Remaster actions 12-15 have no item here at all.
                 let refused: Vec<usize> = (0..16)
                     .filter(|a| !items.contains(a))
@@ -296,7 +299,7 @@ pub fn register(r: &mut Reg) {
                         a >= SLOTS || !matches!(b.purchase(ALL[a]), ClickResult::Bought(_))
                     })
                     .collect();
-                json!({"refused": refused})
+                json!({"refused": refused, "events": b.events.len()})
             });
             n += 1;
         }
@@ -523,10 +526,11 @@ pub fn register(r: &mut Reg) {
         (boss.warp, boss.cooldown, boss.health) = (0, 0, 1.0);
         b.boss = Some(boss);
         b.click(280, 230);
+        b.events.clear();
         let p = price(&b, e);
         let ok = matches!(b.purchase(Slot::EggPiece), ClickResult::Bought(_));
         json!({"locked": locked, "price": p, "ok": ok, "egg_pieces": b.egg_count,
-               "won": b.level_complete, "money": b.money})
+               "won": b.level_complete, "money": b.money, "events": ev_types(&b.events)})
     });
     // Winning = buying the last egg piece (here free), which banks the coins in
     // flight (Board::purchase).
@@ -541,15 +545,14 @@ pub fn register(r: &mut Reg) {
                 }
                 b.coins.push(c);
             }
-            b.egg_count = 3;
-            b.shop.price[Slot::EggPiece as usize] = 0;
-            b.shop.reveal(Slot::EggPiece, false);
-            b.purchase(Slot::EggPiece);
+            // remaster `_complete_level`.
+            b.complete_level();
             b
         };
         let b = win(1000, &[(DIAMOND, true), (1, true), (6, false)]);
         let b2 = win(9_999_995, &[(DIAMOND, true)]);
-        json!({"money": b.money, "won": b.level_complete, "capped": b2.money})
+        json!({"money": b.money, "won": b.level_complete, "capped": b2.money,
+               "events": ev_types(&b.events)})
     });
     r.partial(1659, || {
         let mut b = level(31, 1, 1);
@@ -575,7 +578,7 @@ pub fn register(r: &mut Reg) {
         alien(&mut b, 1, 200, 150, false);
         b.update();
         b.update();
-        json!({"over": over(&b), "tick": b.tick})
+        json!({"over": over(&b), "tick": b.tick, "events": ev_types(&b.events)})
     });
     r.partial(1662, || {
         let mut b = bare(3, 2, 4);
@@ -585,12 +588,13 @@ pub fn register(r: &mut Reg) {
         let m = Missile::new_missile(290, 240, id, &mut b.global_rng);
         b.missiles.push(m);
         b.guppies[0].missile = Some(id);
+        b.events.clear();
         let mut n = 0;
         while !over(&b) && n < 50 {
             b.update();
             n += 1;
         }
-        json!({"ticks": n, "over": over(&b)})
+        json!({"ticks": n, "over": over(&b), "events": ev_types(&b.events)})
     });
     r.partial(1663, || {
         let mut b = bare(3, 1, 1);
@@ -606,7 +610,7 @@ pub fn register(r: &mut Reg) {
         let before = over(&b);
         b.boss = Some(Alien::new(200, 150, 21, &mut b.rng));
         b.update();
-        json!({"no_boss_yet": before, "boss_no_pets": over(&b)})
+        json!({"no_boss_yet": before, "boss_no_pets": over(&b), "events": ev_types(&b.events)})
     });
     r.skip_range(
         1665,

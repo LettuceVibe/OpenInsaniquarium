@@ -1,7 +1,8 @@
 //! Registry, runner, comparison and report for `remaster_functest`.
 
 use insaniquarium_sim::board::Rules;
-use serde_json::{Map, Value};
+use insaniquarium_sim::event::{Event, Val};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -89,6 +90,62 @@ pub const RULES: Rules = Rules {
     classic: true,
     remaster: true,
 };
+
+/// The board's remaster event log (`Board::events`) in the remaster's JSON shape:
+/// one `{"type": ..., field: value, ...}` object per record, oldest first.
+pub fn events_json(ev: &[Event]) -> Vec<Value> {
+    ev.iter()
+        .map(|e| {
+            let mut o = Map::new();
+            o.insert("type".into(), Value::from(e.kind));
+            for &(k, v) in &e.fields {
+                let v = match v {
+                    Val::F(x) => Value::from(x),
+                    Val::I(i) => Value::from(i),
+                    Val::B(b) => Value::from(b),
+                    Val::S(s) => Value::from(s),
+                };
+                o.insert(k.into(), v);
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+/// The remaster helpers `ev` (types only) and `evc` (count per type) over [`events_json`].
+#[allow(dead_code)]
+pub fn ev_types(ev: &[Event]) -> Value {
+    Value::from(
+        events_json(ev)
+            .into_iter()
+            .map(|e| e["type"].clone())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn ev_counts(ev: &[Event]) -> Value {
+    let mut o = Map::new();
+    for e in events_json(ev) {
+        let k = e["type"].as_str().unwrap_or_default().to_string();
+        let n = o.get(&k).and_then(Value::as_i64).unwrap_or(0) + 1;
+        o.insert(k, Value::from(n));
+    }
+    Value::Object(o)
+}
+
+/// `[type, kind, x, y]` per event, -1 where the record has none (the
+/// remaster's wave and summon tests).
+#[allow(dead_code)]
+pub fn ev_tuples(ev: &[Event]) -> Vec<Value> {
+    events_json(ev)
+        .into_iter()
+        .map(|e| {
+            let get = |k: &str, d: Value| e.get(k).cloned().unwrap_or(d);
+            json!([e["type"], get("kind", json!(-1)), get("x", json!(-1.0)), get("y", json!(-1.0))])
+        })
+        .collect()
+}
 
 pub fn snap(v: f64) -> f64 {
     (v / 0.0001).round() * 0.0001

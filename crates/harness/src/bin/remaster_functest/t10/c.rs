@@ -4,7 +4,7 @@
 use super::a::buy;
 use super::b::mouth_pellet;
 use super::*;
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_types, events_json};
 use insaniquarium_sim::board::ClickResult;
 use insaniquarium_sim::food::FoodStep;
 use serde_json::{Map, Value, json};
@@ -278,7 +278,7 @@ pub fn register(r: &mut Reg) {
         mouth_pellet(&mut t, &f, 0);
         t.with_world(&[], |w, _| f.eat_test_only(w));
         assert!(t.foods.is_empty());
-        json!({"reserve": f.hunger, "progress": f.growth, "eat_anim": f.eat_timer})
+        json!({"reserve": f.hunger, "progress": f.growth, "eat_anim": f.eat_timer, "events": events_json(&t.events)})
     });
     let offsets = [
         (5, 10),
@@ -419,9 +419,12 @@ pub fn register(r: &mut Reg) {
             let mut t = Tank::new(4);
             let mut f = t.guppy(200, 200, stage, 500);
             f.growth = 1;
-            mouth_pellet(&mut t, &f, 3);
-            t.step(&mut f);
-            let mut o = json!({"alive": !f.dead, "stage": f.stage, "progress": f.growth, "hint": t.message.text});
+            // One meal alone (`Fish::feed_only`, the remaster's `_feed`).
+            let potion = Food::new_pellet(0, 0, 3, &mut rng(4));
+            let d0 = t.draws();
+            t.with_world(&[], |w, _| f.feed_only(&potion, w));
+            let mut o = json!({"alive": !f.dead, "stage": f.stage, "progress": f.growth, "hint": t.message.text,
+                "events": ev_types(&t.events), "draws": t.draws() - d0});
             if !f.dead {
                 o["reserve"] = json!(f.hunger);
             }
@@ -686,7 +689,7 @@ pub fn register(r: &mut Reg) {
             .babies
             .first()
             .map(|g| json!(["fish", g.widget_x - wx, g.widget_y - wy]));
-        json!({"baby_breeder": baby, "born": born, "drop_cnt": f.coin_timer})
+        json!({"baby_breeder": baby, "born": born, "drop_cnt": f.coin_timer, "events": ev_types(&t.events)})
     });
     r.skip(
         443,

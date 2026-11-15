@@ -8,10 +8,10 @@
 //! only run while a pet is left).
 
 use super::{brd, unlocked};
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_tuples, ev_types};
 use insaniquarium_sim::Board;
 use insaniquarium_sim::alien::Alien;
-use insaniquarium_sim::bilaterus::{BilOut, Bilaterus, Part, Prey};
+use insaniquarium_sim::bilaterus::{BilEvent, BilOut, Bilaterus, Part, Prey};
 use insaniquarium_sim::board::Dialog;
 use insaniquarium_sim::coin::{Coin, kind};
 use insaniquarium_sim::fish::{Fish, FishKind};
@@ -91,6 +91,22 @@ fn bil_tick(b: &mut Board, bc: &mut Bilaterus) -> BilOut {
     let (mut prey, refs) = fish_prey(b);
     let mut out = BilOut::default();
     bc.update(&mut prey, &mut b.rng, &mut out);
+    // The board's event records (as `Board::update_bilateruses`).
+    let lists = [&b.guppies, &b.carnivores, &b.ultravores, &b.breeders];
+    let evs: Vec<_> = out
+        .events
+        .iter()
+        .filter_map(|e| {
+            let at = match *e {
+                BilEvent::Ate(i) => Some((lists[refs[i].0][refs[i].1].x, lists[refs[i].0][refs[i].1].y)),
+                _ => None,
+            };
+            e.record(at)
+        })
+        .collect();
+    if b.rules.remaster {
+        b.events.extend(evs);
+    }
     let mut victims: Vec<(usize, usize)> = out.ate.iter().map(|&i| refs[i]).collect();
     victims.sort_unstable_by(|a, b| b.cmp(a));
     for (l, j) in victims {
@@ -311,7 +327,7 @@ pub fn register(r: &mut Reg) {
         boss.warp = 0;
         b.boss = Some(boss);
         b.update();
-        json!({"pets_lost": b.pets_lost})
+        json!({"pets_lost": b.pets_lost, "events": ev_types(&b.events)})
     });
     r.skip(
         702,
@@ -393,11 +409,13 @@ pub fn register(r: &mut Reg) {
         bc.bones[3].contact_cd = 2;
         bil_tick(&mut b, &mut bc);
         bil_tick(&mut b, &mut bc);
-        json!({"contact_cd": bc.bones[3].contact_cd})
+        json!({"contact_cd": bc.bones[3].contact_cd, "events": ev_types(&b.events)})
     });
     r.partial(715, || {
         let mut b = brd(3, 4, 2);
-        let mut bc = Bilaterus::new(300, 200, &mut b.rng, &mut BilOut::default());
+        let mut made = BilOut::default();
+        let mut bc = Bilaterus::new(300, 200, &mut b.rng, &mut made);
+        b.events.extend(made.events.iter().filter_map(|e| e.record(None)));
         guppy(&mut b, 300, 200, 2);
         let mut eaten = -1;
         for i in 0..400 {
@@ -408,7 +426,7 @@ pub fn register(r: &mut Reg) {
             }
         }
         let head = bc.head().map(|(x, y)| json!([x, y]));
-        json!({"eaten_tick": eaten, "head": head})
+        json!({"eaten_tick": eaten, "head": head, "events": ev_types(&b.events)})
     });
     let zones = [(10, 10), (40, 10), (70, 10), (10, 40), (40, 40), (70, 40)]
         .into_iter()
@@ -470,7 +488,7 @@ pub fn register(r: &mut Reg) {
         b.bilaterus.push(bc);
         b.has_aliens = b.aliens_in();
         b.click(340, 240);
-        json!({"hp": b.bilaterus[0].head_a.as_ref().map(|h| h.hp)})
+        json!({"hp": b.bilaterus[0].head_a.as_ref().map(|h| h.hp), "events": ev_types(&b.events)})
     });
     // Heads tagged as in T0694 would hide `lead_hp`; the bones keep their
     // tags.
@@ -478,31 +496,32 @@ pub fn register(r: &mut Reg) {
         let mut b = brd(1, 4, 2);
         let mut bc = bil(&mut b, 300, 200);
         lead(&mut bc).hp = 6.0;
-        bc.hit(340, 240, b.laser, &mut BilOut::default());
+        // The board's `bilaterus_hit` (its event records).
+        b.bilaterus.push(bc);
+        b.bilaterus_hit(0, 340, 240);
+        let evs = ev_types(&b.events);
+        let mut bc = b.bilaterus.remove(0);
         let (bones, lead_hp, div) = (bone_tags(&bc), lead(&mut bc).hp, lead(&mut bc).divisor);
-        json!({"bones": bones, "lead_hp": lead_hp, "div": div})
+        json!({"bones": bones, "lead_hp": lead_hp, "div": div, "events": evs})
     });
     r.partial(730, || {
         let mut b = brd(1, 4, 2);
         let mut bc = bil(&mut b, 300, 200);
         lead(&mut bc).hp = 1.0;
         bc.head_b.as_mut().unwrap().hp = 1.0;
-        let laser = b.laser;
-        bc.hit(340, 240, laser, &mut BilOut::default());
-        let h = lead(&mut bc);
+        // The board's `bilaterus_hit` (its diamond and event records).
+        b.bilaterus.push(bc);
+        b.bilaterus_hit(0, 340, 240);
+        let h = lead(&mut b.bilaterus[0]);
         let (x, y) = (h.x as i32 + 40, h.y as i32 + 40);
-        let mut out = BilOut::default();
-        bc.hit(x, y, laser, &mut out);
-        let coins: Vec<Value> = out
-            .died
-            .map(|(x, y)| Coin::new(x, y, kind::DIAMOND))
+        b.bilaterus_hit(0, x, y);
+        let coins: Vec<Value> = b
+            .coins
             .iter()
             .map(|c| json!([c.kind, c.widget_x, c.widget_y]))
             .collect();
-        let value = out
-            .died
-            .map(|(x, y)| Coin::new(x, y, kind::DIAMOND).value());
-        json!({"coins": coins, "value": value})
+        let value = b.coins.first().map(|c| c.value());
+        json!({"coins": coins, "value": value, "events": ev_types(&b.events)})
     });
     r.skip(
         731,
@@ -518,7 +537,7 @@ pub fn register(r: &mut Reg) {
             h.hp = -5.0;
         }
         bil_tick(&mut b, &mut bc);
-        json!({"coin_kind": b.coins.first().map(|c| c.kind)})
+        json!({"coin_kind": b.coins.first().map(|c| c.kind), "events": ev_types(&b.events)})
     });
     // The remaster's `digest` (its hash of the part positions) has no
     // counterpart; the two heads' positions are compared.
@@ -569,13 +588,16 @@ pub fn register(r: &mut Reg) {
             for i in 0..300 {
                 b.aliens.clear();
                 b.bilaterus.clear();
+                b.events.clear();
                 b.boss_counters_only();
                 let summoned = b.aliens.iter().any(|a| a.kind != MINI) || !b.bilaterus.is_empty();
                 if at < 0 && summoned {
                     at = i + 1;
                 }
             }
-            json!({"tick": at, "bilaterus": b.bilaterus.len()})
+            let aliens: Vec<[i32; 3]> = b.aliens.iter().map(|a| [a.kind, a.widget_x, a.widget_y]).collect();
+            json!({"tick": at, "bilaterus": b.bilaterus.len(), "aliens": aliens,
+                "events": ev_tuples(&b.events)})
         });
     }
     r.run(744, || {
@@ -610,8 +632,10 @@ pub fn register(r: &mut Reg) {
         b.bilaterus.push(bc);
         b.boss.as_mut().unwrap().health = 5.0;
         b.has_aliens = true;
+        b.events.clear();
         b.click(300, 180);
-        json!({"dead_alien_type": b.dead_aliens.first().map(|d| d.kind), "unlocked": unlocked(&b)})
+        json!({"dead_alien_type": b.dead_aliens.first().map(|d| d.kind), "unlocked": unlocked(&b),
+               "events": ev_types(&b.events)})
     });
     r.skip(
         755,

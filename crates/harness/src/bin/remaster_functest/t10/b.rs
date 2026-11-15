@@ -2,7 +2,7 @@
 
 use super::a::buy;
 use super::*;
-use crate::reg::{Reg, Skip};
+use crate::reg::{Reg, Skip, ev_types, events_json};
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::guppycruncher::Guppycruncher;
 use insaniquarium_sim::starcatcher::Starcatcher;
@@ -92,20 +92,21 @@ fn revive(cls: i32) -> Value {
     b.update_dead_fish_only();
     let entries = all_fish(&b) - n0;
     let draws = draws(17, &b.rng);
+    let events = events_json(&b.events);
     // Starcatchers and Guppycrunchers have no stage or facing of their own.
     if let Some(s) = b.starcatchers.last() {
         return json!({"kind": "penta", "ix": s.widget_x, "iy": s.widget_y, "vx": s.vx,
-            "reserve": s.hunger, "w": 80, "tank_entries": entries, "draws": draws});
+            "reserve": s.hunger, "w": 80, "tank_entries": entries, "draws": draws, "events": events});
     }
     if let Some(g) = b.guppycrunchers.last() {
         return json!({"kind": "grubber", "ix": g.widget_x, "iy": g.widget_y, "vx": g.vx,
-            "reserve": g.hunger, "w": 80, "tank_entries": entries, "draws": draws});
+            "reserve": g.hunger, "w": 80, "tank_entries": entries, "draws": draws, "events": events});
     }
     match newest(&b) {
         Some(f) => {
             let mut v = json!({"kind": kind_name(&f), "stage": f.stage, "ix": f.widget_x, "iy": f.widget_y,
             "vx": f.vx, "face": f.facing, "reserve": f.hunger, "ymin": f.ceil_y, "ymax": f.floor_y,
-            "progress": f.growth, "w": f.size(), "tank_entries": entries, "draws": draws});
+            "progress": f.growth, "w": f.size(), "tank_entries": entries, "draws": draws, "events": events});
             // A Breeder's interval is its birth threshold, not a drop interval.
             if !f.is_breeder() {
                 v["drop_thr"] = json!(f.coin_interval);
@@ -198,7 +199,9 @@ fn pet_swim(id: i32) -> Value {
         }
     }
     let coins: Vec<i32> = b.coins.iter().map(|c| c.kind).collect();
-    json!({"trace": trace, "coins": coins, "food": b.foods.len(), "fish": all_fish(&b)})
+    // Every pet in `fish_pets` is the remaster's kind "fpet".
+    json!({"trace": trace, "coins": coins, "food": b.foods.len(), "fish": all_fish(&b),
+           "kind": "fpet", "events": ev_types(&b.events)})
 }
 
 pub fn register(r: &mut Reg) {
@@ -388,10 +391,12 @@ pub fn register(r: &mut Reg) {
     r.partial(280, || {
         let mut t = Tank::new(7);
         let mut f = t.guppy(300, 200, 1, 2);
-        t.step(&mut f);
+        // The hunger step alone (the remaster's `_hunger_slot82`).
+        t.with_world(&[], |w, env| f.hunger_only(env, w));
         assert!(!f.dead);
-        t.step(&mut f);
-        json!({"reserve": f.hunger, "corpses": t.dead.len(), "corpse_class": t.dead.first().map_or(-1, |d| d.kind)})
+        t.with_world(&[], |w, env| f.hunger_only(env, w));
+        json!({"reserve": f.hunger, "corpses": t.dead.len(), "corpse_class": t.dead.first().map_or(-1, |d| d.kind),
+            "events": events_json(&t.events)})
     });
     r.run(281, || {
         let mut t = Tank::new(7);
@@ -469,7 +474,7 @@ pub fn register(r: &mut Reg) {
         let mut f = Fish::new_breeder(300, 200, &mut t.rng);
         f.hunger = 1;
         t.step(&mut f);
-        json!({"corpse_class": t.dead.first().map_or(-1, |d| d.kind)})
+        json!({"corpse_class": t.dead.first().map_or(-1, |d| d.kind), "events": ev_types(&t.events)})
     });
     r.skip(
         290,
@@ -485,7 +490,8 @@ pub fn register(r: &mut Reg) {
         t.step(&mut f);
         let d = &t.dead[0];
         json!({"corpse": {"cls": d.kind, "x": d.x, "y": d.y, "ix": d.widget_x, "iy": d.widget_y, "vx": d.vx,
-            "vy": d.vy, "div": d.divisor, "age": d.life, "revive": d.turn}, "fish": if f.dead { 0 } else { 1 }})
+            "vy": d.vy, "div": d.divisor, "age": d.life, "revive": d.turn}, "fish": if f.dead { 0 } else { 1 },
+            "events": events_json(&t.events)})
     });
     r.skip(292, Skip::NoEquivalent, "missile-on-fish link is cleared by the board's missile code; covered by the Stanley/alien missile tests (t_40b)");
     let cases = [
@@ -576,7 +582,7 @@ pub fn register(r: &mut Reg) {
         }
         let g = if b.guppies.len() > n { b.guppies.last() } else { None };
         json!({"ticks": ticks, "kind": g.map_or("none", kind_name), "stage": g.map_or(-1, |f| f.stage),
-            "pos": g.map(|f| [f.widget_x, f.widget_y])})
+            "pos": g.map(|f| [f.widget_x, f.widget_y]), "events": events_json(&b.events)})
     });
     r.run(319, || {
         let mut d = blank_corpse(0, 300.0, 380.0, 0.0, 0.0, 1.0, 0);

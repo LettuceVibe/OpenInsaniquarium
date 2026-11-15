@@ -246,6 +246,9 @@ pub struct World<'a> {
     pub sample_stamps: &'a mut Vec<usize>,
     /// Sounds started this tick (presentation only).
     pub sounds: &'a mut Vec<Played>,
+    /// remaster: the board's event queue (event.rs); written only when
+    /// `remaster` is set.
+    pub events: &'a mut Vec<crate::event::Event>,
     /// New stages reached this tick (`Fish::OnStageUp` triggers), in order.
     pub stage_ups: &'a mut Vec<i32>,
     /// The message line and one-time hint bytes (board.md#message-line).
@@ -292,6 +295,11 @@ pub struct World<'a> {
 }
 
 impl World<'_> {
+    /// remaster: queue `e` (event.rs) when the board plays by its rules.
+    pub fn log(&mut self, e: crate::event::Event) {
+        crate::event::log(self.events, self.remaster, e);
+    }
+
     /// `0x005381f0`: may sample `id` play now (≥ `gap` ticks since last)?
     /// Records the play when it may.
     pub fn sample_ready(&mut self, id: usize, gap: i32) -> bool {
@@ -780,7 +788,10 @@ impl Fish {
         self.dead = true;
         // The corpse takes the guppy's state at this moment
         // (`fish-guppy.md#dead-fish`).
-        w.dead_fish.push(DeadFish::from_fish(self));
+        let d = DeadFish::from_fish(self);
+        // remaster: `_kill_fish` queues "starved" at the body's position.
+        w.log(crate::event::Event::starved(d.kind, self.x, self.y));
+        w.dead_fish.push(d);
         if w.sample_ready(0x117, 3) {
             w.sounds.push(Sound::Die.into());
         }
@@ -992,6 +1003,13 @@ impl Fish {
         self.timer_f8 = 0;
         w.fed = true;
         self.hunger = (self.hunger + 900).min(1300);
+        // remaster: `_oscar_feed` queues "eat" (the Ultravore's contact
+        // does not), then the prey's "eaten".
+        if !self.is_ultravore() {
+            w.log(crate::event::Event::at("eat", self.x, self.y));
+        }
+        let (px, py) = (w.guppies[victim].x, w.guppies[victim].y);
+        w.log(crate::event::Event::at("eaten", px, py));
         let (vx, vy) = (w.guppies[victim].widget_x, w.guppies[victim].widget_y);
         let n = w.rng.next_range(3) + 2;
         for _ in 0..n {
@@ -1172,6 +1190,8 @@ impl Fish {
                     w.sounds.push(Sound::Chomp.into());
                 }
                 self.hunger = (self.hunger + 700).min(1000);
+                // remaster: `_gekko_eat_test` queues "eat".
+                w.log(crate::event::Event::at("eat", self.x, self.y));
                 if self.eat_timer == 0 {
                     self.eat_timer = 8;
                 }
@@ -1385,6 +1405,7 @@ impl Fish {
         };
         self.hunger = (self.hunger + gain).min(cap);
         self.growth += growth;
+        w.log(self.eat_event());
         if self.growth >= self.growth_needed && self.stage < 2 {
             self.stage += 1;
             if self.stage == 1 {
@@ -1396,6 +1417,7 @@ impl Fish {
             }
             self.growth = 0;
             self.pulse_timer = 10;
+            w.log(self.grew_event());
             if w.sample_ready(0x122, 3) {
                 w.sounds.push(Sound::Grow.into());
             }
@@ -1421,6 +1443,7 @@ impl Fish {
         baby.announces = w.tutorial;
         w.rng.next_range(5);
         w.babies.push(baby);
+        w.log(crate::event::Event::at("birth", self.x, self.y));
         // remaster: the birth sample is a placeholder ("punch" → sfx.ogg);
         // the original's is unknown. BABY, as Prego's births.
         if w.sample_ready(0x108, 3) {
@@ -1754,6 +1777,7 @@ impl Fish {
                 2 => {
                     self.hunger = (self.hunger + 1100).min(1400);
                     self.stage = 3;
+                    w.log(self.grew_event());
                     if w.sample_ready(0x122, 3) {
                         w.sounds.push(Sound::Grow.into());
                     }
@@ -1771,6 +1795,7 @@ impl Fish {
                 && self.stage != 4
             {
                 self.stage = 4;
+                w.log(self.grew_event());
             }
             if was_hungry && !self.looks_hungry() {
                 self.start_fade(false);
@@ -1792,11 +1817,13 @@ impl Fish {
             self.hunger = cap;
         }
         self.growth += growth;
+        w.log(self.eat_event());
         if self.growth >= self.growth_needed {
             if self.stage < 2 {
                 self.stage += 1;
                 self.growth = 0;
                 self.pulse_timer = 10;
+                w.log(self.grew_event());
                 w.stage_ups.push(self.stage);
                 if w.sample_ready(0x122, 3) {
                     w.sounds.push(Sound::Grow.into());
@@ -1804,11 +1831,27 @@ impl Fish {
             }
             if self.growth >= 15 * self.growth_needed && self.stage >= 2 && self.stage != 4 {
                 self.stage = 4;
+                w.log(self.grew_event());
             }
         }
         if was_hungry && !self.looks_hungry() {
             self.start_fade(false);
         }
+    }
+
+    /// remaster: the "eat" record of a food meal (`_feed`).
+    fn eat_event(&self) -> crate::event::Event {
+        use crate::event::{Event, Val};
+        Event::new("eat")
+            .with("food", Val::B(true))
+            .with("x", Val::F(self.x))
+            .with("y", Val::F(self.y))
+    }
+
+    /// remaster: the "grew" record (`_after_growth_check`, `_breeder_growth`).
+    fn grew_event(&self) -> crate::event::Event {
+        use crate::event::{Event, Val};
+        Event::at("grew", self.x, self.y).with("stage", Val::I(i64::from(self.stage)))
     }
 
     /// `Fish::PreUpdate`: countdowns. (Its emote-bubble branch needs

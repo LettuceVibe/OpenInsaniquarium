@@ -140,6 +140,8 @@ pub struct Tank {
     pub sample_last: [i32; 64],
     pub stamps: Vec<usize>,
     pub sounds: Vec<Played>,
+    /// remaster: the event queue a fish update writes.
+    pub events: Vec<insaniquarium_sim::event::Event>,
     pub stage_ups: Vec<i32>,
     pub message: Message,
     pub hints: [bool; HINTS],
@@ -166,6 +168,7 @@ impl Tank {
             sample_last: [i32::MIN / 2; 64],
             stamps: Vec::new(),
             sounds: Vec::new(),
+            events: Vec::new(),
             stage_ups: Vec::new(),
             message: Message {
                 timer: 0,
@@ -213,6 +216,7 @@ impl Tank {
             sample_last: &mut self.sample_last,
             sample_stamps: &mut self.stamps,
             sounds: &mut self.sounds,
+            events: &mut self.events,
             stage_ups: &mut self.stage_ups,
             message: &mut self.message,
             hints: &mut self.hints,
