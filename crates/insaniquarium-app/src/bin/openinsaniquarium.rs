@@ -117,7 +117,7 @@ fn main() {
     });
     let wide = args.iter().any(|a| a == "--wide")
         || std::env::var("INSANIQUARIUM_WIDE").is_ok_and(|v| v == "1");
-    let layout = Layout {
+    let mut layout = Layout {
         scale: pack.as_ref().map_or(1, |p| p.scale),
         // 16:9 at 480 lines is 853⅓ wide: 107 game pixels each side.
         extra: if wide { 107 } else { 0 },
@@ -146,6 +146,9 @@ fn main() {
     if let Some(p) = &pack {
         hd::attach(&mut sheet_map, p);
     }
+    // A wide backdrop keeps the original's see-through windows (the
+    // Virtual Tank store's items are drawn under its screen).
+    hd::punch_wide(&mut layout.wide, &sheet_map);
     let (canvas_w, canvas_h) = layout.view().canvas_size();
     // Window: the canvas at up to 2× the game's size, shrunk for HD scales above 2.
     let win_k = 2.0_f32.min(layout.scale as f32).max(1.0) / layout.scale as f32;

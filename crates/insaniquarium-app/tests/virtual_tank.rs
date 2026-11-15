@@ -142,6 +142,33 @@ fn renders_the_virtual_tank_screens() {
         game.step_virtual(&[], DAY);
     }
     let store = shot.save(&game, "03_store_speech", Some((241, 93)));
+    // With an HD pack in widescreen (INSANIQUARIUM_HD_PACK): the wide store
+    // screen keeps its item windows see-through (`hd::punch_wide`).
+    if let (Some(dir), Some(out)) = (std::env::var_os("INSANIQUARIUM_HD_PACK"), &shot.out) {
+        let pack = insaniquarium_app::hd::HdPack::load(std::path::Path::new(&dir)).unwrap();
+        let mut sheets = scene::sheets(&shot.images, &Manifest::parse(&src).unwrap());
+        insaniquarium_app::hd::attach(&mut sheets, &pack);
+        let mut wide = pack.wide.clone();
+        for (punch, name) in [(false, "03_store_wide_before"), (true, "03_store_wide")] {
+            if punch {
+                insaniquarium_app::hd::punch_wide(&mut wide, &sheets);
+            }
+            let view = insaniquarium_app::render::View {
+                scale: pack.scale,
+                extra: 107,
+                wide: &wide,
+            };
+            let img = insaniquarium_app::render::render_view(&store, &sheets, &view);
+            image::save_buffer(
+                out.join(format!("{name}.png")),
+                img.as_bytes(),
+                img.width,
+                img.height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    }
     assert!(has_cel(&store, "IMAGE_STORESCREEN"));
     assert!(has_cel(&store, "IMAGE_SPEECHBUBBLE"));
     for s in 0..8 {

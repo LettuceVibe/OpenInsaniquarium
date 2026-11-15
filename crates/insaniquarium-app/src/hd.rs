@@ -93,6 +93,37 @@ impl HdPack {
     }
 }
 
+/// Carry the see-through parts of a sheet over to its `wide/` variant: in
+/// the variant's centre 640 columns each pixel becomes the sheet's own (its
+/// HD image if attached). A wide backdrop made from a full-screen capture is
+/// opaque where the original has windows that cels drawn underneath show
+/// through (the Virtual Tank store's item windows under `IMAGE_STORESCREEN`).
+/// Variants whose sheet is fully opaque are left as they are.
+pub fn punch_wide(wide: &mut HashMap<String, Arc<Rgba>>, sheets: &crate::scene::Sheets) {
+    for (id, w) in wide.iter_mut() {
+        let Some(sheet) = sheets.get(id.as_str()) else {
+            continue;
+        };
+        let base = sheet.hd.as_deref().unwrap_or(&sheet.image);
+        if base.width == 0 || base.height == 0 || base.pixels.iter().all(|p| p[3] == 255) {
+            continue;
+        }
+        // The variant's pixels per logical pixel and its centre columns.
+        let per = f64::from(w.width) / f64::from(WIDE_W);
+        let x0 = ((f64::from(WIDE_W) - 640.0) / 2.0 * per).round() as u32;
+        let cw = (640.0 * per).round() as u32;
+        let img = Arc::make_mut(w);
+        for y in 0..img.height {
+            let by = (u64::from(y) * u64::from(base.height) / u64::from(img.height)) as u32;
+            for x in x0..(x0 + cw).min(img.width) {
+                let bx = (u64::from(x - x0) * u64::from(base.width) / u64::from(cw)) as u32;
+                img.pixels[(y * img.width + x) as usize] =
+                    base.pixels[(by * base.width + bx.min(base.width - 1)) as usize];
+            }
+        }
+    }
+}
+
 /// Give every sheet its HD image from `pack`, where the pack has one of
 /// the right size.
 pub fn attach(sheets: &mut crate::scene::Sheets, pack: &HdPack) {
