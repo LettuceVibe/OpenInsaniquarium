@@ -108,6 +108,11 @@ Bilaterus picks its prey in insertion order too. `static`
   ultravores, beetlemunchers, starcatchers, guppycrunchers), not in true creation order. Tests
   that push objects by hand call `stamp_new` between pushes.
 - Pets removed during the pet pass are not ghosted.
+- After the Destructor (or another missile-firing alien) dies, the port keeps clicks as shots
+  until its last missile is gone, as Deluxe does (alien-kind5.md#41). The remaster's
+  `mouse_down` only checks for aliens, so its leftover missiles cannot be shot down and clicks
+  feed instead. That is a remaster bug the user asked not to copy (2026-11-15). Test:
+  `board::tests::clicks_shoot_missiles_after_the_destructor_dies`.
 
 ## 4. Single-step hooks (C10)
 

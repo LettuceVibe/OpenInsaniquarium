@@ -5894,4 +5894,43 @@ mod tests {
         }
         assert!(b.guppies[0].stage >= 1);
     }
+
+    /// After the Destructor dies, clicks stay shots until its last missile
+    /// is gone (alien-kind5.md#41), under remaster rules too: the remaster's
+    /// `mouse_down` only looks at aliens and feeds instead, a bug the port
+    /// deliberately does not copy (remaster-rules.md §3.2).
+    #[test]
+    fn clicks_shoot_missiles_after_the_destructor_dies() {
+        for rules in [Rules::default(), Rules::REMASTER] {
+            let mut b = Board::start_level(MtRand::new(11), MtRand::new(12), 4, 2, &[]);
+            b.rules = rules;
+            b.aliens.clear();
+            let a = b.new_alien(300, 200, 5);
+            b.aliens.push(a);
+            for _ in 0..3000 {
+                if b.missiles.iter().any(|m| m.kind == 0) {
+                    break;
+                }
+                b.update();
+            }
+            assert!(b.missiles.iter().any(|m| m.kind == 0), "no missile fired");
+            b.aliens[0].health = 1.0;
+            let (ax, ay) = (b.aliens[0].x as i32 + 80, b.aliens[0].y as i32 + 80);
+            b.click(ax, ay);
+            assert!(b.aliens.is_empty(), "the Destructor died");
+            while b.missiles.iter().all(|m| m.kind != 0 || m.launch >= 1) {
+                b.update();
+            }
+            // A click on empty water is a shot, not a pellet.
+            let (foods, money) = (b.foods.len(), b.money);
+            b.click(40, 70);
+            assert_eq!((b.foods.len(), b.money), (foods, money), "{rules:?}: fed");
+            // A click on the missile shoots it down.
+            let m = b.missiles.iter().find(|m| m.kind == 0 && m.launch < 1).unwrap();
+            let (mx, my) = ((m.x + 40.0) as i32, (m.y + 40.0) as i32);
+            let n = b.missiles.len();
+            b.click(mx, my);
+            assert_eq!(b.missiles.len(), n - 1, "{rules:?}: missile not shot");
+        }
+    }
 }
