@@ -195,12 +195,22 @@ impl Board {
     /// are dropped).
     pub fn update_one_fish(&mut self, l: FishList, i: usize, ghost: bool) {
         match l {
+            // remaster: a body listed twice (`entries`, a revived one)
+            // updates twice, its entries being next to each other.
             FishList::Starcatcher => {
+                let (twice, seq) = (self.starcatchers[i].entries > 1, self.starcatchers[i].seq);
                 self.update_starcatcher_at(i);
+                if twice && let Some(j) = self.starcatchers.iter().position(|s| s.seq == seq) {
+                    self.update_starcatcher_at(j);
+                }
                 return;
             }
             FishList::Guppycruncher => {
+                let (twice, seq) = (self.guppycrunchers[i].entries > 1, self.guppycrunchers[i].seq);
                 self.update_guppycruncher_at(i);
+                if twice && let Some(j) = self.guppycrunchers.iter().position(|g| g.seq == seq) {
+                    self.update_guppycruncher_at(j);
+                }
                 return;
             }
             _ => {}

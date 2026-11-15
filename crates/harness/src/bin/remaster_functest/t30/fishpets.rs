@@ -311,6 +311,7 @@ fn abilities(r: &mut Reg) {
             log.extend(watch(&mut b, 1, |_| {}));
             if food.is_null() && b.foods.len() > nf {
                 food = food_obs(&b.foods[nf]);
+                food["special"] = json!(b.foods[nf].special);
             }
         }
         json!({"thr": thr, "log": log, "food": food})
@@ -332,7 +333,8 @@ fn abilities(r: &mut Reg) {
         let mut b2 = lab(22, 1);
         b2.shop.unlock_at_creation();
         let j = pet_at(&mut b2, 13, 300, 200);
-        b2.fish_pets[j].presto = true;
+        // The remaster's `c230` flag: set by a Presto change.
+        b2.fish_pets[j].changed = true;
         b2.level_ticks = 300;
         let l2 = watch(&mut b2, 25, |_| {});
         let n = b2.shop.unlocked_slots().len();
@@ -694,9 +696,15 @@ fn helpers(r: &mut Reg) {
         f.level = 3;
         b.foods.push(f);
         step(&mut b);
-        let f = b.foods.first();
-        json!({"r": f.is_some_and(|f| f.tossed), "food": f.map(|f| json!({"ix": f.widget_x, "iy": f.widget_y,
-            "launch": if f.tossed { 1 } else { f.motion }, "nutrition": f.level, "vx": f.vx, "vy": f.vy, "category": f.kind, "blocked": f.delay}))})
+        let r = b.fish_pets[0].engaged;
+        let first = b.foods.first().map(|f| f.seq);
+        let food = b.foods.first().map(|f| json!({"ix": f.widget_x, "iy": f.widget_y,
+            "launch": if f.tossed { 1 } else { f.motion }, "nutrition": f.level, "vx": f.vx, "vy": f.vy, "category": f.kind, "blocked": f.delay}));
+        // Nimbus again, on the tossed pellet: no target now.
+        step(&mut b);
+        let again = b.fish_pets[0].engaged;
+        let same = b.foods.first().map(|f| f.seq) == first;
+        json!({"r": r, "food": food, "again": again, "same_after_2nd": same})
     });
     r.run(1019, || {
         let mut b = lab(42, 1);

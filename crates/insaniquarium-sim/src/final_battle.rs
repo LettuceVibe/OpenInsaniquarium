@@ -444,8 +444,8 @@ impl Board {
     /// A click on tank 5 (`mouse_down`, §2.7), after the shop: a coin
     /// first (and a shot if it's over an alien), else the laser while
     /// anything can be shot. No feeding.
-    pub(super) fn final_battle_click(&mut self, x: i32, y: i32) -> ClickResult {
-        if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit(x, y)) {
+    pub(super) fn final_battle_click(&mut self, x: i32, y: i32, slop: i32) -> ClickResult {
+        if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit_slop(x, y, slop)) {
             if self.aliens.iter().any(|a| a.contains(x, y)) {
                 self.shoot(x, y);
             }
@@ -465,6 +465,13 @@ impl Board {
         }
         if self.boss.is_some() || self.aliens_in() || self.missiles.iter().any(|m| m.kind <= 1) {
             return self.shoot(x, y);
+        }
+        // remaster: the press is held (`mouse_down`) and stamped, but tank 5
+        // drops no food.
+        if self.rules.remaster {
+            self.feed_hold = Some(self.level_ticks);
+            self.hold_pos = (x, y);
+            self.note_click();
         }
         ClickResult::Ignored
     }

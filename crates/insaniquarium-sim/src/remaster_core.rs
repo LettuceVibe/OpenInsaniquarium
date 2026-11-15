@@ -58,6 +58,16 @@ impl Board {
         }
     }
 
+    /// remaster: `coin_value(c, board)`, a coin's worth on this board: the
+    /// Virtual Tank values on a Virtual Tank board, else the normal ones.
+    pub fn coin_value(&self, c: &crate::coin::Coin) -> i32 {
+        if self.rules.remaster && self.virtual_mode {
+            c.value_virtual()
+        } else {
+            c.value()
+        }
+    }
+
     /// remaster: `_credit(…, earned = true)`, coins reaching the counter.
     pub(super) fn note_earned(&mut self, amount: i32) {
         if self.rules.remaster {

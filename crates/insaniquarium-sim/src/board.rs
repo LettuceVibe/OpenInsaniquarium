@@ -706,6 +706,11 @@ impl Board {
     /// (kind 21) keeps his health.
     pub fn new_alien(&mut self, x: i32, y: i32, kind: i32) -> Alien {
         let mut a = Alien::new(x, y, kind, &mut self.rng);
+        // remaster: every alien carries the psychosquid's heal timer
+        // (`ptimer` 200, `pthr` 400); only kind 7 runs it.
+        if self.rules.remaster && kind != 7 {
+            (a.state_timer, a.state_period) = (200, 400);
+        }
         let k = self.difficulty.hp_scale();
         if kind != 21 && k != 1.0 {
             a.health *= k;
@@ -979,6 +984,13 @@ impl Board {
         if let Some((x, y)) = new_at {
             self.log(Event::at("presto", x, y));
         }
+        // remaster: the new pet is marked as made by a change (`c230`).
+        if self.rules.remaster
+            && self.fish_pets.len() > nf
+            && let Some(f) = self.fish_pets.last_mut()
+        {
+            f.changed = true;
+        }
         // Remove the old pet (`0x00541d90`); its shadow goes with it.
         if let Some(i) = fish {
             let old = self.fish_pets.remove(i);
@@ -1131,6 +1143,13 @@ impl Board {
 
     /// Board mouse-down, normal food-drop path. Spec: food.md#dropping-food.
     pub fn click(&mut self, x: i32, y: i32) -> ClickResult {
+        self.click_touch(x, y, 0)
+    }
+
+    /// remaster: [`Self::click`] from a touch screen (the view's
+    /// `TOUCH_SLOP`): coin and pearl hit boxes grow by `slop` pixels on
+    /// every side (`mouse_down`'s `slop`). Nothing else changes.
+    pub fn click_touch(&mut self, x: i32, y: i32, slop: i32) -> ClickResult {
         // A new press re-arms auto-feed only if it reaches the feeding path.
         self.feed_hold = None;
         // Shop buttons are top-level widgets: they take the click first and
@@ -1141,12 +1160,13 @@ impl Board {
         {
             return self.purchase(slot);
         }
-        if self.tank == 5 {
-            return self.final_battle_click(x, y);
+        // remaster: a Virtual Tank board feeds in tank 5 too (`mouse_down`).
+        if self.tank == 5 && !(self.rules.remaster && self.virtual_mode) {
+            return self.final_battle_click(x, y, slop);
         }
         // Coins are above the pets in z-order: a coin under the cursor takes
         // the click before a charged Amp does.
-        let coin_on_top = self.coins.iter().any(|c| !c.collected && c.hit(x, y));
+        let coin_on_top = self.coins.iter().any(|c| !c.collected && c.hit_slop(x, y, slop));
         if !coin_on_top {
             // A charged Amp is mouse-visible and sits above the guppies
             // (`+0xb4`; pet-amp.md#clicks): clicks 1 and 2 crackle, the third
@@ -1202,7 +1222,7 @@ impl Board {
             if let Some(i) = self
                 .pearls
                 .iter()
-                .rposition(|c| !c.collected && c.kind != 16 && c.hit(x, y))
+                .rposition(|c| !c.collected && c.kind != 16 && c.hit_slop(x, y, slop))
             {
                 if !self.pearls[i].collected {
                     self.pearls[i].collect();
@@ -1224,7 +1244,7 @@ impl Board {
                 }
                 return ClickResult::CoinCollected;
             }
-            if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit(x, y)) {
+            if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit_slop(x, y, slop)) {
                 // A click inside an alien's or a missile's widget is also a
                 // shot (`0x00539d40`, alien-kind5.md#41).
                 let in_missile = self.missiles.iter().any(|m| {
@@ -1249,7 +1269,7 @@ impl Board {
         if let Some(i) = self
             .pearls
             .iter()
-            .rposition(|c| !c.collected && c.kind != 16 && c.hit(x, y))
+            .rposition(|c| !c.collected && c.kind != 16 && c.hit_slop(x, y, slop))
         {
             if !self.pearls[i].collected {
                 self.pearls[i].collect();
@@ -1269,7 +1289,7 @@ impl Board {
         // `zoo_e_01` tick 5383: a click on a flying coin fed the guppy
         // under it).
         // TODO(spec): pets, fish clicks.
-        if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit(x, y)) {
+        if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit_slop(x, y, slop)) {
             let c = &mut self.coins[i];
             if !c.collected {
                 c.collect();
@@ -1674,10 +1694,23 @@ impl Board {
             self.log(Event::at("eat", sx, sy));
         }
         if out.died {
+            // remaster: a body already dead in the list (`_kill_fish`
+            // returns at once for it).
+            if self.starcatchers[i].ghost {
+                return true;
+            }
             // Starved (`0x004f3c60`): DIE (pitch +4), a kind-8 corpse
             // with vy 0, the 2-2 message chain. The rest of the update
             // already ran this tick (its reroll draw is real).
-            let mut s = self.starcatchers.remove(i);
+            // remaster: a body listed twice loses one entry; the other
+            // stays, dead (`ghost`).
+            let mut s = if self.starcatchers[i].entries > 1 {
+                let s = &mut self.starcatchers[i];
+                (s.entries, s.ghost) = (1, true);
+                s.clone()
+            } else {
+                self.starcatchers.remove(i)
+            };
             (s.x, s.y, s.vx) = out.died_at;
             self.play(0x117, Sound::Die);
             // remaster: C16, the corpse starts from the body's own vy.
@@ -1687,7 +1720,7 @@ impl Board {
             if (self.tank, self.level) == (2, 2) {
                 self.starcatcher_died_messages();
             }
-            return false;
+            return s.ghost;
         }
         true
     }
@@ -1768,7 +1801,17 @@ impl Board {
             }
         }
         if out.died {
-            let mut g = self.guppycrunchers.remove(i);
+            // remaster: as a Starcatcher's (`update_starcatcher_at`).
+            if self.guppycrunchers[i].ghost {
+                return true;
+            }
+            let mut g = if self.guppycrunchers[i].entries > 1 {
+                let g = &mut self.guppycrunchers[i];
+                (g.entries, g.ghost) = (1, true);
+                g.clone()
+            } else {
+                self.guppycrunchers.remove(i)
+            };
             (g.x, g.y, g.vx) = out.died_at;
             self.play(0x117, Sound::Die);
             // remaster: C16, the corpse starts from the body's own vy.
@@ -1783,7 +1826,7 @@ impl Board {
                     &message::CRUNCHER_DIED,
                 );
             }
-            return false;
+            return g.ghost;
         }
         true
     }
@@ -3113,14 +3156,21 @@ impl Board {
         } else {
             matches!(kind, 1 | 2 | 3 | 8 | 9 | 10 | 0x11)
         };
+        // remaster: on a Virtual Tank board `_coin_snd` plays the plain
+        // points sample (after the variant draw) and the bonus collect for
+        // a chest.
+        let quiet = self.rules.remaster && self.virtual_mode;
         if points && self.sample_ready(0x12c, 3) {
             let r = self.rng.next_u31() & 3;
+            let r = if quiet { 0 } else { r };
             self.sounds.push(Sound::points(r).into());
         } else if matches!(kind, 4 | 5 | 11 | 12) {
             self.play(0x116, Sound::Diamond);
         } else if matches!(kind, 6 | 13) {
             // The chest plays the pearl sample (`0x004e51f0`).
             self.play(0x12b, Sound::Pearl);
+        } else if quiet && matches!(kind, 7 | 14) {
+            self.play(0x10f, Sound::BonusCollect);
         } else if matches!(kind, 7 | 14) {
             // TREASURE (BONUSCOLLECT in the Virtual Tank and with
             // `board+0x2a5`, not modelled).
@@ -3861,6 +3911,10 @@ impl Board {
         use Slot as S;
         let (tank, level) = (self.tank, self.level);
         let unlock: &[Slot] = match (stage, tank) {
+            (crate::fish::BREEDER_GREW, _) => {
+                self.shop.reveal(S::Breeder, true);
+                return;
+            }
             (1, 4) => &[S::Guppy, S::Breeder],
             (1, _) => &[S::Guppy],
             (2, 1) if level == 1 => &[S::EggPiece],
@@ -4255,7 +4309,15 @@ impl Board {
                 // A Starcatcher eaten (slot 75 → remove(true): no
                 // corpse; messages only if it was starving).
                 let k = g - ng - nc - nb;
-                let s = self.starcatchers.remove(k);
+                // remaster: a body listed twice loses one entry; the other
+                // stays in the tank, dead (`ghost`).
+                let s = if self.starcatchers[k].entries > 1 {
+                    let s = &mut self.starcatchers[k];
+                    (s.entries, s.ghost) = (1, true);
+                    s.clone()
+                } else {
+                    self.starcatchers.remove(k)
+                };
                 if s.hunger <= 0 && (self.tank, self.level) == (2, 2) {
                     self.starcatcher_died_messages();
                 }
@@ -4553,6 +4615,10 @@ impl Board {
             // tick.
             if !self.rules.remaster {
                 f.update();
+            } else {
+                // remaster: `_fpet_ability` id 21 clears the new pellet's
+                // `blocked`: it is edible at once.
+                f.delay = 0;
             }
             self.foods.push(f);
         }
@@ -4709,11 +4775,16 @@ impl Board {
             } else if remaster && kind == 8 {
                 // remaster: C17, a Starcatcher from its ctor: x kept, y on
                 // the floor (starcatcher.md#re-creation).
-                let s = crate::starcatcher::Starcatcher::new(x, &mut self.rng);
+                let mut s = crate::starcatcher::Starcatcher::new(x, &mut self.rng);
+                // remaster: `_make_penta` lists it and `_revive_fish` lists
+                // it again (T0328).
+                s.entries = 2;
                 self.starcatchers.push(s);
             } else if remaster && kind == 9 {
                 // remaster: C17, a Guppycruncher from its ctor, as kind 8.
-                let g = crate::guppycruncher::Guppycruncher::new(x, &mut self.rng);
+                let mut g = crate::guppycruncher::Guppycruncher::new(x, &mut self.rng);
+                // remaster: listed twice, as kind 8 (T0329).
+                g.entries = 2;
                 self.guppycrunchers.push(g);
             }
             // TODO(spec): other fish kinds under Deluxe rules.

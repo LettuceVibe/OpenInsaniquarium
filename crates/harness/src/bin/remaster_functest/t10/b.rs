@@ -94,14 +94,15 @@ fn revive(cls: i32) -> Value {
     let entries = all_fish(&b) - n0;
     let draws = draws(17, &b.rng);
     let events = events_json(&b.events);
-    // Starcatchers and Guppycrunchers have no stage or facing of their own.
     if let Some(s) = b.starcatchers.last() {
-        return json!({"kind": "penta", "ix": s.widget_x, "iy": s.widget_y, "vx": s.vx,
-            "reserve": s.hunger, "w": 80, "tank_entries": entries, "draws": draws, "events": events});
+        return json!({"kind": "penta", "ix": s.widget_x, "iy": s.widget_y, "vx": s.vx, "face": s.facing,
+            "stage": s.stage, "reserve": s.hunger, "w": insaniquarium_sim::starcatcher::Starcatcher::SIZE,
+            "tank_entries": entries, "draws": draws, "events": events});
     }
     if let Some(g) = b.guppycrunchers.last() {
-        return json!({"kind": "grubber", "ix": g.widget_x, "iy": g.widget_y, "vx": g.vx,
-            "reserve": g.hunger, "w": 80, "tank_entries": entries, "draws": draws, "events": events});
+        return json!({"kind": "grubber", "ix": g.widget_x, "iy": g.widget_y, "vx": g.vx, "face": g.facing,
+            "stage": g.stage, "reserve": g.hunger, "w": insaniquarium_sim::guppycruncher::Guppycruncher::SIZE,
+            "tank_entries": entries, "draws": draws, "events": events});
     }
     match newest(&b) {
         Some(f) => {

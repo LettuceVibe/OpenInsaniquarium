@@ -203,6 +203,28 @@ impl Coin {
             && (self.widget_y..self.widget_y + Self::SIZE).contains(&y)
     }
 
+    /// remaster: [`Self::hit`] with the box grown by `slop` on every side
+    /// (touch input).
+    pub fn hit_slop(&self, x: i32, y: i32, slop: i32) -> bool {
+        (self.widget_x - slop..self.widget_x + Self::SIZE + slop).contains(&x)
+            && (self.widget_y - slop..self.widget_y + Self::SIZE + slop).contains(&y)
+    }
+
+    /// remaster: the coin's worth on a Virtual Tank board
+    /// (`COIN_VALUE_VIRTUAL`): 1 silver, 2 gold, 3 star, 5 diamond, 10
+    /// pearl, 20 chest; 0 for kinds it does not list.
+    pub fn value_virtual(&self) -> i32 {
+        match self.kind {
+            1 | 8 | 0x12 => 1,
+            2 | 9 => 2,
+            3 | 10 => 3,
+            4 | 11 | 5 | 12 | 0x11 => 5,
+            6 | 13 | 0xf => 10,
+            7 | 14 => 20,
+            _ => 0,
+        }
+    }
+
     /// `Coin` mouse-down → collect (`0x004e51f0`), basic coins.
     /// Returns whether the click was taken (it always is, even if already
     /// collected, since the widget swallows it).

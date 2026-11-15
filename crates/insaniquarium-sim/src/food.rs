@@ -42,6 +42,10 @@ pub struct Food {
     /// remaster: the position at the start of the last update (`px`,
     /// `py`). Not written under Deluxe rules.
     pub prev: (f64, f64),
+    /// remaster: `special`, `new_food`'s hover flag (a non-zero pellet
+    /// would not sink until it landed). Every remaster pellet is made
+    /// with 0, and nothing changes it.
+    pub special: i32,
 }
 
 /// What a food update asks the board to do.
@@ -84,6 +88,7 @@ impl Food {
             widget_y: y,
             seq: 0,
             prev: (0.0, 0.0),
+            special: 0,
         }
     }
 

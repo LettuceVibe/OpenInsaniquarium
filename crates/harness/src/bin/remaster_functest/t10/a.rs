@@ -4,6 +4,7 @@ use super::*;
 use crate::reg::{Reg, Skip};
 use insaniquarium_sim::bonus_round::BonusRound;
 use insaniquarium_sim::message;
+use insaniquarium_sim::profile::Profile;
 use serde_json::{Map, Value, json};
 
 /// Buy `slot` for free (revealed, paid for): the remaster's `spawn_bought_*`,
@@ -219,18 +220,27 @@ pub fn register(r: &mut Reg) {
             let mut shop = insaniquarium_sim::shop::Shop::adventure(tank, 1);
             shop.unlock_at_creation();
             let unl = shop.unlocked_slots();
-            // No time-trial clock (`tt_ticks_left`) and no Godot dictionary
-            // size (`keys`) here.
+            // No time-trial clock (`tt_ticks_left`), no wide view
+            // (`world_w`, `wallet_x`) and no Godot dictionary size (`keys`)
+            // here. `alien_type`/`wave_timer` are the ctor's (the level's
+            // table is applied by `start_level`), `hint_t` the new level's.
+            let mut p = Profile::default();
+            (p.tank, p.level) = (tank, 1);
             json!({"tank": b.tank, "stage": b.level, "money": b.money, "food_cost": ctor.food_price,
                 "food_quality": ctor.food_level, "food_capacity": ctor.max_food, "weapon": ctor.laser,
                 "egg_pieces": ctor.egg_count, "unlocked": unl, "next_id": ctor.next_id(),
-                "earned": ctor.remaster_state.earned, "last_click_ms": ctor.remaster_state.last_click_ms})
+                "earned": ctor.remaster_state.earned, "last_click_ms": ctor.remaster_state.last_click_ms,
+                "alien_type": ctor.wave_kind, "wave_timer": ctor.wave_countdown, "hint_t": b.message.timer,
+                "mode": if b.virtual_mode { "virtual" } else { "adventure" }, "bonus": p.is_bonus_round()})
         });
     }
     r.skip(42, Skip::RemasterOnly, "tank 6");
     r.partial(43, || {
         let b = BonusRound::new(2, rng(1));
-        json!({"bonus_shells": b.shells, "bonus_ticks": b.tick})
+        let mut p = Profile::default();
+        (p.tank, p.level) = (2, 6);
+        // Our bonus round has no money: `money` is left out.
+        json!({"bonus_shells": b.shells, "bonus_ticks": b.tick, "bonus": p.is_bonus_round()})
     });
     r.skip_range(44, 47, Skip::NotInPort, "game modes: Time Trial and Challenge timers are not in the port (Virtual Tank is a separate board)");
     r.skip_range(

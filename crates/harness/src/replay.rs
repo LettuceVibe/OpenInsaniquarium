@@ -161,6 +161,11 @@ pub fn fish_from_raw(b: &[u8]) -> Fish {
         crosshair: 0,
         age: rd_i32(b, 0x28),
         vt_id: 0,
+        glow: 0.0,
+        changed: false,
+        abil2: 0,
+        angie_cd: 0,
+        engaged: false,
         // Meryl's blink flag `+0x244`; Wadsworth's sheltering flag `+0x250`.
         blink: rd_i32(b, 0x8c) == 0x15
             && match rd_i32(b, 0x234) {
@@ -194,6 +199,7 @@ pub fn food_from_raw(b: &[u8]) -> Food {
         widget_y: rd_i32(b, 0x34),
         seq: 0,
         prev: (0.0, 0.0),
+        special: 0,
     }
 }
 
@@ -734,6 +740,9 @@ pub fn starcatcher_from_raw(b: &[u8]) -> insaniquarium_sim::starcatcher::Starcat
         vt_id: 0,
         hunger_prev: None,
         facing: 1.0,
+        stage: 0,
+        entries: 1,
+        ghost: false,
     }
 }
 

@@ -292,7 +292,8 @@ pub fn all_fish(b: &Board) -> usize {
         + b.breeders.len()
         + b.carnivores.len()
         + b.ultravores.len()
-        + b.starcatchers.len()
-        + b.guppycrunchers.len()
+        // The remaster's fish list holds a revived one twice (`entries`).
+        + b.starcatchers.iter().map(|s| usize::from(s.entries)).sum::<usize>()
+        + b.guppycrunchers.iter().map(|g| usize::from(g.entries)).sum::<usize>()
         + b.beetlemunchers.len()
 }

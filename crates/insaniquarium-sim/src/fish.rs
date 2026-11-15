@@ -222,7 +222,29 @@ pub struct Fish {
     /// remaster: the position at the start of the last update (`px`, `py`,
     /// the view's interpolation start). Not written under Deluxe rules.
     pub prev: (f64, f64),
+    /// FishTypePet `+0x258` (remaster `glow`): the glow phase of Shrapnel,
+    /// Gumbo, Amp and Angie, −1.0..1.0; the view draws `|glow|` as the
+    /// glow's alpha. remaster: stepped by the pet animation
+    /// (`docs/remaster-port/remaster-rules-m1.md` §1); 0 under Deluxe rules.
+    pub glow: f64,
+    /// remaster: `c230`, this pet was made by Presto's change (Presto
+    /// himself is flagged, `presto`, but not changed). Its smoke puff runs.
+    pub changed: bool,
+    /// remaster: `abil2`, a fish pet's second ability counter: 0 from
+    /// `new_fish_pet`, never changed by the remaster.
+    pub abil2: i32,
+    /// remaster: `angie_cd`, Angie's cooldown: 0 from `new_fish_pet`,
+    /// never changed by the remaster.
+    pub angie_cd: i32,
+    /// remaster: what `_fpet_engage` returned on the last update (the pet
+    /// had a target and skipped its idle swim). Set by Nimbus.
+    pub engaged: bool,
 }
+
+/// remaster: the [`World::stage_ups`] entry a Breeder pushes when it grows
+/// to stage 1: the board unlocks bay 1 alone (`_breeder_growth`'s
+/// `unlock_bay(1)`), not a guppy's growth reveals.
+pub const BREEDER_GREW: i32 = -1;
 
 /// Board facts a guppy update reads.
 #[derive(Debug, Clone, Copy, Default)]
@@ -417,6 +439,11 @@ impl Fish {
             age: 0,
             vt_id: 0,
             prev: (0.0, 0.0),
+            glow: 0.0,
+            changed: false,
+            abil2: 0,
+            angie_cd: 0,
+            engaged: false,
             widget_x: x,
             widget_y: y,
         }
@@ -1454,6 +1481,10 @@ impl Fish {
                 // The first baby comes 100..499 calm ticks later.
                 self.coin_timer = 900;
                 self.growth_needed = w.rng.next_range(5) as i32 + 5;
+                // remaster: `_breeder_growth` unlocks bay 1 (the Breeder).
+                if w.remaster {
+                    w.stage_ups.push(BREEDER_GREW);
+                }
             } else {
                 self.coin_interval = w.rng.next_range(200) as i32 + 500;
             }

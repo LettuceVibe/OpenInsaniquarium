@@ -184,6 +184,10 @@ pub const SHEETS: &[&str] = &[
     "IMAGE_AMP",
     "IMAGE_GASH",
     "IMAGE_ANGIE",
+    // remaster: the pet glows (`_draw_fpet`, remaster-rules-m1.md).
+    "IMAGE_GUMBOLIGHT",
+    "IMAGE_AMPCHARGE",
+    "IMAGE_HALO",
     // Virtual Tank (remaster port, `docs/remaster-port/virtual-tank.md` §5).
     "IMAGE_AQUARIUM3",
     "IMAGE_GRUBBER",
@@ -1835,6 +1839,45 @@ fn fish_pet_cel(f: &Fish, z: f32) -> Cel {
     Cel::new(image, col, row, f.widget_x, f.widget_y, z).mirror(mirror)
 }
 
+/// remaster: the additive glow `_draw_fpet` queues over Shrapnel (his own
+/// cel, in the last 50 ticks before a drop), Gumbo (yellow light while an
+/// alien or Bilaterus is in), Amp (the 160-px charge at twice the glow,
+/// tinted by his clicks; also while discharged and calm) and Angie (her
+/// halo), at alpha |glow| (remaster-rules-m1.md).
+fn remaster_glow_cel(f: &Fish, hostile: bool, z: f32) -> Option<Cel> {
+    let turning = f.turn_timer != 0;
+    let flip = if turning { f.turn_timer > 0 } else { f.facing > 0.0 };
+    let row = i32::from(turning);
+    let a = |m: f64| (f.glow.abs() * m).min(1.0);
+    let cel = |sheet, x, y, alpha: f64, tint| {
+        Cel::new(sheet, f.cel, row, x, y, z)
+            .mirror(flip)
+            .tint(tint)
+            .alpha((alpha * 255.0) as i32)
+            .additive()
+    };
+    let (x, y) = (f.widget_x, f.widget_y);
+    match f.kind {
+        FishKind::Shrapnel if f.coin_interval - 50 < f.coin_timer => {
+            Some(cel("IMAGE_SHRAPNEL", x, y, a(1.0), [255; 3]))
+        }
+        FishKind::Gumbo if hostile => Some(cel("IMAGE_GUMBOLIGHT", x, y, a(1.0), [255, 255, 0])),
+        FishKind::Amp => {
+            let charged = f.coin_timer >= f.coin_interval;
+            let tint = match (charged, f.clicks) {
+                (true, 1) => [255, 200, 100],
+                (true, c) if c >= 2 => [255, 100, 100],
+                _ => [255, 255, 200],
+            };
+            // The 160×60 cel centred at (x + 80, y + 30).
+            (charged || (f.coin_timer < 0 && !hostile))
+                .then(|| cel("IMAGE_AMPCHARGE", x, y, a(2.0), tint))
+        }
+        FishKind::Angie => Some(cel("IMAGE_HALO", x, y, a(1.0), [255; 3])),
+        _ => None,
+    }
+}
+
 /// Walter (`0x004dfa00`, pet-walter.md#drawing): row 1 turning, row 2
 /// punching, else row 0; ZZZ while tired. `static`, not frame-checked.
 fn walter_cel(f: &Fish, z: f32) -> Cel {
@@ -2613,6 +2656,12 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             FishKind::Walter => walter_cel(f, z),
             _ => fish_pet_cel(f, z),
         });
+        if b.rules.remaster {
+            let hostile = !b.aliens.is_empty() || !b.bilaterus.is_empty();
+            if let Some(g) = remaster_glow_cel(f, hostile, z + 0.0004) {
+                cels.push(g);
+            }
+        }
         // Walter's glove, behind him (pet-walter.md#drawing): the arm and
         // fist from row 2 of his sheet. `static`, not frame-checked.
         if let Some(g) = f.glove
@@ -2648,8 +2697,9 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             );
         }
         // The smoke puff over a new Presto pet (pet-presto.md#drawing).
-        if (f.presto || f.kind == FishKind::Nostradamus) && f.puff < insaniquarium_sim::presto::PUFF
-        {
+        // remaster: only a pet made by a change (`c230`) puffs.
+        let made = if b.rules.remaster { f.changed } else { f.presto };
+        if (made || f.kind == FishKind::Nostradamus) && f.puff < insaniquarium_sim::presto::PUFF {
             cels.push(
                 Cel::new(
                     "IMAGE_PRESTO",

@@ -14,6 +14,8 @@ use insaniquarium_sim::Coin;
 use insaniquarium_sim::alien::Alien;
 use insaniquarium_sim::board::{Board, ClickResult, Dialog, Input};
 use insaniquarium_sim::coin::kind::DIAMOND;
+use insaniquarium_sim::guppycruncher::Guppycruncher;
+use insaniquarium_sim::starcatcher::Starcatcher;
 use insaniquarium_sim::missile::Missile;
 use insaniquarium_sim::shop::{SLOTS, Shop, Slot};
 use insaniquarium_sim::sound::Sound;
@@ -115,13 +117,15 @@ fn creatures(b: &Board) -> Vec<Value> {
     v.extend(
         b.starcatchers
             .iter()
-            .map(|s| json!({"kind": "penta", "y": s.y, "vy": s.vy, "x": s.widget_x})),
+            // No impulse timer on this creature (the remaster's record has
+            // no `imp_v`).
+            .map(|s| json!({"kind": "penta", "stage": s.stage, "w": Starcatcher::SIZE, "y": s.y, "vy": s.vy,
+                "x": s.widget_x, "imp_v": null})),
     );
-    v.extend(
-        b.guppycrunchers
-            .iter()
-            .map(|g| json!({"kind": "grubber", "y": g.y, "vy": g.vy, "x": g.widget_x})),
-    );
+    v.extend(b.guppycrunchers.iter().map(|g| {
+        json!({"kind": "grubber", "stage": g.stage, "w": Guppycruncher::SIZE, "y": g.y, "vy": g.vy,
+            "x": g.widget_x, "imp_v": null})
+    }));
     v
 }
 
@@ -203,7 +207,12 @@ pub fn register(r: &mut Reg) {
                 .collect();
             o.insert(tank.to_string(), json!(v));
         }
-        json!({"egg_price_by_tank_stage": o})
+        // `_egg_scaled` at difficulty 0 (Original).
+        let samples: Map<String, Value> = [150, 500, 750, 1000, 3000, 99999, 0, -5]
+            .into_iter()
+            .map(|p| (p.to_string(), json!(insaniquarium_sim::difficulty::Difficulty::Original.egg_price(p))))
+            .collect();
+        json!({"egg_price_by_tank_stage": o, "samples": samples})
     });
     r.skip_range(1393, 1395, Skip::RemasterOnly, "difficulty levels");
     let mut n = 1396;

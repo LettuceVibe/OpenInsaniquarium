@@ -189,18 +189,16 @@ pub fn register(r: &mut Reg) {
     // --- creation ---
     for (n, kind) in (1046..).zip([1, 2, 3, 4, 5, 6, 7, 20]) {
         r.partial(n, move || {
-            let a = Alien::new(300, 150, kind, &mut MtRand::new(7));
+            // `new_alien` on a new board (the ctor and the board's settings).
+            let a = bare(7, 1, 1).new_alien(300, 150, kind);
             let mut o = json!({
                 "w": a.size(), "h": a.size(), "div": a.divisor, "hp": a.health,
                 "grace": a.eat_delay, "inv": a.cooldown, "delay": a.warp, "x": a.x, "y": a.y,
                 "iy": a.widget_y, "vx": a.vx, "face": a.last_vx, "phase": a.mode,
                 "shot_thr": a.fire_interval,
             });
-            // Only the psychosquid keeps the healing-mode timer.
-            if kind == 7 {
-                o["ptimer"] = json!(a.state_timer);
-                o["pthr"] = json!(a.state_period);
-            }
+            o["ptimer"] = json!(a.state_timer);
+            o["pthr"] = json!(a.state_period);
             o
         });
     }
@@ -949,9 +947,11 @@ pub fn register(r: &mut Reg) {
     r.partial(1244, || {
         let mut b = bare(19, 1, 1);
         let i = alien(&mut b, 1, 300, 0, false);
+        b.events.clear();
         b.click(380, 40);
+        let y40 = json!([b.events.len(), b.remaster_state.last_click_ms]);
         b.click(380, 41);
-        json!({"hp_lost": hp_lost(&b.aliens[i])})
+        json!({"hp_lost": hp_lost(&b.aliens[i]), "y40": y40, "y41": ev_types(&b.events)})
     });
     r.partial(1245, || {
         let mut b = bare(19, 1, 1);

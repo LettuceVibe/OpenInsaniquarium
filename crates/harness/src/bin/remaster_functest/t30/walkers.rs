@@ -5,8 +5,6 @@ use super::*;
 use crate::reg::Skip;
 
 /// The spawn observation (remaster `SPAWN_KEYS` that have a counterpart here).
-/// Left out: `glow` (Deluxe `+0x258`, not modelled) and the remaster's
-/// `abil2`/`angie_cd`, which nothing reads.
 fn spawn_obs(b: &mut Board) -> Value {
     let mut o = if let Some(p) = b.pets.first() {
         let (w, h) = p.widget_size();
@@ -20,8 +18,9 @@ fn spawn_obs(b: &mut Board) -> Value {
             "drop_thr": f.coin_interval, "drop_cnt": f.coin_timer, "ymax": f.floor_y, "ymin": f.ceil_y,
             "xmin": f.min_x, "xmax": f.max_x, "vx": f.vx, "vy": f.vy, "face": f.facing,
             "reserve": f.hunger, "stage": f.stage, "h": f.widget_h(), "c248": f.puff,
-            "morph_cd": f.recharge});
+            "morph_cd": f.recharge, "glow": f.glow, "abil2": f.abil2});
         let extra = match f.kind {
+            FishKind::Angie => json!({"angie_cd": f.angie_cd}),
             FishKind::Amp => json!({"confirm": f.clicks}),
             FishKind::Walter => {
                 json!({"punches": f.punches, "cool": f.tired, "awake": f.tired == 0})
@@ -179,17 +178,16 @@ fn stinky(r: &mut Reg) {
         let i = pet_at(&mut b, 0, 100, 0);
         add_coin(&mut b, 300, 370, 1);
         let mut n = 0;
-        let mut evs = Vec::new();
+        b.events.clear();
+        // `H.run`: the tick, then the pet's update with its effects.
         while !b.coins.is_empty() && n < 800 {
-            let out = pet_tick(&mut b, i);
-            if out.picked.is_some() {
-                evs.push(json!({"type": "coin"}));
-            }
+            b.advance_clock();
+            b.update_pet_only(i);
             n += 1;
         }
         let p = &b.pets[i];
-        // No "earned" counter or coin-event details here.
-        json!({"ticks": n, "money": b.money, "x": p.x, "vx": p.vx, "events": evs})
+        json!({"ticks": n, "money": b.money, "earned": b.remaster_state.earned, "x": p.x, "vx": p.vx,
+            "events": crate::reg::events_json(&b.events)})
     });
     r.run(912, || {
         let mut b = lab(4, 1);

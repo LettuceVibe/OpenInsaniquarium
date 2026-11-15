@@ -569,7 +569,13 @@ pub fn register(r: &mut Reg) {
                     "birth_thr": f.coin_interval, "progress": f.growth}));
             }
         }
-        json!({"steps": out})
+        // The board's side of the growth (a tank-4 board, nothing unlocked).
+        let mut b = empty(4, 4, 1);
+        b.shop.lock_all();
+        for s in std::mem::take(&mut t.stage_ups) {
+            b.stage_up_only(s);
+        }
+        json!({"steps": out, "unlocked": unlocked(&b)})
     });
     r.skip(407, Skip::RemasterOnly, "tank-6 Bubblefin");
 

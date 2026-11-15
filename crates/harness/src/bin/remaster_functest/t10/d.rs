@@ -85,9 +85,13 @@ fn bonus(tank: i32, collect: bool) -> Value {
 /// every 4, take resting coins (by clicking them; hover-collect is remaster
 /// only). Our board's hint dialogs are dismissed as soon as they allow it.
 fn script(tank: i32, stage: i32) -> Value {
-    let mut b = level(100 + tank as u64 * 10 + stage as u64, tank, stage);
+    let seed = 100 + tank as u64 * 10 + stage as u64;
+    let mut b = level(seed, tank, stage);
     b.wave_countdown = 500;
     let mut ev = Vec::new();
+    // Every 300 ticks. The remaster's `digest` (an md5 of the Godot board
+    // dictionary's JSON) has no counterpart and is left out.
+    let mut marks = Vec::new();
     for i in 0..900 {
         if b.dialog.is_some() && !is_over(&b) {
             b.apply_inputs(&[Input::DismissDialog]);
@@ -122,9 +126,14 @@ fn script(tank: i32, stage: i32) -> Value {
             b.stamp_new();
         }
         ev.append(&mut b.take_events());
+        if i % 300 == 299 {
+            marks.push(json!({"tick": b.tick, "money": b.money, "fish": all_fish(&b), "food": b.foods.len(),
+                "coins": b.coins.len(), "aliens": b.aliens.len(), "draws": draws(seed, &b.rng)}));
+        }
     }
     ev.append(&mut b.take_events());
-    json!({"won": b.level_complete, "over": is_over(&b), "wave_count": b.waves, "events": ev_counts(&ev)})
+    json!({"won": b.level_complete, "over": is_over(&b), "wave_count": b.waves, "events": ev_counts(&ev),
+        "earned": b.remaster_state.earned, "marks": marks})
 }
 
 pub fn register(r: &mut Reg) {
@@ -142,13 +151,42 @@ pub fn register(r: &mut Reg) {
     });
     r.skip(467, Skip::RemasterOnly, "coin kind 21 is the tank-6 pearl cluster");
     for kind in 1..=20 {
-        // Sound names and Virtual Tank values (VT shells use `multiplier`) are not compared.
-        r.partial(446 + kind as u32, move || {
+        r.run(446 + kind as u32, move || {
+            // The pickup sound is the "coin" record's `snd`.
+            let snd = |ev: &[insaniquarium_sim::event::Event]| {
+                events_json(ev)
+                    .into_iter()
+                    .find(|e| e["type"] == "coin")
+                    .map_or(Value::Null, |e| e["snd"].clone())
+            };
             let mut b = quiet(5, 1, 2);
             b.coins.push(Coin::new(100, 200, kind));
             let res = b.click(110, 210);
             assert_eq!(res, ClickResult::CoinCollected);
-            json!({"value": Coin::new(100, 200, kind).value(), "shells": shells_for(kind), "draws": draws(5, &b.rng)})
+            // A Virtual Tank board (`mode` "virtual").
+            let mut v = quiet(5, 1, 2);
+            v.virtual_mode = true;
+            v.coins.push(Coin::new(100, 200, kind));
+            v.click(110, 210);
+            // A bonus-round board: the round's own collect.
+            let mut br = BonusRound::new(1, rng(5));
+            br.rules = crate::reg::RULES;
+            br.coins.push(insaniquarium_sim::bonus_round::BonusCoin {
+                x: 100.0,
+                y: 200.0,
+                ix: 100,
+                iy: 200,
+                kind,
+                vy: 0.0,
+                collected: false,
+                expire: 0,
+                anim: 0,
+            });
+            br.collect(0);
+            let c = Coin::new(100, 200, kind);
+            json!({"value": b.coin_value(&c), "virtual_value": v.coin_value(&c), "shells": shells_for(kind),
+                "sound": snd(&b.events), "virtual_sound": snd(&v.events), "bonus_sound": snd(&br.events),
+                "draws": draws(5, &b.rng)})
         });
     }
     r.skip(468, Skip::NoEquivalent, "pickup sound names are presentation (Sound::points variant from one draw, counted in T0447)");
@@ -354,12 +392,22 @@ pub fn register(r: &mut Reg) {
     });
     r.partial(502, || {
         let mut o = Map::new();
-        for (x, y) in [(100, 200), (99, 200), (171, 271), (172, 271), (171, 272)] {
+        for (x, y, slop) in [
+            (100, 200, 0),
+            (99, 200, 0),
+            (171, 271, 0),
+            (172, 271, 0),
+            (171, 272, 0),
+            (95, 195, 5),
+            (94, 195, 5),
+            (176, 276, 5),
+            (177, 276, 5),
+        ] {
             let mut b = quiet(1, 1, 2);
             b.money = 0;
             b.coins.push(Coin::new(100, 200, 1));
-            b.click(x, y);
-            o.insert(format!("{x},{y} slop 0"), json!(b.coins[0].collected));
+            b.click_touch(x, y, slop);
+            o.insert(format!("{x},{y} slop {slop}"), json!(b.coins[0].collected));
         }
         Value::Object(o)
     });
@@ -419,7 +467,13 @@ pub fn register(r: &mut Reg) {
     r.partial(508, || {
         let mut b = empty(5, 5, 1);
         b.click(300, 200);
-        json!({"adventure_food": b.foods.len()})
+        assert_eq!(b.money, 200);
+        // A Virtual Tank board in tank 5 (`mode` "virtual").
+        let mut v = empty(5, 5, 1);
+        v.virtual_mode = true;
+        v.click(300, 200);
+        json!({"adventure_food": b.foods.len(), "mouse_down": b.feed_hold.is_some(),
+            "virtual_food": v.foods.len(), "virtual_money": v.money})
     });
     r.skip(509, Skip::NoEquivalent, "the bonus-round click (BonusRound::click) has no food or held-press path; shells: T0517-T0523");
     r.skip(510, Skip::NoEquivalent, "Amp's charged clicks crackle then zap (pet-amp.md), no confirmation step; covered by the Amp pet tests");

@@ -48,6 +48,14 @@ pub struct Starcatcher {
     /// remaster: the last non-zero vx (the remaster's `face`, 1.0 from the
     /// ctor; NT `update_penta`). Only the remaster update moves it.
     pub facing: f64,
+    /// remaster: `stage`, 0 from the ctor and never changed.
+    pub stage: i32,
+    /// remaster: how many times the fish list holds this body (`_revive_fish`
+    /// appends a revived one twice, so it updates twice a tick). 1 otherwise.
+    pub entries: u8,
+    /// remaster: a dead body still in the fish list (its second entry after
+    /// it starved or was eaten): it only starves on, nothing else.
+    pub ghost: bool,
 }
 
 /// What a Starcatcher's update asks the board to do.
@@ -68,6 +76,9 @@ fn is_star(c: &Coin) -> bool {
 }
 
 impl Starcatcher {
+    /// The 80 × 80 widget (the remaster's `w`, `h`).
+    pub const SIZE: i32 = 80;
+
     /// `Board::BuyStarcatcher` (`0x00545260`) up to the shadow: the x draw,
     /// then the ctor's 4 (y, divisor, hunger, mode); y is overwritten.
     pub fn bought(rng: &mut MtRand) -> Self {
@@ -110,6 +121,9 @@ impl Starcatcher {
             vt_id: 0,
             hunger_prev: None,
             facing: 1.0,
+            stage: 0,
+            entries: 1,
+            ghost: false,
         }
     }
 

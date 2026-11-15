@@ -53,6 +53,15 @@ pub struct Guppycruncher {
     pub eat_anim: i32,
     /// remaster: C25, the hunger at the start of the last update (`rprev`).
     pub hunger_prev: Option<i32>,
+    /// remaster: the last non-zero vx (`face`, 1.0 from the ctor; NT
+    /// `update_grubber`). Only the remaster update moves it.
+    pub facing: f64,
+    /// remaster: `stage`, 0 from the ctor and never changed.
+    pub stage: i32,
+    /// remaster: list entries, as `Starcatcher::entries`.
+    pub entries: u8,
+    /// remaster: a dead body still in the fish list, as `Starcatcher::ghost`.
+    pub ghost: bool,
 }
 
 /// What a Guppycruncher's update asks the board to do.
@@ -69,6 +78,9 @@ pub struct GrubOut {
 }
 
 impl Guppycruncher {
+    /// The 80 × 80 widget (the remaster's `w`, `h`).
+    pub const SIZE: i32 = 80;
+
     /// `Board::BuyGuppycruncher` (`0x00545430`): the x draw, then the
     /// ctor's 5 draws (y, divisor, hunger, mode, interval); y is
     /// overwritten to 65. `static`.
@@ -118,6 +130,10 @@ impl Guppycruncher {
             vt_id: 0,
             eat_anim: 0,
             hunger_prev: None,
+            facing: 1.0,
+            stage: 0,
+            entries: 1,
+            ghost: false,
         }
     }
 
@@ -361,6 +377,11 @@ impl Guppycruncher {
         }
         if self.eat_anim > 0 {
             self.eat_anim -= 1;
+        }
+        // remaster: the facing follows a non-zero vx (NT `update_grubber`).
+        #[allow(clippy::float_cmp)]
+        if self.vx != self.facing && self.vx != 0.0 && self.facing != 0.0 {
+            self.facing = self.vx;
         }
         self.anim = (self.anim + 1) % 20;
         self.cel = self.anim / 2;

@@ -144,10 +144,12 @@ impl BonusRound {
             // remaster: C04, `_coin_snd` on a bonus board: each sound
             // is gated to one per 3 ticks, and the points variant is
             // drawn only when its gate opens.
+            // `_coin_snd`'s table for every kind (the round itself only
+            // drops 1, 2, 4, 6 and 7).
             let (slot, sound) = match kind {
-                4 => (1, Sound::Diamond),
-                6 => (2, Sound::Pearl),
-                7 => (3, Sound::BonusCollect),
+                4 | 5 | 11 | 12 => (1, Sound::Diamond),
+                6 | 13 => (2, Sound::Pearl),
+                7 | 14 => (3, Sound::BonusCollect),
                 _ => (0, Sound::Points),
             };
             let tick = self.tick;

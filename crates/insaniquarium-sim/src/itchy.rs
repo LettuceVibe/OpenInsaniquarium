@@ -350,6 +350,11 @@ impl Fish {
         if idle_count {
             self.coin_timer += 1;
         }
+        // remaster: the glow phase of the pet animation (`_animate_pet`),
+        // on its non-turning ticks.
+        if ctx.remaster && self.turn_timer == 0 {
+            self.step_glow(ctx);
+        }
         if self.reverting {
             // Reverted at step 7: the update returned there; the board
             // replaces the pet with Presto at its widget spot, which the
@@ -370,10 +375,32 @@ impl Fish {
         if self.recharge != 0 {
             self.recharge -= 1;
         }
-        if self.presto && self.puff < crate::presto::PUFF {
+        // remaster: the puff (`c248`) runs only for a pet made by a change
+        // (`c230`), not for Presto himself.
+        let puffing = if ctx.remaster { self.changed } else { self.presto };
+        if puffing && self.puff < crate::presto::PUFF {
             self.puff += 1;
         }
         out
+    }
+
+    /// remaster: one step of the glow phase (`_glow_step`): Shrapnel +0.1,
+    /// Gumbo +0.1 while an alien or a Bilaterus is in, Amp +0.1 charged
+    /// and +0.5 not, Angie +0.01; at 1.0 or more it wraps to −1.0
+    /// (`docs/remaster-port/remaster-rules-m1.md` §1).
+    fn step_glow(&mut self, ctx: PetCtx<'_>) {
+        let step = match self.kind {
+            FishKind::Shrapnel => 0.1,
+            FishKind::Gumbo if !ctx.aliens.is_empty() || !ctx.heads.is_empty() => 0.1,
+            FishKind::Amp if self.coin_interval <= self.coin_timer => 0.1,
+            FishKind::Amp => 0.5,
+            FishKind::Angie => 0.01,
+            _ => return,
+        };
+        self.glow += step;
+        if self.glow >= 1.0 {
+            self.glow = -1.0;
+        }
     }
 
     /// A fish-shaped pet on tank 5 (remaster `_hunger_slot82` false and
@@ -1226,8 +1253,8 @@ impl Fish {
     fn update_blip(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         let mut out = PetFishOut::default();
         self.pre_update();
-        // remaster: C33, a Presto-made Blip (`c230`) never scans.
-        out.reveal_shop = ctx.reveal_due && !(ctx.remaster && self.presto);
+        // remaster: C33, a Presto-made Blip (`c230`, set only by a change) never scans.
+        out.reveal_shop = ctx.reveal_due && !(ctx.remaster && self.changed);
         self.swim_modes_calm();
         self.mode_timer += 1;
         self.reroll_timer += 1;
@@ -1247,6 +1274,7 @@ impl Fish {
     fn update_nimbus(&mut self, ctx: PetCtx<'_>, rng: &mut MtRand) -> PetFishOut {
         let mut out = PetFishOut::default();
         self.pre_update();
+        self.engaged = false;
         let food_ok = ctx.aliens.is_empty();
         let any = ctx.coins.iter().len() > 0 || !ctx.foods.is_empty();
         // remaster: C33, no chase at all while an alien is in.
@@ -1293,7 +1321,10 @@ impl Fish {
         if food_ok {
             for f in ctx.foods {
                 let d = dist(f.widget_x + 20, f.widget_y + 20);
-                if d < best && f.kind == 0 && f.motion == 0 {
+                // remaster: `_nimbus_target` skips a launched pellet for
+                // good (its `launch` never goes back to 0).
+                let launched = ctx.remaster && f.tossed;
+                if d < best && f.kind == 0 && f.motion == 0 && !launched {
                     best = d;
                     target = Some((f.widget_x, f.widget_y));
                 }
@@ -1309,6 +1340,8 @@ impl Fish {
                 target = Some((c.widget_x, c.widget_y));
             }
         }
+        // remaster: `_nimbus_seek` returns whether he had a target.
+        self.engaged = target.is_some();
         let Some((w, h)) = target else {
             // remaster: C33, his divisor stays 0.5.
             self.divisor = if ctx.remaster { 0.5 } else { 1.8 };
@@ -1373,6 +1406,7 @@ impl Fish {
                 (px - f64::from(f.widget_x + 20)).abs() < 30.0
                     && (py - f64::from(f.widget_y + 20)).abs() < 30.0
                     && f.motion == 0
+                    && !(ctx.remaster && f.tossed)
             })
         {
             out.toss_food = Some((i, (self.y - 30.0) as i32));
