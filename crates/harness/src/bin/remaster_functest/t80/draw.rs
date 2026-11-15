@@ -4,15 +4,37 @@ use super::*;
 use crate::reg::Skip;
 use insaniquarium_sim::Coin;
 
-/// An alien of `kind` made on 2-3: its health and widget size.
-fn alien_stats(kind: i32, blip: bool) -> Value {
+/// An alien of `kind` made on 2-3 at (300, 150) and set up as case `case` of the
+/// remaster's `_alien_cases` (its `turn`, `inv`, `atk`, `heal`, `col` are our `turn`, hit
+/// `cooldown` (Gus: his gulp), `fire_anim`, `invulnerable` and `cel`): its health, widget
+/// size and the frame's glows.
+fn alien_stats(kind: i32, case: u32) -> Value {
     let mut b = board(2, 3);
     let mut a = b.new_alien(300, 150, kind);
-    if blip {
-        b.add_pet(13);
-        a.health = a.max_health * 0.5;
+    match case {
+        1 => a.turn = 5,
+        2 => a.cooldown = 4,
+        3 => a.turn = -5,
+        4 => a.cooldown = 3,
+        5 => a.fire_anim = 3,
+        6 => a.fire_anim = 8,
+        7 | 8 => a.fire_anim = 5,
+        9 => a.invulnerable = true,
+        10 => {
+            a.invulnerable = true;
+            a.turn = 3;
+        }
+        15 => a.cel = 10,
+        16 => {
+            b.add_pet(13);
+            a.health = a.max_health * 0.5;
+        }
+        _ => {}
     }
-    json!({"hp": a.health, "size": [a.size(), a.size()]})
+    let mut out = json!({"hp": a.health, "size": [a.size(), a.size()]});
+    b.aliens.push(a);
+    out["glow"] = json!(glows(&b));
+    out
 }
 
 pub fn register(r: &mut Reg) {
@@ -28,16 +50,26 @@ pub fn register(r: &mut Reg) {
         if (22..=24).contains(&k) {
             r.skip(n, Skip::RemasterOnly, "tank-6 alien");
         } else {
-            r.partial(n, move || alien_stats(k, n == 3409));
+            r.partial(n, move || alien_stats(k, i as u32));
         }
     }
+    // The boss's glow as drawn, then with a hit flash (`inv` 5 = our cooldown) at 0 hp.
     r.partial(3410, || {
         let mut b = board(5, 1);
         b.wave_countdown = 2;
         for _ in 0..3 {
             b.step(&[]);
         }
-        json!({"hp0": b.boss.as_ref().map(|a| a.max_health)})
+        let boss_glows = |b: &Board| -> Vec<String> {
+            glows(b).into_iter().filter(|g| g.starts_with("boss")).collect()
+        };
+        let mut out = json!({"hp0": b.boss.as_ref().map(|a| a.max_health), "glow_normal": boss_glows(&b)});
+        if let Some(a) = &mut b.boss {
+            a.cooldown = 5;
+            a.health = 0.0;
+        }
+        out["glow_hit"] = json!(boss_glows(&b));
+        out
     });
     r.skip_range(
         3411,

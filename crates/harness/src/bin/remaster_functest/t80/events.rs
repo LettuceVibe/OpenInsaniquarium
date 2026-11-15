@@ -5,38 +5,69 @@ use crate::reg::Skip;
 use insaniquarium_sim::board::{Dialog, Input};
 use insaniquarium_sim::bonus_round::BonusRound;
 
-/// A wave of `kind` brought in on `tank`-`level`: the sounds of the tick it arrives.
+/// A wave of `kind` brought in on `tank`-`level` at (200, 150), the remaster event's
+/// position: the sounds of the tick it arrives, its warp holes, and the frame's glows with
+/// the first warp aged 0, 1, 4, 20, 34 and 35 ticks (our warp counter runs 36 → 0).
 fn arrival(tank: i32, level: i32, kind: i32) -> Value {
     let mut b = board(tank, level);
     if tank != 5 {
         b.wave_kind = kind;
     }
     b.wave_countdown = 2;
+    b.wave_a = (200, 150);
     for _ in 0..20 {
         b.step(&[]);
         if !b.aliens.is_empty() || !b.bilaterus.is_empty() || b.boss.is_some() {
-            return json!({"sounds": sounds(&b)});
+            let warps: Vec<Value> = b
+                .warps
+                .iter()
+                .map(|w| json!([f64::from(w.widget_x), f64::from(w.widget_y)]))
+                .collect();
+            let mut frames = Map::new();
+            for age in [0, 1, 4, 20, 34, 35] {
+                let Some(w) = b.warps.first_mut() else { break };
+                w.counter = 36 - age;
+                frames.insert(age.to_string(), json!(glows(&b)));
+            }
+            return json!({"sounds": sounds(&b), "warps": warps, "warp_glow_by_age_ticks": frames});
         }
     }
     json!({"sounds": null})
 }
 
-/// The remaster's bonus-round run: 160 idle ticks, then every 7th tick a click on the
-/// first open shell below y 120 (at most 12), until the round is won.
+fn round(g: &mut Game) -> &mut BonusRound {
+    match &mut g.screen {
+        Screen::BonusRound(r) => &mut r.round,
+        _ => panic!("not in the bonus round"),
+    }
+}
+
+/// The remaster's bonus-round run: 160 idle ticks, a click on the water, then every 7th
+/// tick a click on the first open shell below y 120 (at most 12), until the round is won;
+/// then the game runs on until the round hands over (the view's `level_done(true)`).
 fn bonus_run(tank: i32) -> Value {
     let mut b = BonusRound::new(tank, MtRand::new(SEED));
     b.rules = crate::reg::RULES;
     // The remaster's view runs on its 853-px wide tank (C42).
     b.extra = 213;
-    for _ in 0..160 {
-        b.step();
+    let mut g = game(tank, 6);
+    match &mut g.screen {
+        Screen::BonusRound(r) => r.round = b,
+        _ => panic!("tank {tank} level 6 is not a bonus round"),
     }
-    let mut out = json!({"coins_at_tick_160": b.coins.len()});
+    for _ in 0..160 {
+        g.step_bonus_round(&[]);
+    }
+    let mut out = json!({"coins_at_tick_160": round(&mut g).coins.len()});
+    round(&mut g).click(300, 200);
+    // The round has no tank board, so no pellet can drop.
+    out["food_after_click_on_water"] = json!(g.board().map_or(0, |b| b.foods.len()));
     let mut clicked = 0;
     let mut kinds = Map::new();
     let mut end = -1i64;
     for _ in 0..1400 {
-        b.step();
+        g.step_bonus_round(&[]);
+        let b = round(&mut g);
         if b.tick.is_multiple_of(7)
             && clicked < 12
             && let Some(c) = b.coins.iter().find(|c| !c.collected && c.iy > 120)
@@ -60,9 +91,21 @@ fn bonus_run(tank: i32) -> Value {
             break;
         }
     }
+    let b = round(&mut g);
     out["clicked_kinds"] = Value::Object(kinds);
     out["shells"] = json!(b.shells);
     out["end_tick"] = json!(end);
+    out["end_seconds"] = json!(elapsed(b.tick));
+    // `level_done(true)` once: the game leaves the round for the bonus screen.
+    let mut done = Vec::new();
+    for _ in 0..100 {
+        g.step_bonus_round(&[]);
+        if !matches!(g.screen, Screen::BonusRound(_)) {
+            done.push(matches!(g.screen, Screen::Bonus(_)));
+            break;
+        }
+    }
+    out["done"] = json!(done);
     out
 }
 
@@ -71,9 +114,9 @@ fn shop_button(tank: i32, slot: Slot) -> Value {
     let mut b = board(tank, 5);
     unlock_all(&mut b, 300_000);
     b.step(&[]);
-    let i = slot as usize;
     let before = kinds(&b);
-    let mut out = json!({"price_label": format!("${}", b.shop.price[i])});
+    let mut out = json!({"price_label": hud::price_text(&b, slot),
+        "slot_x": hud::slot_x(&b, slot).map(f64::from)});
     b.sounds.clear();
     b.purchase(slot);
     out["spent"] = json!(300_000 - b.money);
@@ -90,6 +133,10 @@ fn shop_button(tank: i32, slot: Slot) -> Value {
     out["state"] = json!({"food_quality": b.food_level, "food_capacity": b.max_food, "weapon": b.laser,
         "egg_pieces": b.egg_count, "potion_armed": b.potion_armed});
     out["hint"] = json!(hint(&b));
+    b.step(&[]);
+    out["price_label_after"] = json!(hud::price_text(&b, slot));
+    out["disabled_after"] = json!(hud::disabled(&b, slot));
+    // "icon_region": a rect in the remaster's own HD sprite sheets.
     out
 }
 
@@ -179,11 +226,13 @@ pub fn register(r: &mut Reg) {
         let mut prices = Vec::new();
         let mut last = Vec::new();
         for _ in 0..3 {
-            prices.push(format!("${}", b.shop.price[Slot::EggPiece as usize]));
+            prices.push(hud::price_text(&b, Slot::EggPiece));
             b.step(&[Input::Buy(Slot::EggPiece)]);
             last = sounds(&b);
         }
-        json!({"egg_pieces": b.egg_count, "money": b.money, "price_labels": prices, "sounds_last": last})
+        // "icon_regions": rects in the remaster's own HD sprite sheets.
+        json!({"egg_pieces": b.egg_count, "money": b.money, "price_labels": prices, "sounds_last": last,
+            "won": b.level_complete})
     });
     for (i, tank) in [1, 2, 3, 4].into_iter().enumerate() {
         r.partial(3279 + i as u32, move || bonus_run(tank));
@@ -266,13 +315,20 @@ pub fn register(r: &mut Reg) {
     r.partial(3320, || {
         let mut b = board(1, 5);
         unlock_all(&mut b, 300_000);
+        let (mut quality, mut quantity, mut laser) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..11 {
             b.step(&[]);
+            quality.push(hud::price_text(&b, FoodQuality));
+            let digit = hud::quantity_digit(&b).map_or(String::new(), |n| n.to_string());
+            quantity.push(format!("{digit}:{}", hud::price_text(&b, FoodQuantity)));
+            laser.push(hud::price_text(&b, Weapon));
             for s in [FoodQuality, FoodQuantity, Weapon] {
                 b.purchase(s);
             }
         }
+        // "laser_icon_x", "food_icon_y": rects in the remaster's own HD sprite sheets.
         json!({"final": {"food_quality": b.food_level, "food_capacity": b.max_food, "weapon": b.laser},
-            "spent": 300_000 - b.money, "hint": hint(&b)})
+            "spent": 300_000 - b.money, "hint": hint(&b),
+            "labels": {"quality": quality, "quantity": quantity, "laser": laser}})
     });
 }

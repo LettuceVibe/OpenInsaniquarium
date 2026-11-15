@@ -79,6 +79,10 @@ Pack format: `pack.txt` (`scale=N`), `<ID>.png` (N × the original), `wide/<ID>.
 - [x] The remaster's shop, messages and difficulty (`remaster-rules-shop.md`): the guppy slot
       unlocked from the start, its purchase rules and sounds, no Deluxe welcome lines, its hint
       chains, and its default "Normal" difficulty (`--difficulty normal|original`).
+- [x] The tank HUD and glow passes (`hud.md`): MAX and dimmed shop buttons, the food-quantity
+      number, the tank label colour by backdrop, the Destructor's fire flash, aliens drawn
+      at full size during their warp-in. Not done: the view's own effects (beams, sparks,
+      floating texts, alarm wash).
 
 ## Numbered remaster tests
 

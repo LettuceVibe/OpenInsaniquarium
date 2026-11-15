@@ -5,6 +5,7 @@
 pub mod assets;
 pub mod framediff;
 pub mod hd;
+pub mod hud;
 pub mod menus;
 pub mod players_store;
 pub mod render;

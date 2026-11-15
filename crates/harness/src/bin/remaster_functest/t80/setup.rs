@@ -10,7 +10,11 @@ fn level_start(tank: i32, level: i32) -> Value {
     let mut out = json!({
         "money": b.money, "fish": kinds(b), "pets": pet_count(b), "alien_type": b.wave_kind,
         "wave_timer": b.wave_countdown, "egg_pieces": b.egg_count, "slots": slots(b),
+        "bg": bg_name(b.tank), "can_save": g.can_save(), "difficulty": b.difficulty.code(),
+        "label_color": label_color(b.tank),
     });
+    // No counterpart: the remaster's 853-px wide view (`world_w`, `wallet_x`, C42), its
+    // game-speed setting (`speed`) and its mode clock label (`info_label`).
     for _ in 0..30 {
         g.step_tank(&[]);
     }
@@ -19,12 +23,24 @@ fn level_start(tank: i32, level: i32) -> Value {
     out["music"] = json!(music_name(&g.music));
     out["hud"] = hud(b);
     out["hint"] = json!(hint(b));
+    out["money_label"] = json!(hud::money_text(b.money));
+    out["elapsed"] = json!(elapsed(b.level_ticks));
     out
 }
 
 fn bonus_start(tank: i32) -> Value {
     let mut g = game(tank, 6);
     let bonus = matches!(g.screen, Screen::BonusRound(_));
+    // The round has no tank board: no fish, no money, no shop bar.
+    let b = g.board();
+    let mut out = json!({
+        "fish": b.map_or(0, fish_count),
+        "money": b.map_or(0, |b| b.money),
+        "slots": b.map_or(0, |b| slots(b).len()),
+        "can_save": g.can_save(),
+        "bg": bg_name(tank),
+    });
+    // "money_label": our bonus round draws no money counter.
     for _ in 0..20 {
         g.step_bonus_round(&[]);
     }
@@ -32,7 +48,10 @@ fn bonus_start(tank: i32) -> Value {
         Screen::BonusRound(b) => b.round.shells,
         _ => -1,
     };
-    json!({"bonus": bonus, "music": music_name(&g.music), "shells": shells})
+    out["bonus"] = json!(bonus);
+    out["music"] = json!(music_name(&g.music));
+    out["shells"] = json!(shells);
+    out
 }
 
 pub fn register(r: &mut Reg) {
@@ -137,8 +156,9 @@ pub fn register(r: &mut Reg) {
         for _ in 0..3 {
             g.step_tank(&[]);
         }
+        // "alarm": the remaster view's red alarm flash has no counterpart.
         json!({"calm": calm, "warning": warning, "warning_sounds": snds, "attack": music_name(&g.music),
-            "aliens": gb(&g).aliens.len()})
+            "aliens": gb(&g).aliens.len(), "warps": gb(&g).warps.len()})
     });
     r.skip(3092, Skip::RemasterOnly, "timed cheats");
     r.skip_range(

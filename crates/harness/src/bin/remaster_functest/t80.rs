@@ -12,6 +12,11 @@ mod events;
 mod input;
 mod setup;
 
+/// The app's HUD state and glow rules (Bevy-free, shared with `scene.rs`).
+#[allow(dead_code)]
+#[path = "../../../../insaniquarium-app/src/hud.rs"]
+mod hud;
+
 use crate::reg::Reg;
 use insaniquarium_sim::Board;
 use insaniquarium_sim::difficulty::Difficulty;
@@ -269,4 +274,61 @@ fn pet_ids(b: &Board) -> Vec<i32> {
 
 fn pet_count(b: &Board) -> usize {
     b.pets.len() + b.fish_pets.len()
+}
+
+/// Every fish in the tank (not the pets).
+fn fish_count(b: &Board) -> usize {
+    b.guppies.len()
+        + b.carnivores.len()
+        + b.breeders.len()
+        + b.ultravores.len()
+        + b.guppycrunchers.len()
+        + b.beetlemunchers.len()
+        + b.starcatchers.len()
+}
+
+/// The remaster's file name for one of our backdrop images: the same pictures, renamed
+/// (`GameData.VT_BACKDROPS` lists them in the original's order).
+fn bg_name(tank: i32) -> &'static str {
+    match hud::backdrop_images(tank).0 {
+        "IMAGE_AQUARIUM2" => "aquarium2",
+        "IMAGE_AQUARIUM3" => "aquarium_castle",
+        "IMAGE_AQUARIUM4" => "aquarium3",
+        "IMAGE_AQUARIUM5" => "aquarium4",
+        "IMAGE_AQUARIUM6" => "aquarium6",
+        _ => "aquarium1",
+    }
+}
+
+/// The tank label's colour as a Godot colour (0..1 RGBA).
+fn label_color(tank: i32) -> Value {
+    let [r, g, b] = hud::label_colour(tank);
+    json!([f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0, 1.0])
+}
+
+/// Seconds of play after `ticks` 28-ms ticks.
+fn elapsed(ticks: impl Into<i64>) -> f64 {
+    (ticks.into() * 28) as f64 / 1000.0
+}
+
+/// The remaster's sheet name for one of our images (the same art: `IMAGE_SYLV` is "sylv").
+fn sheet_name(sheet: &str) -> String {
+    sheet.trim_start_matches("IMAGE_").to_lowercase()
+}
+
+/// The frame's glows in the remaster's `H.glows` form ("sheet cC rR aA.AA"): the
+/// additive flashes over warps and aliens (`hud::creature_glows`).
+fn glows(b: &Board) -> Vec<String> {
+    hud::creature_glows(b)
+        .into_iter()
+        .map(|g| {
+            format!(
+                "{} c{} r{} a{:.2}",
+                sheet_name(g.sheet),
+                g.col,
+                g.row,
+                f64::from(g.alpha) / 255.0
+            )
+        })
+        .collect()
 }

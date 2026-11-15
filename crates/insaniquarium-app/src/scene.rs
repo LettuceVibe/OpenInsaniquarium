@@ -29,6 +29,7 @@ use sexy_core::image::Rgba;
 use sexy_core::resources::{Anim, AnimType, Manifest, Resource};
 
 use crate::assets::GameImages;
+use crate::hud::{self, alien_sheet};
 use crate::text::ImageFont;
 
 #[path = "vt_scene.rs"]
@@ -590,7 +591,7 @@ impl Fonts {
         let mut want: Vec<(String, bool)> = Slot::ALL
             .into_iter()
             .filter(|&s| b.shop.revealed[s as usize])
-            .map(|s| (price_text(b, s), true))
+            .map(|s| (hud::price_text(b, s), true))
             .collect();
         for (_, lines) in arrows(b) {
             for (t, _, _) in lines {
@@ -752,7 +753,7 @@ impl Fonts {
             let (Some(pos), true) = (b.shop.position[i], b.shop.revealed[i]) else {
                 continue;
             };
-            if let Some(img) = self.labels.get(&price_text(b, slot)) {
+            if let Some(img) = self.labels.get(&hud::price_text(b, slot)) {
                 let x = (BUTTON_X[pos] + (58 - img.width as i32) / 2) as f32;
                 text(
                     img,
@@ -790,12 +791,7 @@ impl Fonts {
         // baseline (15, 470), colour by backdrop (tank 1: (165, 140, 80)).
         // TODO(spec): bonus rounds and other modes print other labels.
         if let (Some((_, img)), Some(f)) = (&self.tank_label, &self.font) {
-            let colour = match b.tank {
-                2 => [220, 150, 150],
-                3 => [125, 200, 215],
-                4 => [60, 180, 80],
-                _ => [165, 140, 80],
-            };
+            let colour = hud::label_colour(b.tank);
             text(
                 img,
                 15.0 - 4.0,
@@ -1413,7 +1409,7 @@ fn shop_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool, cels: &mut Vec<C
     // disabled and always draw the up image.
     let hovered = cursor
         .and_then(|(x, y)| b.shop.hit(x, y))
-        .filter(|&s| !maxed(b, s) && b.dialog.is_none());
+        .filter(|&s| !hud::disabled(b, s) && b.dialog.is_none());
     for slot in Slot::ALL {
         let i = slot as usize;
         let (Some(pos), true) = (b.shop.position[i], b.shop.revealed[i]) else {
@@ -1427,7 +1423,12 @@ fn shop_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool, cels: &mut Vec<C
                 (true, false) => "IMAGE_MENUBTNO",
                 _ => "IMAGE_MENUBTNU",
             };
-            cels.push(Cel::new(art, 0, 0, bx, by, hud_z(0.0)));
+            // remaster: an unaffordable or MAXed button is dimmed
+            // ([`hud::dimmed`]).
+            let dim = hud::dimmed(b, slot);
+            let disc = Cel::new(art, 0, 0, bx, by, hud_z(0.0));
+            cels.push(if dim { disc.tint(hud::DIM_DISC) } else { disc });
+            let icons = cels.len();
             match slot {
                 Slot::Guppy => cels.push(Cel::new(
                     "IMAGE_SMALLSWIM",
@@ -1493,6 +1494,11 @@ fn shop_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool, cels: &mut Vec<C
                     hud_z(0.1),
                 )),
                 _ => {}
+            }
+            if dim {
+                for c in &mut cels[icons..] {
+                    *c = c.clone().tint(hud::DIM_ICON.0).alpha(hud::DIM_ICON.1);
+                }
             }
         }
         if (1..=6).contains(&pop) {
@@ -1894,36 +1900,13 @@ fn pet_cels(p: &Pet, z: f32, cels: &mut Vec<Cel>) {
     );
 }
 
-/// An alien kind's sprite sheet (`Alien::DrawSprite` @ `0x004dae20`,
-/// `DeadAlien` draw @ `0x004dddb0`): kinds 1–2 Sylvester, 3 Balrog.
-/// TODO(spec): the other kinds' sheets.
-fn alien_sheet(kind: i32) -> &'static str {
-    match kind {
-        3 => "IMAGE_BALROG",
-        4 => "IMAGE_GUS",
-        5 => "IMAGE_DESTRUCTOR",
-        // Tank 5 (remaster `ALIEN_SHEET`): the minis and Cyrax.
-        20 => "IMAGE_MINISYLV",
-        21 => "IMAGE_BOSS",
-        _ => "IMAGE_SYLV",
-    }
-}
-
-/// Sylvester and Balrog (alien-sylvester.md#71-alien).
-fn alien_cels(a: &Alien, z: f32, cels: &mut Vec<Cel>) {
-    // Gus's gulp (alien-kind4.md#71): row 2, column = the gulp counter,
-    // mirrored by vx even while turning; no white flash.
-    let gulp = a.kind == 4 && a.cooldown > 0;
-    let (row, col, mirror) = if gulp {
-        (2, a.cooldown, a.vx >= 0.0)
-    } else if a.turn != 0 {
-        (1, a.cel, a.turn > 0)
-    } else {
-        (0, a.cel, a.vx >= 0.0)
-    };
+/// Sylvester and Balrog (alien-sylvester.md#71-alien); the cel and its
+/// flash come from [`hud::alien_cel`] and [`hud::alien_glow`].
+fn alien_cels(a: &Alien, remaster: bool, z: f32, cels: &mut Vec<Cel>) {
+    let (col, row, mirror) = hud::alien_cel(a);
     let base = Cel::new(alien_sheet(a.kind), col, row, a.widget_x, a.widget_y, z).mirror(mirror);
     let size = a.size();
-    if a.warp > 0 {
+    if hud::alien_warping(a, remaster) {
         if a.warp > 9 {
             return;
         }
@@ -1936,15 +1919,14 @@ fn alien_cels(a: &Alien, z: f32, cels: &mut Vec<Cel>) {
         return;
     }
     cels.push(base.clone());
-    // A mini has no hit flash (remaster §2.11).
-    if a.cooldown > 0 && !matches!(a.kind, 4 | 20) {
+    if let Some(g) = hud::alien_glow(a, remaster) {
         cels.push(
             Cel {
                 z: z + 0.0001,
                 ..base
             }
             .additive()
-            .alpha(25 * a.cooldown),
+            .alpha(g.alpha),
         );
     }
 }
@@ -2035,34 +2017,10 @@ fn dead_alien_cels(d: &DeadAlien, z: f32, cels: &mut Vec<Cel>) {
     }
 }
 
-/// The food-quantity button's number: pellets after the next upgrade,
-/// `min(qty + 1, 9)`; none at MAX (`shop-bar.md#button-art`). Keyed with
-/// a `#` prefix in the label cache (it's a different font).
+/// The food-quantity button's number ([`hud::quantity_digit`]). Keyed
+/// with a `#` prefix in the label cache (it's a different font).
 fn quantity_text(b: &Board) -> Option<String> {
-    let i = Slot::FoodQuantity as usize;
-    (b.shop.revealed[i] && !maxed(b, Slot::FoodQuantity))
-        .then(|| format!("#{}", (b.max_food + 1).min(9)))
-}
-
-/// A slot at its cap: the button reads MAX and is disabled (`0x00534450`).
-fn maxed(b: &Board, slot: Slot) -> bool {
-    match slot {
-        Slot::FoodQuality => b.food_level >= 2,
-        Slot::FoodQuantity => b.max_food >= 9,
-        _ => false,
-    }
-}
-
-/// Button price text: `$n`, or MAX at a cap (`0x00534450`).
-fn price_text(b: &Board, slot: Slot) -> String {
-    let price = b.shop.price[slot as usize];
-    if maxed(b, slot) {
-        "MAX".into()
-    } else if price > 0 {
-        format!("${price}")
-    } else {
-        String::new()
-    }
+    hud::quantity_digit(b).map(|n| format!("#{n}"))
 }
 
 /// Header and body of a board dialog (`framework/dialog.md#board-dialogs`).
@@ -2291,17 +2249,8 @@ fn backdrop_cels(b: &Board, cels: &mut Vec<Cel>) {
     cels.push(Cel::new(mask, 0, 0, 0, 365, 0.03));
 }
 
-/// The backdrop `+0x3e8` SetupShop picks per tank (`0x00541200`): tanks
-/// 1, 2 → 1, 2; 3 → 4; 4 → 5; 5 → 6 (as the sim's Niko uses it). `static`.
-pub fn backdrop_images(tank: i32) -> (&'static str, &'static str) {
-    match tank {
-        2 => ("IMAGE_AQUARIUM2", "IMAGE_TANKMASK2"),
-        3 => ("IMAGE_AQUARIUM4", "IMAGE_TANKMASK4"),
-        4 => ("IMAGE_AQUARIUM5", "IMAGE_TANKMASK5"),
-        5 => ("IMAGE_AQUARIUM6", "IMAGE_TANKMASK6"),
-        _ => ("IMAGE_AQUARIUM1", "IMAGE_TANKMASK1"),
-    }
-}
+/// The backdrop `+0x3e8` SetupShop picks per tank ([`hud::backdrop_images`]).
+pub use crate::hud::backdrop_images;
 
 /// The tank: back to front as in `Board::RebuildZOrder` (board.md).
 fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
@@ -2349,7 +2298,9 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
             w.widget_y,
             z,
         ));
-        cels.push(Cel::new("IMAGE_WARPGLOW", f, 0, w.widget_x, w.widget_y, z + 0.0001).additive());
+        if let Some(g) = hud::warp_glow(w) {
+            cels.push(Cel::new(g.sheet, g.col, g.row, w.widget_x, w.widget_y, z + 0.0001).additive());
+        }
     }
     for f in &b.foods {
         cels.push(Cel::new(
@@ -2431,7 +2382,7 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
     // Cyrax (tank 5) and his health bar's tube; the bar itself is a text
     // layer (`Fonts::tank_text`).
     if let Some(boss) = &b.boss {
-        alien_cels(boss, boss_z(), &mut cels);
+        alien_cels(boss, b.rules.remaster, boss_z(), &mut cels);
         if boss.warp <= 9 {
             cels.push(Cel::new(
                 "IMAGE_HEALTHBARTUBE",
@@ -2444,7 +2395,7 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
         }
     }
     for (i, a) in b.aliens.iter().enumerate() {
-        alien_cels(a, 2.5 + i as f32 * 0.001, &mut cels);
+        alien_cels(a, b.rules.remaster, 2.5 + i as f32 * 0.001, &mut cels);
     }
     // Bilateruses (`+0xf4`) after the aliens.
     for (i, bil) in b.bilaterus.iter().enumerate() {

@@ -34,11 +34,20 @@ pub fn register(r: &mut Reg) {
         Skip::RemasterOnly,
         "keyboard controls (Space pause, Tab speed, Esc menu)",
     );
+    // "held" = the board's auto-feed hold (`feed_hold`, the remaster's `mouse_down`); the
+    // app drains the event queue after every step (`drain_events`), and sends `HoldEnd`
+    // when the button goes up.
     r.partial(3107, || {
         let mut b = board(1, 3);
-        b.click(300, 200);
+        b.apply_inputs(&[Input::Click { x: 300, y: 200 }]);
         let f = &b.foods[0];
-        json!({"money": b.money, "food": b.foods.len(), "food_xy": [f.x, f.y], "sounds": sounds(&b)})
+        let mut out = json!({"money": b.money, "food": b.foods.len(), "food_xy": [f.x, f.y],
+            "sounds": sounds(&b), "held": b.feed_hold.is_some()});
+        b.take_events();
+        out["events_left"] = json!(b.events.len());
+        b.apply_inputs(&[Input::HoldEnd]);
+        out["held_after_release"] = json!(b.feed_hold.is_some());
+        out
     });
     // "held" = the press reached the tank (here: dropped food). Through the
     // player's input path, which is where the view's y > 75 rule sits.
@@ -50,6 +59,7 @@ pub fn register(r: &mut Reg) {
         b.apply_inputs(&[Input::Click { x: 300, y: 76 }]);
         json!({"y75": y75, "y76": [b.foods.len(), b.foods.len() > n, b.money]})
     });
+    // "mouse": our board doesn't track the pointer (the remaster's hover tracking, T3113).
     r.partial(3109, || {
         let mut b = board(1, 3);
         b.apply_inputs(&[Input::SetPaused(true), Input::Click { x: 300, y: 200 }]);
@@ -114,7 +124,8 @@ pub fn register(r: &mut Reg) {
         b.add_pet(23);
         let (x, y) = last_pet_centre(&b);
         b.click(x, y);
-        json!({"food": b.foods.len(), "sounds": sounds(&b)})
+        let w = b.fish_pets.last().unwrap();
+        json!({"food": b.foods.len(), "sounds": sounds(&b), "eat": w.eat_timer, "glove": w.glove.is_some()})
     });
     r.partial(3121, || {
         let mut b = board(2, 3);
@@ -138,7 +149,8 @@ pub fn register(r: &mut Reg) {
         b.apply_inputs(&[Input::RightClick { x: 5, y: 400 }]);
         let food = b.foods.len();
         b.apply_inputs(&[Input::RightClick { x, y }]);
-        json!({"menus": b.pet_dialog.is_some() as i32, "food": food})
+        let owned: Vec<usize> = (0..b.owned.len()).filter(|&i| b.owned[i]).collect();
+        json!({"menus": b.pet_dialog.is_some() as i32, "food": food, "owned": owned})
     });
     // Owned: Presto and the four store pets; the remaster picks Walter from the menu.
     r.partial(3123, || {
