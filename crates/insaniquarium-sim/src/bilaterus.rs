@@ -528,16 +528,21 @@ impl Bilaterus {
         }
         if let Some(t) = &mut self.tail {
             t.update_tail(self.bones[5].as_leader());
-            // The tail head's draw (`0x004e42c0`) records which side of
-            // bone 5 it is on while close to it; the next flip aims by it
-            // (alien-kind8.md#9).
+        }
+        self.record_tail_side();
+        WormStep {
+            died: self.lead.health <= 0.0,
+        }
+    }
+
+    /// The tail head's draw (`0x004e42c0`) records which side of bone 5 it
+    /// is on while close to it; the next flip aims by it (alien-kind8.md#9).
+    pub fn record_tail_side(&mut self) {
+        if let Some(t) = &mut self.tail {
             let d = t.x - self.bones[5].x;
             if -30.0 < d && d < 36.0 {
                 t.left_of_tail = d < 0.0;
             }
-        }
-        WormStep {
-            died: self.lead.health <= 0.0,
         }
     }
 

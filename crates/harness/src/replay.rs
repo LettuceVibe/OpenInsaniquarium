@@ -649,6 +649,7 @@ pub fn board_from_capture(t: &Trace) -> Result<Board, ReplayError> {
                 end: g("end"),
                 chain_kind: g("chain_kind"),
                 chain_count: g("chain_count"),
+                front_kind: g("chain_kind"),
                 done: false,
             });
         }
@@ -838,6 +839,21 @@ pub fn bilaterus_bone_from_raw(b: &[u8]) -> Bone {
     }
 }
 
+/// The worms of a snapshot. An `exact` capture reads before the tick's draw,
+/// which is what writes the tail head's side; the sim has already applied it.
+fn worms_from_snapshot(s: &Snapshot, exact: bool) -> Vec<Bilaterus> {
+    raw_list(s, "bilaterus")
+        .iter()
+        .map(|b| {
+            let mut w = bilaterus_from_raw(b);
+            if exact && w.warp == 0 {
+                w.record_tail_side();
+            }
+            w
+        })
+        .collect()
+}
+
 /// A worm from the capture's concatenated bytes (`tools/ce_capture.lua`):
 /// the worm (`0x178`), lead head, tail head (zeros once lost, `0x208`
 /// each), then the six bones (`0x1f0` each).
@@ -1008,10 +1024,7 @@ pub fn load_drawn_lists(board: &mut Board, t: &Trace) {
         .iter()
         .map(|b| missile_from_raw(b))
         .collect();
-    board.bilaterus = raw_list(first, "bilaterus")
-        .iter()
-        .map(|b| bilaterus_from_raw(b))
-        .collect();
+    board.bilaterus = worms_from_snapshot(first, t.header.exact);
 }
 
 pub fn breeder_from_raw(b: &[u8]) -> insaniquarium_sim::breeder::Breeder {
@@ -1435,9 +1448,9 @@ pub fn decode_capture(t: &Trace) -> Trace {
                     .map(|b| missile_json(&missile_from_raw(b)))
                     .collect();
                 s.state.insert("debris".into(), Value::Array(debris));
-                let worms = raw_list(&s, "bilaterus")
+                let worms = worms_from_snapshot(&s, t.header.exact)
                     .iter()
-                    .map(|b| bilaterus_json(&bilaterus_from_raw(b)))
+                    .map(bilaterus_json)
                     .collect();
                 s.state.insert("bilaterus".into(), Value::Array(worms));
                 let larvae = raw_list(&s, "larva")
@@ -2900,6 +2913,11 @@ fn artifact_plan(
         return ArtifactPlan::default();
     };
     let target = t.snapshots.iter().find(|s| s.tick == target_tick);
+    if then.is_none()
+        && let Some(plan) = target.and_then(|s| plan_from_sparks(board, inputs, s, want))
+    {
+        return plan;
+    }
     let fits = |b: &Board, carried: &[i64]| {
         let snap = snapshot(b);
         target.is_none_or(|e| {
@@ -3037,6 +3055,61 @@ fn artifact_plan(
         }
     }
     debris_fit.or(first).unwrap_or_default()
+}
+
+/// The artifact plan read off the capture's own sparks: each effect shot
+/// keeps the `rand(200)` it drew, right after the possible delay draw, so the
+/// first spark whose `r` differs from ours is one that drew a delay. One step
+/// per delayed spark, where [`artifact_plan`]'s search doubles with every
+/// spark. `None` if the result isn't the capture's (position, sparks).
+fn plan_from_sparks(
+    board: &Board,
+    inputs: &[Input],
+    target: &Snapshot,
+    want: usize,
+) -> Option<insaniquarium_sim::alien::ArtifactPlan> {
+    let sparks: Vec<(i64, i64, i64)> = target
+        .state
+        .get("shots_full")?
+        .as_array()?
+        .iter()
+        .map(|v| {
+            let g = |i: usize| v.get(i).and_then(Value::as_i64).unwrap_or(0);
+            (g(0), g(5), g(4))
+        })
+        .collect();
+    let mut old = board.shots.clone();
+    old.retain_mut(Shot::update);
+    let mut plan = insaniquarium_sim::alien::ArtifactPlan::default();
+    for _ in 0..=sparks.len() {
+        let mut b = board.clone();
+        b.artifacts = plan.clone();
+        b.step(inputs);
+        if b.shots.len() != sparks.len() {
+            return None;
+        }
+        let miss =
+            b.shots.iter().zip(&sparks).position(|(s, w)| {
+                (i64::from(s.kind), i64::from(s.widget_x), i64::from(s.r)) != *w
+            });
+        let Some(j) = miss else {
+            return (b.rng.state().1 == want).then_some(plan);
+        };
+        let (s, w) = (&b.shots[j], sparks[j]);
+        // Only a different `r` is a delay draw; click shots (kind 0) have none.
+        if j < old.len() || s.kind == 0 || (s.kind.into(), s.widget_x.into()) != (w.0, w.1) {
+            return None;
+        }
+        let i = b.shots[old.len()..j].iter().filter(|s| s.kind != 0).count();
+        if plan.delay_draws.len() <= i {
+            plan.delay_draws.resize(i + 1, false);
+        }
+        if plan.delay_draws[i] {
+            return None;
+        }
+        plan.delay_draws[i] = true;
+    }
+    None
 }
 
 /// The capture's app-RNG position at `tick`.

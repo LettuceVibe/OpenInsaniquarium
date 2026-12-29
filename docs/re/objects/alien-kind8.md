@@ -286,7 +286,7 @@ Unlike an alien's eat hook, it changes no health and has no cooldown. Bite timin
 
 `traced` (`tank_4_bilaterus`): the start flip, the timer flip at clock 2183 and the death flip at 2466.
 
-**Where `+0x15c` also comes from** (`traced`): the tail head's draw (`0x004e42c0`) sets it every frame while the head is close to bone 5. With `d = tail.x − bone5.x`, if `−30 < d < 36` then `+0x15c = (d < 0)`. The next flip aims the new lead by it (step 4.1). Runs at spawn (on an even final draw), every 1000 ticks while both heads live, and when the first head dies.
+**Where `+0x15c` also comes from** (`traced`): the tail head's draw (`0x004e42c0`) sets it every frame while the head is close to bone 5. With `d = tail.x − bone5.x`, if `−30 < d < 36` then `+0x15c = (d < 0)`. A capture read between the update and the draw (`exact`, `crates/harness/README.md`) shows it one tick late, so the harness applies the rule to those snapshots (`tank5-1_vm_01`). The next flip aims the new lead by it (step 4.1). Runs at spawn (on an even final draw), every 1000 ticks while both heads live, and when the first head dies.
 
 1. Swap the lead and tail head pointers (the swap happens before the null check). If one of them is null, stop here. That never happens on the three call paths: the timer flip needs both heads, and the death flip runs before the tail is cleared.
 2. New lead: byte `+0x15e` = 1. New tail: 0. Negate both heads' turn timers. Set both heads' vx = 0.

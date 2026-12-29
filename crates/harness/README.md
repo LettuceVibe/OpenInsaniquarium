@@ -3,7 +3,7 @@
 The proof of fidelity: same starting state and same inputs give the same state, tick by tick, in the original and in `insaniquarium-sim`.
 
 ```
-original game ──CE per-tick capture (tools/ce_capture.lua)──▶ trace.jsonl
+original game ──per-tick capture (tools/py_capture.py)──────▶ trace.jsonl
                                                                    │
             harness::replay: rebuild Board from the first          │
             snapshot's raw object bytes + RNG states, infer        │
@@ -39,9 +39,12 @@ Traces are **stored zstd-compressed** (`*.trace.jsonl.zst`, about 50× smaller: 
 - `build`: SHA-256 of the original exe the trace came from (or the sim's git revision).
 - `start_tick`: the `update_count` (`app+0x484`) of the first snapshot.
 - `rng`: full generator state at `start_tick`. If `mti == 624` and the state equals `SRand(mt[0])`, `{"seed": mt[0]}` is enough (see `docs/re/framework/rng.md`).
+- `exact` (optional, default false): written by `tools/py_capture.py`. Every snapshot was read with the game stopped at the end of its logic update, so none is missing or half done. The replay then masks nothing for gaps, torn reads or mid-frame clicks. Two things follow from the reading point:
+  - A click handled after update T first shows in snapshot T + 1.
+  - The snapshot comes **before** that tick's draw. State that the original writes while drawing shows one tick late (the Bilaterus tail's side, `alien-kind8.md` §9), and the harness corrects it when decoding.
 - `fields`: which fields this trace captured. The diff only compares fields both sides captured.
 
-### Snapshot (lines 2…), as written by `ce_capture.lua`
+### Snapshot (lines 2…), as written by `py_capture.py` and `ce_capture.lua`
 
 ```json
 {"tick":1234,
@@ -52,7 +55,7 @@ Traces are **stored zstd-compressed** (`*.trace.jsonl.zst`, about 50× smaller: 
  "rng_mti":{"app":17,"global":6}}
 ```
 
-- `tick`: the app update counter (`app+0x484`) after the update completed. The capture polls faster than the 28 ms tick and records each new tick once.
+- `tick`: the app update counter (`app+0x484`) after the update completed. `py_capture.py` stops the game there. The older `ce_capture.lua` polls faster than the 28 ms tick and records each new tick once, but misses ticks when the game runs several back to back.
 - `raw`: full object bytes, so the harness decodes fields itself (`harness::replay::{fish,food,coin}_from_raw`) and new fields need no re-capture.
 - `rng_mti`: the generators' `mti` index. It's a cheap strong check: an extra or missing draw shows up before any visible state differs. The sim side compares only `app` (see `docs/re/sim/board.md`: the global stream is consumed by unmodelled cosmetic bubbles).
 - Floats are written with `%.17g` and parsed with serde_json's `float_roundtrip`, so doubles survive bit-exactly.
@@ -64,6 +67,8 @@ Versioning: any incompatible change bumps `version`. Readers reject versions the
 `diff(original, sim)` walks both traces in lockstep and reports the **first** divergence as `(tick, path, original_value, sim_value)`, e.g. `tick 1517 objects[fish#2].x: 311.75 != 311.5`. Floats compare exactly by default (we're aiming for bit-exact), and a per-field tolerance can be configured while a system is still converging.
 
 ## Capture runbook
+
+Use `tools/record.sh` with `TICKS=N` (`docs/re/dynamic-analysis.md`). The steps below are the older Cheat Engine way, for captures the script doesn't cover.
 
 1. Launch the inner game: `tools/run_inner_proton.sh` (if it exits silently, kill the stale prefix: `WINEPREFIX=<compatdata>/3320/pfx "<Proton>/files/bin/wineserver" -k`).
 2. Start CE as root (`docs/re/dynamic-analysis.md`), dismiss the "Proton target" and "Patreon or Trial" dialogs, and attach to `game.exe`.

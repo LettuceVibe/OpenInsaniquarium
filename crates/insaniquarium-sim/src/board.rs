@@ -320,6 +320,10 @@ pub struct BonusRound {
     /// `+0x2ac`, `+0x2b0`: the kind being chained (−1: none) and its count.
     pub chain_kind: i32,
     pub chain_count: i32,
+    /// The kind drawn and clicked in front of the other shells: the chain
+    /// kind when the z-order was last rebuilt
+    /// (bonus-round.md#which-shell-is-in-front).
+    pub front_kind: i32,
     /// The round is over: the game opens the bonus screen (`0x0054bf60`).
     pub done: bool,
 }
@@ -328,6 +332,11 @@ impl BonusRound {
     /// Seconds left for the "Time Remaining" line, never below 0.
     pub fn remaining(&self) -> i32 {
         (self.limit - self.elapsed).max(0)
+    }
+
+    /// Whether shells of `kind` sit in front of the other kinds.
+    pub fn in_front(&self, kind: i32) -> bool {
+        self.front_kind != -1 && kind == self.front_kind
     }
 }
 
@@ -456,6 +465,7 @@ impl Board {
             limit: base + level.clamp(1, 6) - 1,
             base_ms: 28 * b.level_ticks,
             chain_kind: -1,
+            front_kind: -1,
             ..Default::default()
         });
         b
@@ -516,13 +526,23 @@ impl Board {
             c.vy = f64::from(self.global_rng.next_range(10) as i32) / 10.0 * 3.0 + 1.0;
             self.coins.push(c);
         }
+        if let Some(r) = &mut self.bonus {
+            r.front_kind = r.chain_kind;
+        }
     }
 
     /// A click in a bonus round (`0x00543920` and the coin click
     /// `0x004e51f0` → chain `0x00545e20`, bonus-round.md#clicks-and-the-chain).
     fn click_bonus(&mut self, x: i32, y: i32) -> ClickResult {
         let ticks = self.level_ticks;
-        if let Some(i) = self.coins.iter().rposition(|c| !c.collected && c.hit(x, y)) {
+        let hit = |c: &Coin| !c.collected && c.hit(x, y);
+        let in_front = |c: &Coin| self.bonus.as_ref().is_some_and(|r| r.in_front(c.kind));
+        if let Some(i) = self
+            .coins
+            .iter()
+            .rposition(|c| in_front(c) && hit(c))
+            .or_else(|| self.coins.iter().rposition(hit))
+        {
             self.coins[i].collect();
             self.bonus_chain(i);
             return ClickResult::CoinCollected;
@@ -558,6 +578,9 @@ impl Board {
             r.chain_count = 0;
         }
         r.chain_count += 1;
+        // Adding the pop-up rebuilds the z-order, before a MAX CHAIN clears
+        // the chain kind.
+        r.front_kind = kind;
         let text = if r.chain_count < 10 {
             self.coins[i].multiplier = r.chain_count;
             // Straight through the sound manager (no throttle, no RNG); the
@@ -2227,11 +2250,7 @@ impl Board {
 
     /// The Destructor's volley (alien-kind5.md#32): up to three missiles,
     /// each at the farthest eligible fish without one; MISSLE once.
-    fn fire_volley(&mut self, a: usize, points: [(i32, i32); 3]) -> bool {
-        let (acx, acy) = (
-            self.aliens[a].widget_x.wrapping_add(80),
-            self.aliens[a].widget_y.wrapping_add(80),
-        );
+    fn fire_volley(&mut self, (acx, acy): (i32, i32), points: [(i32, i32); 3]) -> bool {
         let mut fired = false;
         for (n, &(x, y)) in points.iter().enumerate() {
             let Some((c, j)) = self.pick_target(acx, acy) else {
@@ -2348,11 +2367,7 @@ impl Board {
 
     /// Kind 6's volley (`alien-kind6.md#32`): up to 2 kind-1 missiles,
     /// each at the farthest eligible fish; sound `0x143` once.
-    fn fire_volley_k1(&mut self, a: usize, points: [(i32, i32); 3]) -> bool {
-        let (acx, acy) = (
-            self.aliens[a].widget_x.wrapping_add(80),
-            self.aliens[a].widget_y.wrapping_add(80),
-        );
+    fn fire_volley_k1(&mut self, (acx, acy): (i32, i32), points: [(i32, i32); 3]) -> bool {
         let mut fired = false;
         for &(x, y) in &points[..2] {
             let Some((c, j)) = self.pick_target(acx, acy) else {
@@ -2461,14 +2476,15 @@ impl Board {
             };
             // Kinds 5 and 6 fire while the tank has fish or a boss is in;
             // kind 6's pre-fire check is a PickTarget (alien-kind6.md#32).
+            // The volley aims from the centre before this tick's move reaches
+            // the widget, like the launch points (alien-kind5.md#61).
+            let centre = (
+                self.aliens[i].widget_x.wrapping_add(80),
+                self.aliens[i].widget_y.wrapping_add(80),
+            );
             let gate = crate::alien::FireGate {
                 has_prey: self.has_fish() || self.boss.is_some(),
-                has_target: self
-                    .pick_target(
-                        self.aliens[i].widget_x.wrapping_add(80),
-                        self.aliens[i].widget_y.wrapping_add(80),
-                    )
-                    .is_some(),
+                has_target: self.pick_target(centre.0, centre.1).is_some(),
             };
             self.aliens[i].finish_update(lunge, gate, &mut self.rng, &mut out);
             // Kind 7 inv→normal: clear the "Stop shooting!" message
@@ -2481,9 +2497,9 @@ impl Board {
             }
             if let Some(points) = out.volley {
                 let fired = if self.aliens[i].kind == 6 {
-                    self.fire_volley_k1(i, points)
+                    self.fire_volley_k1(centre, points)
                 } else {
-                    self.fire_volley(i, points)
+                    self.fire_volley(centre, points)
                 };
                 self.aliens[i].finish_volley(fired, &mut self.rng);
                 out.died = self.aliens[i].health <= 0.0;
@@ -5188,6 +5204,27 @@ mod tests {
             "new shells fall meanwhile"
         );
         assert_eq!((b.bonus.as_ref().unwrap().total, b.money), (paid, 200));
+    }
+
+    /// bonus-round.md#which-shell-is-in-front: overlapping shells of the
+    /// chained kind take the click before newer shells of other kinds.
+    #[test]
+    fn bonus_click_prefers_the_chained_kind() {
+        let mut b = Board::bonus_round(MtRand::new(1), MtRand::new(2), 1, 6);
+        b.click(300, 200);
+        b.coins.clear();
+        for kind in [4, 4, 1] {
+            b.coins.push(Coin::new(100, 100, kind));
+        }
+        // No chain yet: the newest shell is on top.
+        b.click(136, 136);
+        assert!(b.coins[2].collected);
+        // A chain of kind 4 brings the other kind-4 shell over a new kind 1.
+        b.bonus.as_mut().unwrap().chain_kind = 4;
+        b.bonus.as_mut().unwrap().front_kind = 4;
+        b.coins.push(Coin::new(100, 100, 1));
+        b.click(136, 136);
+        assert!(b.coins[1].collected && !b.coins[3].collected);
     }
 
     fn tank() -> Board {

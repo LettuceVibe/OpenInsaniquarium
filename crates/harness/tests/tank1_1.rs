@@ -1541,6 +1541,37 @@ fn tank_5_1_boss() {
     }
 }
 
+/// Level 2-4 recorded in the VM. `vm_03` shows that a Destructor aims its
+/// volley from the widget before the tick's move (alien-kind5.md#61);
+/// `vm_04` and `vm_06` are `exact` captures, compared with nothing masked.
+#[test]
+fn tank_2_4_vm() {
+    for name in ["tank2-4_vm_03", "tank2-4_vm_04", "tank2-4_vm_06"] {
+        if captured(name) {
+            replay_level_tank(name, 2, 4);
+        }
+    }
+}
+
+/// Bonus round 1-6, an `exact` capture (`tank1-6_vm_01`): a click on two
+/// overlapping shells takes the chained kind, not the newest
+/// (bonus-round.md#which-shell-is-in-front).
+#[test]
+fn tank_1_6_bonus_round_vm() {
+    if captured("tank1-6_vm_01") {
+        replay_level_tank("tank1-6_vm_01", 1, 6);
+    }
+}
+
+/// Level 5-1, an `exact` capture (`tank5-1_vm_01`) with a summoned
+/// Bilaterus (boss.md, alien-kind8.md#9).
+#[test]
+fn tank_5_1_boss_vm() {
+    if captured("tank5-1_vm_01") {
+        replay_level_tank("tank5-1_vm_01", 5, 1);
+    }
+}
+
 /// Level 5-1, the summons the first recording didn't make and the lost
 /// fight (boss.md#7, #10, #11). The recorder patched the summon kind
 /// (`orig_mem.py summon=K`; the draw is still made):
@@ -1920,8 +1951,13 @@ fn replay_level_full(name: &str, tank: i32, level: i32, from_demo: bool, chunk: 
     } else {
         inferred_clicks(&t)
     };
-    inferred.dirty.extend(harness::replay::after_gaps(&t));
-    inferred.dirty.extend(harness::replay::torn_worms(&t));
+    if t.header.exact {
+        // Read between the update and the click: nothing to mask.
+        inferred.dirty.clear();
+    } else {
+        inferred.dirty.extend(harness::replay::after_gaps(&t));
+        inferred.dirty.extend(harness::replay::torn_worms(&t));
+    }
     // The pets zoo compares the Ultravore's coins: skip them on torn reads.
     let torn_coins: std::collections::BTreeSet<u32> = if name.starts_with("tank4-2_pets") {
         harness::replay::torn_coins(&t).into_iter().collect()

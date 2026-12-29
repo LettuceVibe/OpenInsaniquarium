@@ -50,6 +50,11 @@ pub struct Header {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demo: Option<String>,
     pub start_tick: u32,
+    /// Every snapshot was read with the game stopped at the end of its
+    /// update (`tools/py_capture.py`): none is missing or torn, and input
+    /// handled after update T first shows in snapshot T + 1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
     pub rng: BTreeMap<String, RngState>,
     #[serde(default)]
     pub fields: Vec<String>,
@@ -64,6 +69,7 @@ impl Header {
             build: build.into(),
             demo: None,
             start_tick,
+            exact: false,
             rng: BTreeMap::new(),
             fields: Vec::new(),
         }

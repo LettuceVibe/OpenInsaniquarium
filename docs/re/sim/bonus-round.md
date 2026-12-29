@@ -98,6 +98,16 @@ The chain:
 
 So ten same-kind shells in a row pay base × (1 + 2 + … + 9 + 25).
 
+### Which shell is in front
+
+`traced` (`tank_1_6_bonus_round_vm`, `tank1-6_vm_01`) for the click: with two shells under the cursor, the one of the chained kind is collected, though the other is newer. The addresses and the draw order are `static`.
+
+`RebuildZOrder` (`0x0053aa40`), after its normal `+0xa8` coin loop, checks the chain kind `+0x2ac` (`0x0053bbbd`). If it isn't −1, every coin of that kind is brought to front again, in list order (`0x0053bbca`–`0x0053bc41`). Clicks go to the frontmost widget, so shells of the chained kind lie over the others for clicking and for drawing. Within a group, the newest is in front.
+
+The order is that of the last rebuild, not of the current chain kind. In a bonus round these rebuild:
+- each shell spawn (`AddCoin`, `0x00544430`);
+- each chained click, through its pop-up text (`0x005444e0`, call at `0x00544581`). On a MAX CHAIN this comes before the chain kind is set to −1 (`0x00545fb8`), so that kind stays in front until the next spawn.
+
 ## Reward
 
 `confirmed`: after `tank1-6_bonus_01` the profile went from 804 to 1062 shells (+258, the round total). The overlay ctor's order is `static`. The bonus screen overlay ctor (`0x0051c8e0`), Adventure mode, tank ≠ 5: the "Bonus Reward" is the board's round total `+0x3f4`. It is added to the profile's shells (`0x00501200`, clamped to 0..9,999,999) when the overlay is built, after the profile has advanced past level 6.
@@ -118,5 +128,6 @@ The level label reads "Bonus Round".
 ## Implementation notes
 
 - `Board::bonus_round` builds the board: ctor draws, InitLevel values, setup above. `Board::update` runs the bonus block first, using `level_ticks` from before its increment, and skips the game-over check while `bonus`.
+- `BonusRound::front_kind` is the chain kind at the last rebuild. Clicks and the app's shell drawing use it.
 - The chain's text pop-up is modelled as a text coin (the same kind-16 object Presto's "Recharging..." uses). The particles and the per-chain pitch are presentation and not modelled.
 - `Game` opens the bonus screen when `Board::bonus_done` is set: profile advance, shells += round total, save.

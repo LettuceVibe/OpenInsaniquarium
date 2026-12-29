@@ -2894,8 +2894,10 @@ fn tank_cels(b: &Board, cursor: Option<(i32, i32)>, down: bool) -> Vec<Cel> {
         // Bonus round (bonus-round.md#shells-coin-in-bonus-mode, static):
         // `IMAGE_SHELLS` rows silver 0, gold 1, diamond 2, pearl 3 at
         // (+20, +20); the treasure is `IMAGE_MONEYBAG` at (+18, +18).
-        if b.bonus.is_some() {
-            let z = 3.0 + i as f32 * 0.001;
+        if let Some(r) = &b.bonus {
+            // The chained kind sits in front (bonus-round.md#which-shell-is-in-front).
+            let front = if r.in_front(c.kind) { 0.25 } else { 0.0 };
+            let z = 3.0 + front + i as f32 * 0.001;
             let (sheet, cel, row, d) = match c.kind {
                 1 | 8 => ("IMAGE_SHELLS", c.cel, 0, 20),
                 2 | 9 => ("IMAGE_SHELLS", c.cel, 1, 20),

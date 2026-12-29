@@ -113,6 +113,7 @@ board+0x110         (single widget; also slot 17)
 +0xbc Alien(sub 0x14)
 +0xd8 Shot
 +0xa8 Coin
++0xa8 Coin          (again, only the chained kind +0x2ac, in a bonus round; bonus-round.md#which-shell-is-in-front)
 +0xec Coin(sub)
 board+0x118 …       (single widgets, HUD overlays)
 ```

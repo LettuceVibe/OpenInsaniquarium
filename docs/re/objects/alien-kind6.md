@@ -66,7 +66,7 @@ Kind 6 uses a **pre-fire** animation: the fire_anim starts 15 ticks before the i
 1. `+0x1a4 += 1`. If `+0x1a4 ≤ +0x1a8`:
    - At `+0x1a4 == +0x1a8 − 15`: if `turn == 0` and a target exists (a `PickTarget` call, so Starcatchers, Guppycrunchers, Beetlemunchers and Breeders count; `static`, from `0x004fdd34`), set `fire_anim = 40` (start the pre-fire ping-pong animation, §3.3). If turning, subtract 2 from `fire_timer` to postpone.
    - Otherwise, stop.
-2. When `+0x1a4 > +0x1a8`: `PickTarget()` (`0x004e8df0`), the same farthest-fish algorithm as kind 5 (`alien-kind5.md` §6.1). If no target, skip. Otherwise:
+2. When `+0x1a4 > +0x1a8`: `PickTarget()` (`0x004e8df0`), the same farthest-fish algorithm as kind 5 (`alien-kind5.md` §6.1). The alien centre is the one before this tick's Resize, as there (`static` for kind 6). If no target, skip. Otherwise:
    1. The launch points depend on facing (`vx ≥ 0`):
 
       | Facing | Missile 1 (x, y) | Missile 2 (x, y) |
