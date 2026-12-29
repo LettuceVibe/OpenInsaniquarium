@@ -64,14 +64,14 @@ Replay with `replay_level(name, level, true)` in `tank1_1.rs`, which takes the i
 
 ### Recording with `tools/record.sh` (tank 2+, use this first)
 
-Scripted version of the routine below, as used for `tank2-4_stanley_01`. First full run of the script: `tank2-5_full_01` (2026-10-28), every click landed. Six tool calls, no screenshots unless something looks wrong:
+Scripted version of the routine below. No Cheat Engine and no screenshots unless something looks wrong:
 
 1. `tools/record.sh launch 2-4`: backs up the saves once (`re/backup/userdata-record`), sets the level, launches with `-record`, clicks the title, owns all 24 pets; prints the game PID.
-2. CE MCP `open_process <PID>`.
-3. Bash: `MONEY=2000 CD=400 tools/record.sh go <PID> "22" --guppies 6 --feed-first --no-egg --max-seconds 90` (pet ids separated by spaces; autoplay flags after). It runs in the background: waits 4 s, Adventure, picks the pets, Continue (and Yes on "Select more pets?" if fewer than 3), autoplay, then the money/countdown push 6 s into the level.
-4. **Immediately** CE `evaluate_lua`: `CAPTURE_OUT="/tmp/capture.jsonl"; CAPTURE_TICKS=6000; CAPTURE_GPOS="/tmp/gpos"; dofile("/home/three/fsf/aquarium/tools/ce_capture.lua")`. It times out after 30 s; that's expected. The capture starts on the main menu and runs through the pet screen (~500 ticks) into the level. 6000 ticks ≈ 60 s of game.
-5. Wait with `sleep` until `/tmp/capture.jsonl` has `CAPTURE_TICKS + 1` lines (no CE calls meanwhile). Check that the event happened by scanning the capture with a short python script, not with screenshots.
-6. `tools/record.sh quit`, then `tools/record.sh save <name>`; add the test (`replay_level_tank`) and run it.
+2. `TICKS=6000 MONEY=2000 CD=400 tools/record.sh go <PID> "22" --guppies 6 --feed-first --no-egg --max-seconds 170` (pet ids separated by spaces; autoplay flags after). It starts the capture (`tools/py_capture.py`) and then runs in the background: waits 4 s, Adventure, picks the pets, Continue (and Yes on "Select more pets?" if fewer than 3), autoplay, then the money/countdown push 6 s into the level. The capture starts on the main menu and runs through the pet screen (~500 updates) into the level. 6000 updates are 168 s of game (28 ms each).
+3. `tools/record.sh wait` until it prints `done: 6000 updates`. Check that the event happened by scanning `/tmp/capture.jsonl` with a short python script, not with screenshots.
+4. `tools/record.sh quit`, then `tools/record.sh save <name>`; add the test (`replay_level_tank`) and run it.
+
+**Why not the CE capture:** `ce_capture.lua` polls while the game runs. When the game falls behind it runs several updates back to back, and the poll misses some or reads one half done (`tank2-4_vm_01`: about 20 such jumps, first mismatch right after one). `py_capture.py` stops the game with a hardware breakpoint at the end of every logic update (`0x0048030f`) and reads it there, so there is nothing to miss, on a slow or busy machine too. It writes the same fields. It uses ptrace, so nothing else may be debugging the game meanwhile. Stop it early with a plain `kill`, never `kill -9`: it has to clear its breakpoint before it lets go of the game. Without `TICKS`, `go` leaves the capture to you (CE: `CAPTURE_OUT="/tmp/capture.jsonl"; CAPTURE_TICKS=6000; CAPTURE_GPOS="/tmp/gpos"; dofile("/home/three/fsf/aquarium/tools/ce_capture.lua")`, started at once; it times out after 30 s, which is expected).
 
 Bombs on a chosen victim: with Shrapnel in the tank, autoplay `--bomb-gekko <PID> N` pushes Shrapnel's bomb counter (only when `interval − counter > 110`, so the replay adopts the jump) while a Gekko is in the tank, up to N times; ce_capture.lua's gpos file has a `K x y hunger` line per Gekko for it to aim with. Used for `tank3-2_shrapnel_gekko_01` (one push was enough).
 

@@ -1,13 +1,14 @@
 #!/bin/bash
 # RE tooling only: record the original playing a level (game's own -record
-# demo + a CE capture), scripted so nothing is improvised.
+# demo + a state capture), scripted so nothing is improvised.
 # docs/re/dynamic-analysis.md "Recording with tools/record.sh" has the routine.
 #
 #   tools/record.sh launch T-L            backup saves, set level, launch -record; prints PID
-#   (CE MCP: open_process PID; then evaluate_lua with the capture, see docs)
-#   tools/record.sh go PID "ID ID.."|- [autoplay args...]   (- = no pet screen, 5-1)
+#   TICKS=N tools/record.sh go PID "ID ID.."|- [autoplay args...]   (- = no pet screen, 5-1)
 #                                         in the background: Adventure, pick pets on the
-#                                         pet screen, Continue, autoplay; returns at once
+#                                         pet screen, Continue, autoplay; returns at once.
+#                                         TICKS=N also captures N updates (tools/py_capture.py)
+#   tools/record.sh wait                  until that capture is done (returns after 9 min at most)
 #   tools/record.sh quit                  Resume/Menu/Back/Leave, then Quit the game
 #                                         (HATCH=1: after a won 5-1, hatch -> credits -> menu)
 #   tools/record.sh save NAME             demo + capture into traces/, restore saves
@@ -21,6 +22,13 @@ D="$HOME/.steam/debian-installation/steamapps/compatdata/3320/pfx/drive_c/Progra
 BK="$REPO/re/backup/userdata-record"
 CAP=/tmp/capture.jsonl
 click() { tools/orig_click.sh "$1" "$2" 150; }
+
+# The game itself, not a shell or wrapper whose command line mentions it.
+game_pid() {
+  { pgrep -f 'game.exe -changedir' || true; } | while read -r p; do
+    if tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | grep -q '^C:'; then echo "$p"; fi
+  done | head -1
+}
 
 # Pet button centre on the pet screen (screens/pet-screen.md#layout).
 pet_xy() {
@@ -41,8 +49,7 @@ launch)
   rm -f "$D/userdata/adv1.dat"
   (setsid tools/run_inner_proton.sh -record >/tmp/orig.log 2>&1 &)
   sleep 20
-  PID=$(pgrep -f 'game.exe -changedir' | while read p; do
-    tr '\0' ' ' </proc/$p/cmdline | grep -q '^C:' && echo $p; done | head -1)
+  PID=$(game_pid)
   click 318 431   # title "Click here to play" -> main menu
   sleep 4
   sudo python3 tools/orig_mem.py "$PID" owned=all quiet >/dev/null
@@ -50,8 +57,14 @@ launch)
   ;;
 go)
   PID=$2; PETS=$3; shift 3
+  sudo rm -f /tmp/gpos
+  if [ -n "${TICKS:-}" ]; then
+    sudo rm -f "$CAP" /tmp/cap.log
+    sudo python3 tools/py_capture.py "$PID" "$TICKS" "$CAP" /tmp/gpos >/tmp/cap.log 2>&1 &
+    disown
+  fi
   (
-    sleep 4; sudo rm -f /tmp/gpos
+    sleep 4
     click 465 90; sleep 3                     # Adventure -> pet screen
     if [ "$PETS" != "-" ]; then               # "-": no pet screen (tank 5)
       n=0
@@ -68,7 +81,12 @@ go)
     ((${#args[@]})) && sudo python3 tools/orig_mem.py "$PID" "${args[@]}" quiet
   ) >/tmp/go.log 2>&1 &
   disown
-  echo "started; now start the CE capture (it must begin within 4 s)"
+  if [ -n "${TICKS:-}" ]; then echo "started, capturing $TICKS updates"
+  else echo "started; now start the CE capture (it must begin within 4 s)"; fi
+  ;;
+wait)
+  for _ in $(seq 540); do pgrep -f '[p]y_capture.py' >/dev/null || break; sleep 1; done
+  pgrep -f '[p]y_capture.py' >/dev/null && echo "still capturing: wait again" || cat /tmp/cap.log
   ;;
 quit)
   pkill -f '[a]utoplay_tank11' || true
@@ -79,7 +97,7 @@ quit)
     click 573 17; sleep 1.5; click 314 300; sleep 1.5; click 244 285; sleep 3
   fi
   click 556 426; sleep 2; click 244 258; sleep 8
-  pgrep -f 'game.exe -changedir' >/dev/null && echo "game still running: screenshot it" || echo "game quit"
+  [ -n "$(game_pid)" ] && echo "game still running: screenshot it" || echo "game quit"
   ;;
 save)
   N=$2
@@ -94,5 +112,5 @@ sys.stdout.write(''.join(out))" | zstd -q -f -o "traces/original/$N.trace.jsonl.
   cp "$BK"/*.dat "$D/userdata/"; rm -f "$D/userdata/adv1.dat"
   ls -la "traces/demos/$N.dmo" "traces/original/$N.trace.jsonl.zst"
   ;;
-*) sed -n 2,14p "$0"; exit 1 ;;
+*) sed -n 2,17p "$0"; exit 1 ;;
 esac

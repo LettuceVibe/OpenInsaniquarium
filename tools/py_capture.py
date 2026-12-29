@@ -1,68 +1,120 @@
 #!/usr/bin/env python3
-"""RE tooling only: per-tick state capture via /proc/PID/mem, bypassing CE.
-Drop-in replacement for ce_capture.lua when CE is unavailable.
+"""RE tooling only: capture the original's state after every logic update.
 
 Usage: sudo python3 tools/py_capture.py <pid> [ticks] [out] [gpos]
   pid:   game process PID
-  ticks: number of ticks to capture (default 6000)
+  ticks: number of updates to capture (default 6000)
   out:   output file (default /tmp/capture.jsonl)
-  gpos:  gpos file for autoplay (default /tmp/gpos)
+  gpos:  state file for tools/autoplay_tank11.py (default /tmp/gpos)
+
+Same fields as ce_capture.lua, but it doesn't poll. A hardware breakpoint
+(ptrace, debug register 0 of the game's main thread) stops the game at the
+end of SexyAppBase::UpdateApp; the state is read while it is stopped. So no
+update is missed in a catch-up burst and no read is torn, however slow the
+machine is. Nothing is written into the game's memory.
+
+`tick` is the update count (app+0x484), as is `u`. Snapshots taken by
+ce_capture.lua use app+0x47c for `tick`; replays re-key by the board clock.
 """
-import json, struct, sys, time, os, tempfile
+import ctypes, json, os, signal, struct, sys
 
 pid = int(sys.argv[1])
 max_ticks = int(sys.argv[2]) if len(sys.argv) > 2 else 6000
 out_path = sys.argv[3] if len(sys.argv) > 3 else "/tmp/capture.jsonl"
 gpos_path = sys.argv[4] if len(sys.argv) > 4 else "/tmp/gpos"
 
-f = open(f"/proc/{pid}/mem", "rb", buffering=0)
-
 APP_PTR = 0x5EB680
 GLOBAL_RAND = 0x5EB928
+UPDATE_END = 0x48030F       # the `ret` of SexyAppBase::UpdateApp (0x4802d0)
+UPDATE_END_BYTES = b"\x5e\xc3"  # pop esi; ret, at UPDATE_END - 1
 
-def rd(a):
-    f.seek(a); return struct.unpack("<i", f.read(4))[0]
-def u32(a):
-    f.seek(a); return struct.unpack("<I", f.read(4))[0]
-def f64(a):
-    f.seek(a); return struct.unpack("<d", f.read(8))[0]
-def f32(a):
-    f.seek(a); return struct.unpack("<f", f.read(4))[0]
+mem = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
+
 def rb(a, n):
-    f.seek(a); return f.read(n)
-def hex_block(a, n):
-    return rb(a, n).hex()
+    b = os.pread(mem, n, a)
+    if len(b) != n: raise OSError(f"short read at {a:#x}")
+    return b
+def rd(a): return struct.unpack("<i", rb(a, 4))[0]
+def u32(a): return struct.unpack("<I", rb(a, 4))[0]
+def f64(a): return struct.unpack("<d", rb(a, 8))[0]
+def f32(a): return struct.unpack("<f", rb(a, 4))[0]
+def u8(a): return rb(a, 1)[0]
+def hex_block(a, n): return rb(a, n).hex()
 def vec_ptrs(vec):
     if not vec: return []
-    first, last = u32(vec + 4), u32(vec + 8)
-    if last < first or (last - first) > 4096: return []
-    return [u32(p) for p in range(first, last, 4)]
-
+    first, last = struct.unpack("<II", rb(vec + 4, 8))
+    if last <= first or last - first > 4096: return []
+    n = (last - first) // 4
+    return list(struct.unpack(f"<{n}I", rb(first, 4 * n)))
 def rand_state(base):
-    b = rb(base, 0x9c4)
-    mt = [struct.unpack_from("<I", b, 4*i)[0] for i in range(624)]
-    mti = struct.unpack_from("<I", b, 0x9c0)[0]
-    return mt, mti
+    return {"mt": list(struct.unpack("<624I", rb(base, 0x9c0))), "mti": rd(base + 0x9c0)}
 
-def rand_json(mt, mti):
-    return '{"mt":[' + ','.join(str(v) for v in mt) + '],"mti":' + str(mti) + '}'
-
-# MSVC std::map in-order walk
+# In-order walk of an MSVC std::map: header `head`, root +4, left +0,
+# right +8, isnil byte at nil_off.
 def map_nodes(head, nil_off):
     res = []
     if not head: return res
     def walk(n, depth):
-        if not n or n == head or depth > 64: return
-        try:
-            if rb(n + nil_off, 1)[0] != 0: return
-        except: return
+        if not n or n == head or depth > 64 or u8(n + nil_off): return
         walk(u32(n), depth + 1)
         res.append(n)
         walk(u32(n + 8), depth + 1)
-    try: walk(u32(head + 4), 0)
-    except: pass
+    walk(u32(head + 4), 0)
     return res
 
+# -- Breakpoint -------------------------------------------------------------
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_ulong] * 4
+libc.ptrace.restype = ctypes.c_long
+PT_POKEUSER, PT_CONT, PT_DETACH = 6, 7, 17
+PT_GETSIGINFO, PT_SEIZE, PT_INTERRUPT = 0x4202, 0x4206, 0x4207
+DEBUGREG = 848              # offsetof(struct user, u_debugreg), x86-64
+TRAP_HWBKPT = 4
+
+def ptrace(req, addr=0, data=0):
+    if libc.ptrace(req, pid, addr, data) == -1:
+        e = ctypes.get_errno()
+        raise OSError(e, f"ptrace {req:#x}: {os.strerror(e)}")
+
+def is_breakpoint(status):
+    if os.WSTOPSIG(status) != signal.SIGTRAP or status >> 16: return False
+    info = ctypes.create_string_buffer(128)
+    ptrace(PT_GETSIGINFO, 0, ctypes.addressof(info))
+    return struct.unpack_from("<i", info, 8)[0] == TRAP_HWBKPT
+
+class Gone(Exception): pass
+class Stop(Exception): pass
+
+def wait():
+    _, status = os.waitpid(pid, 0x40000000)  # __WALL
+    if not os.WIFSTOPPED(status): raise Gone
+    return status
+
+def resume(status):
+    """Continue, handing the game any signal that isn't ours."""
+    sig = 0 if status >> 16 or is_breakpoint(status) else os.WSTOPSIG(status)
+    ptrace(PT_CONT, 0, sig)
+
+def attach():
+    if rb(UPDATE_END - 1, 2) != UPDATE_END_BYTES:
+        sys.exit("not the reference build: no UpdateApp epilogue at %#x" % UPDATE_END)
+    ptrace(PT_SEIZE)
+    ptrace(PT_INTERRUPT)
+    status = wait()
+    ptrace(PT_POKEUSER, DEBUGREG, UPDATE_END)
+    ptrace(PT_POKEUSER, DEBUGREG + 7 * 8, 1)  # DR7: slot 0, execute
+    return status
+
+def detach(status):
+    """Clear the breakpoint: left set, the next update would crash the game."""
+    if status is None:
+        ptrace(PT_INTERRUPT)
+        status = wait()
+    sig = 0 if status >> 16 or is_breakpoint(status) else os.WSTOPSIG(status)
+    ptrace(PT_POKEUSER, DEBUGREG + 7 * 8, 0)
+    ptrace(PT_DETACH, 0, sig)
+
+# -- State ------------------------------------------------------------------
 LISTS = [
     (0xa0,"guppy"),(0xa4,"oscar"),(0xd4,"ultra"),(0xcc,"gekko"),(0xd0,"penta"),
     (0xc4,"grubber"),(0xc0,"breeder"),(0xb0,"pet_other"),(0xb4,"pet_fish"),
@@ -75,8 +127,8 @@ RAW_LISTS = [
     (0xac,"food",0x200),(0xa8,"coin",0x200),(0xe8,"coin_b",0x200),(0xec,"coin_c",0x200),
     (0xb8,"alien",0x210),(0xbc,"alien_b",0x210),(0xd8,"shot",0x170),(0x9c,"dead_alien",0x1a8),
     (0x98,"dead_fish",0x1a8),(0xf0,"warp",0x170),(0xb0,"pet_other",0x1d0),(0xb4,"pet_fish",0x268),
-    (0xe4,"shadow",0x170),(0xa4,"oscar",0x230),(0xd0,"penta",0x1b0),
-    (0xcc,"gekko",0x230),(0xc4,"grubber",0x1b0),(0xc0,"breeder",0x230),(0xc8,"larva",0x170),
+    (0xe4,"shadow",0x170),(0xa4,"oscar",0x230),(0xd0,"penta",0x1b0),(0xd4,"ultra",0x230),
+    (0xcc,"gekko",0x230),(0xc4,"grubber",0x1b0),(0xc0,"breeder",0x230),(0xc8,"larva",0x178),
     (0xdc,"missile",0x200),(0xe0,"missile_b",0x200),(0xf8,"special",0x200),
 ]
 SCREENS = [
@@ -84,252 +136,188 @@ SCREENS = [
     (0x818,"bonus"),(0x738,"selector"),(0x834,"help"),
 ]
 
-def num(v):
-    if v is None: return "null"
-    if isinstance(v, int): return str(v)
-    return f"{v:.17g}"
-
-def readString(addr, length):
-    try:
-        b = rb(addr, length)
-        return b.decode('ascii', errors='replace')
-    except: return ""
-
 def presentation(app):
-    parts = []
-    music = u32(app + 0x374)
-    tracks = []
+    music, tracks = u32(app + 0x374), []
     if music:
-        try:
-            for n in map_nodes(u32(music + 8), 0x41):
-                tracks.append('{"id":%d,"vol":%s,"fade":%s,"max":%s,"stop":%d,"h":%d}' % (
-                    rd(n + 0x10), num(f64(n + 0x20)), num(f64(n + 0x28)), num(f64(n + 0x30)),
-                    rb(n + 0x38, 1)[0], u32(n + 0x18)))
-        except: pass
-    parts.append('"music":{"track":%d,"order":%d,"tracks":[%s]}' % (
-        rd(app + 0x88c), rd(app + 0x890), ','.join(tracks)))
-    dialogs = []
-    try:
-        for n in map_nodes(u32(app + 0x328), 0x15):
-            dialogs.append(str(rd(n + 0xc)))
-    except: pass
-    parts.append('"dialogs":[%s]' % ','.join(dialogs))
-    screens = []
-    for off, name in SCREENS:
-        try:
-            p = u32(app + off)
-            if p: screens.append('"' + name + '"')
-        except: pass
-    parts.append('"screens":[%s]' % ','.join(screens))
-    # Hatch screen
-    try:
-        h = u32(app + 0x814)
-        if h:
-            parts.append('"hatch":{"t":%d,"pet":%d,"jx":%d,"jy":%d}' % (
-                rd(h + 0x94), rd(h + 0x98), rd(h + 0x9c), rd(h + 0xa0)))
-    except: pass
-    # Bonus screen
-    try:
-        bs = u32(app + 0x818)
-        if bs:
-            parts.append('"bonus":{"t":%d,"price":%d,"anim":%d,"purchased":%d}' % (
-                rd(bs + 0x28), rd(bs + 0xd0), rd(bs + 0xd4), rb(bs + 0xe0, 1)[0]))
-    except: pass
-    # Pet screen
-    try:
-        ps = u32(app + 0x80c)
-        if ps:
-            prof = u32(app + 0x8b8)
-            sel = []
-            for pid_i in range(24):
-                b = u32(ps + 0x9c + 4 * pid_i)
-                sel.append("%02x" % (rb(b + 0x130, 1)[0] if b else 0))
-            parts.append('"petscreen":{"raw":"%s","owned":"%s","chosen":"%s","buttons":"%s"}' % (
-                hex_block(ps, 0x200), hex_block(prof, 24), hex_block(prof + 0x5a, 24), ''.join(sel)))
-    except: pass
-    return "{" + ",".join(parts) + "}"
+        for n in map_nodes(u32(music + 8), 0x41):
+            tracks.append({"id": rd(n + 0x10), "vol": f64(n + 0x20), "fade": f64(n + 0x28),
+                "max": f64(n + 0x30), "stop": u8(n + 0x38), "h": u32(n + 0x18)})
+    pres = {
+        "music": {"track": rd(app + 0x88c), "order": rd(app + 0x890), "tracks": tracks},
+        "dialogs": [rd(n + 0xc) for n in map_nodes(u32(app + 0x328), 0x15)],
+        "screens": [name for off, name in SCREENS if u32(app + off)],
+    }
+    prof = u32(app + 0x8b8)
+    h = u32(app + 0x814)
+    if h:
+        pres["hatch"] = {"t": rd(h + 0x94), "pet": rd(h + 0x98), "jx": rd(h + 0x9c),
+            "jy": rd(h + 0xa0), "boss_y": rd(h + 0xa4)}
+        if prof:
+            pres["prof"] = {"tank": rd(prof + 0x1c), "level": rd(prof + 0x20),
+                "shells": rd(prof + 0x48), "owned": rd(prof + 0x18), "presto": u8(prof + 0x13),
+                "beaten": rd(prof + 0x50), "losses": rd(prof + 0x54), "completed": u8(prof + 0x59),
+                "progress": u8(prof + 0x58), "best51": rd(prof + 0x108)}
+    bs = u32(app + 0x818)
+    if bs:
+        pres["bonus"] = {"t": rd(bs + 0x28), "price": rd(bs + 0xd0), "anim": rd(bs + 0xd4),
+            "purchased": u8(bs + 0xe0)}
+    ps = u32(app + 0x80c)
+    if ps:
+        buttons = [u32(ps + 0x9c + 4 * i) for i in range(24)]
+        pres["petscreen"] = {"raw": hex_block(ps, 0x200), "owned": hex_block(prof, 24),
+            "chosen": hex_block(prof + 0x5a, 24),
+            "buttons": "".join("%02x" % (u8(b + 0x130) if b else 0) for b in buttons)}
+    return pres
 
-def write_gpos(app, board):
-    """Write state for autoplay (same format as ce_capture.lua)."""
-    try:
-        tmp = gpos_path + ".tmp"
-        with open(tmp, "w") as gf:
-            gf.write("S %d %d %d %d %d %d\n" % (
-                rb(board + 0x94, 1)[0], rd(board + 0x3f0), rd(board + 0x43c),
-                rb(board + 0x3a4, 1)[0], rb(board + 0x3a4 + 11, 1)[0],
-                len(vec_ptrs(u32(board + 0xac)))))
-            for g in vec_ptrs(u32(board + 0xa0)):
-                gf.write("G %d %d %d %d\n" % (rd(g + 0x30), rd(g + 0x34), rd(g + 0x9c), rd(g + 0x1a0)))
-            for fd in vec_ptrs(u32(board + 0xac)):
-                gf.write("F %d %d %d %d\n" % (rd(fd + 0x30), rd(fd + 0x34), rd(fd + 0x194), rb(fd + 0x185, 1)[0]))
-            for c in vec_ptrs(u32(board + 0xa8)):
-                gf.write("C %d %d %d %d\n" % (rd(c + 0x30), rd(c + 0x34), rb(c + 0x198, 1)[0], rd(c + 0x194)))
-            for a in vec_ptrs(u32(board + 0xb8)):
-                gf.write("A %d %d\n" % (rd(a + 0x30), rd(a + 0x34)))
-            for m in vec_ptrs(u32(board + 0xdc)):
-                gf.write("M %d %d %d %d\n" % (rd(m + 0x30), rd(m + 0x34), rd(m + 0x17c), rd(m + 0x19c)))
-            for off in (0xe8, 0xec):
-                for c in vec_ptrs(u32(board + off)):
-                    gf.write("C %d %d %d\n" % (rd(c + 0x30), rd(c + 0x34), rb(c + 0x198, 1)[0]))
-            for o in vec_ptrs(u32(board + 0xa4)):
-                gf.write("O %d %d %d\n" % (rd(o + 0x30), rd(o + 0x34), rd(o + 0x9c)))
-            for o in vec_ptrs(u32(board + 0xb4)):
-                gf.write("P %d %d %d %d %d %d %d\n" % (
-                    rd(o + 0x234), rd(o + 0x30), rd(o + 0x34),
-                    rd(o + 0x220), rd(o + 0x224), rb(o + 0x230, 1)[0], rd(o + 0x238)))
-            for o in vec_ptrs(u32(board + 0xb0)):
-                gf.write("Q %d %d %d %d %d\n" % (
-                    rd(o + 0x1c4), rd(o + 0x30), rd(o + 0x34),
-                    rb(o + 0x1c8, 1)[0], rd(o + 0x1ac)))
-            gf.write("R %s\n" % hex_block(board + 0x3a4, 12))
-            # Dialogs
-            try:
-                for n in map_nodes(u32(app + 0x328), 0x15):
-                    dlg = u32(n + 0x10)
-                    gf.write("D %d %d %d %d %d\n" % (rd(n + 0xc), rd(dlg + 0x30), rd(dlg + 0x34), rd(dlg + 0x38), rd(dlg + 0x3c)))
-            except: pass
-        os.rename(tmp, gpos_path)
-    except Exception as e:
-        pass  # non-fatal
+def board_state(app, b):
+    s = {
+        "money": rd(b + 0x3f0), "clock": rd(b + 0x28), "tank": rd(b + 0x3c8),
+        "level": rd(b + 0x3cc), "paused": u8(b + 0x94) != 0, "eggs": rd(b + 0x43c),
+        "revealed": hex_block(b + 0x3a4, 12), "flash": rd(b + 0x450), "ticks": rd(b + 0x444),
+        "wave": {"kind": rd(b + 0x2bc), "countdown": rd(b + 0x2c0), "t2c4": rd(b + 0x2c4),
+            "lockout": rd(b + 0x2c8), "ax": rd(b + 0x2cc), "ay": rd(b + 0x2d0),
+            "bx": rd(b + 0x2d4), "by": rd(b + 0x2d8), "waves": rd(b + 0x45c)},
+        "laser": rd(b + 0x3e4), "food_level": rd(0x5e89dc), "max_food": rd(0x5df58c),
+        "shot_x": rd(b + 0x3d0), "shot_y": rd(b + 0x3d4), "larvae_caught": rd(b + 0x4a8),
+    }
+    if u8(b + 0x2a5):
+        s["bonus"] = {"started": u8(b + 0x2a4), "mark": rd(b + 0x2a8), "chain_kind": rd(b + 0x2ac),
+            "chain_count": rd(b + 0x2b0), "elapsed": rd(b + 0x3b0), "m3b4": rd(b + 0x3b4),
+            "base_ms": rd(b + 0x3b8), "limit": rd(b + 0x3bc), "total": rd(b + 0x3f4),
+            "end": rd(b + 0x3f8)}
+    mw = u32(b + 0x118)
+    if mw:
+        t = mw + 0x8c           # std::string
+        n = rd(t + 0x14)
+        p = u32(t + 4) if rd(t + 0x18) >= 16 else t + 4
+        text = rb(p, n).split(b"\0")[0].decode("latin-1") if n > 0 else ""
+        s["msg"] = {"t": rd(mw + 0xd0), "flash": u8(mw + 0xd4), "hint": rd(mw + 0xd8),
+            "text": text.replace('"', "").replace("\\", "")}
+    s["lights"] = [f32(b + 0x3d8), f32(b + 0x3dc), f32(b + 0x3e0)]
+    s["hints"] = hex_block(b + 0x4b0, 0x36)
+    prof = u32(app + 0x8b8)
+    if prof:
+        s.update({"owned": hex_block(prof, 24), "beaten": rd(prof + 0x50),
+            "boss_losses": rd(prof + 0x54), "completed": u8(prof + 0x59),
+            "boss_fight": u8(b + 0x4ee), "boss_defeated": u8(b + 0x4f4)})
+    s["samples"] = hex_block(b + 0x1a4, 0x100)
+    return s
 
-# -- Main capture loop --
+def guppy(p):
+    return {"x": f64(p + 0x158), "y": f64(p + 0x160), "vx": f64(p + 0x168), "vy": f64(p + 0x170),
+        "div": f64(p + 0x180), "hunger": rd(p + 0x9c), "mode": rd(p + 0x1ac),
+        "mode_t": rd(p + 0x1b0), "reroll_t": rd(p + 0x1b4), "stage": rd(p + 0x1a0),
+        "coin_t": rd(p + 0x220), "coin_iv": rd(p + 0x224), "ptr": p, "raw": hex_block(p, 0x230)}
+
+def worm(w):
+    """One Bilaterus: worm, lead head, tail head (zeros once lost), 6 bones."""
+    parts = [hex_block(w, 0x178)]
+    for off in (0x158, 0x15c):
+        h = u32(w + off)
+        parts.append(hex_block(h, 0x208) if h else "00" * 0x208)
+    bones = vec_ptrs(u32(w + 0x160))
+    for i in range(6):
+        parts.append(hex_block(bones[i], 0x1f0) if i < len(bones) else "00" * 0x1f0)
+    return "".join(parts)
+
+def raw_lists(b):
+    raws = {}
+    for off, name, size in RAW_LISTS:
+        items = [hex_block(p, size) for p in vec_ptrs(u32(b + off))]
+        if items: raws[name] = items
+    worms = [worm(w) for w in vec_ptrs(u32(b + 0xf4))]
+    if worms: raws["bilaterus"] = worms
+    boss = u32(b + 0x110)
+    if boss: raws["boss"] = [hex_block(boss, 0x210)]
+    return raws
+
+def snapshot(app):
+    u, b = rd(app + 0x484), u32(app + 0x730)
+    counts = {n: len(vec_ptrs(u32(b + off))) for off, n in LISTS} if b else {}
+    return {
+        "tick": u, "u": u, "board": board_state(app, b) if b else None,
+        "pres": presentation(app), "counts": {k: v for k, v in counts.items() if v},
+        "guppies": [guppy(p) for p in vec_ptrs(u32(b + 0xa0))] if b else [],
+        "raw": raw_lists(b) if b else {},
+        "rng_mti": {"app": rd(u32(app + 0x7b0) + 0x9c0), "global": rd(GLOBAL_RAND + 0x9c0)},
+    }
+
+def gpos(app, b):
+    """The state autoplay reads; line formats as in ce_capture.lua."""
+    xy = lambda o: f"{rd(o + 0x30)} {rd(o + 0x34)}"
+    objs = lambda off: vec_ptrs(u32(b + off))
+    L = [f"S {u8(b + 0x94)} {rd(b + 0x3f0)} {rd(b + 0x43c)} {u8(b + 0x3a4)} {u8(b + 0x3af)} {len(objs(0xac))}"]
+    L += [f"G {xy(o)} {rd(o + 0x9c)} {rd(o + 0x1a0)}" for o in objs(0xa0)]
+    L += [f"F {xy(o)} {rd(o + 0x194)} {u8(o + 0x185)}" for o in objs(0xac)]
+    L += [f"C {xy(o)} {u8(o + 0x198)} {rd(o + 0x194)}" for o in objs(0xa8)]
+    L += [f"A {xy(o)} {rd(o + 0x1ec)}" for o in objs(0xb8)]
+    boss = u32(b + 0x110)
+    if boss: L.append(f"X {xy(boss)} {int(f64(boss + 0x1f0) // 1)} {rd(boss + 0x200)}")
+    L += [f"N {xy(o)} {rd(o + 0x200)}" for o in objs(0xbc)]
+    for w in objs(0xf4):
+        h = u32(w + 0x158)
+        if h: L.append(f"W {xy(h)} {int(f64(h + 0x1d8) // 1)} {rd(w + 0x170)}")
+    L += [f"B {xy(o)} {rd(o + 0x9c)}" for o in objs(0xc0)]
+    L += [f"K {xy(o)} {rd(o + 0x9c)}" for o in objs(0xcc)]
+    L += [f"L {xy(o)} {u8(o + 0x55)} {u8(o + 0x174)}" for o in objs(0xc8)]
+    L += [f"U {xy(o)} {rd(o + 0x9c)}" for o in objs(0xd4)]
+    L += [f"M {xy(o)} {rd(o + 0x17c)} {rd(o + 0x19c)}" for o in objs(0xdc)]
+    L += [f"C {xy(o)} {u8(o + 0x198)}" for off in (0xe8, 0xec) for o in objs(off)]
+    L += [f"O {xy(o)} {rd(o + 0x9c)}" for o in objs(0xa4)]
+    L += [f"P {rd(o + 0x234)} {xy(o)} {rd(o + 0x220)} {rd(o + 0x224)} {u8(o + 0x230)} {rd(o + 0x238)}" for o in objs(0xb4)]
+    L += [f"Q {rd(o + 0x1c4)} {xy(o)} {u8(o + 0x1c8)} {rd(o + 0x1ac)}" for o in objs(0xb0)]
+    L.append(f"R {hex_block(b + 0x3a4, 12)}")
+    for n in map_nodes(u32(app + 0x328), 0x15):
+        d = u32(n + 0x10)
+        L.append(f"D {rd(n + 0xc)} {xy(d)} {rd(d + 0x38)} {rd(d + 0x3c)}")
+    return "\n".join(L) + "\n"
+
+# -- Main loop ----------------------------------------------------------------
+def on_signal(*_): raise Stop
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
 app = u32(APP_PTR)
-assert app, "app not found"
-
+if not app: sys.exit("app not found: is the game running?")
 out = open(out_path, "w")
-
-# Header
-start_tick = rd(app + 0x47c)
-amt, ami = rand_state(u32(app + 0x7b0))
-gmt, gmi = rand_state(GLOBAL_RAND)
-out.write(json.dumps({
-    "format": "insaniquarium-trace", "version": 1, "source": "original",
-    "build": "f54c2c6ee54b00ae6da7f4bde15feb90d0a867aba6b4151b0277c1f81da3ff66",
-    "start_tick": start_tick,
-    "rng": {"app": json.loads(rand_json(amt, ami)), "global": json.loads(rand_json(gmt, gmi))},
-    "fields": ["board.money", "counts", "guppies", "rng_mti"]
-}) + "\n")
-
-last = start_tick - 1
-captured = 0
-while captured < max_ticks:
-    t = rd(app + 0x47c)
-    if t != last:
-        last = t
-        board = u32(app + 0x730)
-        # Counts
-        counts = {}
-        if board:
-            for off, name in LISTS:
-                try:
-                    n = len(vec_ptrs(u32(board + off)))
-                    if n > 0: counts[name] = n
-                except: pass
-        # Per-guppy
-        fish = []
-        if board:
-            for p in vec_ptrs(u32(board + 0xa0)):
-                try:
-                    fish.append({
-                        "x": f64(p+0x158), "y": f64(p+0x160), "vx": f64(p+0x168), "vy": f64(p+0x170),
-                        "div": f64(p+0x180), "hunger": rd(p+0x9c), "mode": rd(p+0x1ac),
-                        "mode_t": rd(p+0x1b0), "reroll_t": rd(p+0x1b4), "stage": rd(p+0x1a0),
-                        "coin_t": rd(p+0x220), "coin_iv": rd(p+0x224), "ptr": p,
-                        "raw": hex_block(p, 0x230)
-                    })
-                except: pass
-        # Raw lists
-        raws = {}
-        if board:
-            for off, name, sz in RAW_LISTS:
-                try:
-                    items = [hex_block(p, sz) for p in vec_ptrs(u32(board + off))]
-                    if items: raws[name] = items
-                except: pass
-        # Board state
-        board_json = None
-        if board:
-            try:
-                bclock = rd(board + 0x28)
-                money = rd(board + 0x3f0)
-                tank = rd(board + 0x3c8)
-                level = rd(board + 0x3cc)
-                paused = rb(board + 0x94, 1)[0] != 0
-                eggs = rd(board + 0x43c)
-                revealed = hex_block(board + 0x3a4, 12)
-                flash = rd(board + 0x450)
-                ticks = rd(board + 0x444)
-                wave = {
-                    "kind": rd(board + 0x2bc), "countdown": rd(board + 0x2c0),
-                    "t2c4": rd(board + 0x2c4), "lockout": rd(board + 0x2c8),
-                    "ax": rd(board + 0x2cc), "ay": rd(board + 0x2d0),
-                    "bx": rd(board + 0x2d4), "by": rd(board + 0x2d8),
-                    "waves": rd(board + 0x45c)
-                }
-                laser = rd(board + 0x3e4)
-                food_level = rd(0x5e89dc)
-                max_food = rd(0x5df58c)
-                shot_x = rd(board + 0x3d0)
-                shot_y = rd(board + 0x3d4)
-                # Message widget
-                msg = {}
-                mw = u32(board + 0x118)
-                if mw:
-                    s = mw + 0x8c
-                    slen = rd(s + 0x14)
-                    cap = rd(s + 0x18)
-                    p_addr = u32(s + 4) if cap >= 16 else (s + 4)
-                    text = readString(p_addr, slen) if slen > 0 else ""
-                    msg = {"t": rd(mw + 0xd0), "flash": rb(mw + 0xd4, 1)[0], "hint": rd(mw + 0xd8), "text": text.replace('"', '').replace('\\', '')}
-                lights = [f32(board + 0x3d8), f32(board + 0x3dc), f32(board + 0x3e0)]
-                hints = hex_block(board + 0x4b0, 0x36)
-                prof = u32(app + 0x8b8)
-                owned = hex_block(prof, 24) if prof else ""
-                samples = hex_block(board + 0x1a4, 0x100)
-                board_json = {
-                    "money": money, "clock": bclock, "tank": tank, "level": level,
-                    "paused": paused, "eggs": eggs, "revealed": revealed, "flash": flash,
-                    "ticks": ticks, "wave": wave, "laser": laser, "food_level": food_level,
-                    "max_food": max_food, "shot_x": shot_x, "shot_y": shot_y,
-                    "msg": msg, "lights": lights, "hints": hints, "owned": owned,
-                    "samples": samples
-                }
-            except Exception as e:
-                board_json = None
-        # RNG mti
-        try:
-            _, ami2 = rand_state(u32(app + 0x7b0))
-            _, gmi2 = rand_state(GLOBAL_RAND)
-        except:
-            ami2, gmi2 = -1, -1
-        # Presentation
-        try:
-            pres = presentation(app)
-        except:
-            pres = "{}"
-        # Emit: use manual JSON for the outer frame to match ce_capture.lua format
-        # But use the simpler approach of json.dumps for board/counts
-        tick_data = {
-            "tick": t, "u": rd(app + 0x484),
-            "board": board_json,
-            "pres": "__PRES__",
-            "counts": counts,
-            "guppies": fish,
-            "raw": raws,
-            "rng_mti": {"app": ami2, "global": gmi2}
-        }
-        line = json.dumps(tick_data, default=str)
-        # Replace the placeholder with the raw presentation JSON
-        line = line.replace('"__PRES__"', pres)
-        out.write(line + "\n")
-        out.flush()
-        # Write gpos for autoplay
-        if board:
-            write_gpos(app, board)
+captured, why = 0, "done"
+status = None               # the stop we are holding the game in, if any
+def release():
+    global status
+    held, status = status, None
+    resume(held)
+try:
+    status = attach()
+    while captured < max_ticks:
+        if status is not None: release()
+        status = wait()
+        if not is_breakpoint(status): continue
+        snap = snapshot(app)
+        state = gpos(app, u32(app + 0x730)) if snap["board"] else None
+        if captured == 0:
+            out.write(json.dumps({
+                "format": "insaniquarium-trace", "version": 1, "source": "original",
+                "build": "f54c2c6ee54b00ae6da7f4bde15feb90d0a867aba6b4151b0277c1f81da3ff66",
+                "start_tick": snap["tick"], "exact": True,
+                "rng": {"app": rand_state(u32(app + 0x7b0)), "global": rand_state(GLOBAL_RAND)},
+                "fields": ["board.money", "counts", "guppies", "rng_mti"],
+            }, separators=(",", ":")) + "\n")
         captured += 1
-        if captured % 1000 == 0:
-            print(f"captured {captured}/{max_ticks} ticks", file=sys.stderr)
-    time.sleep(0.005)  # 5ms poll (faster than 28ms tick)
-
+        # The game runs on while the snapshot is written out; if it reaches
+        # the end of the next update first, it waits there.
+        release()
+        out.write(json.dumps(snap, separators=(",", ":")) + "\n")
+        out.flush()
+        if state:
+            with open(gpos_path + ".tmp", "w") as g: g.write(state)
+            os.rename(gpos_path + ".tmp", gpos_path)
+except Gone:
+    why = "the game exited"
+except Stop:
+    why = "stopped"
+finally:
+    if why != "the game exited":
+        try: detach(status)
+        except (Gone, OSError) as e: print(f"detach: {e}", file=sys.stderr)
 out.close()
-print(f"captured {captured} ticks to {out_path}", file=sys.stderr)
+print(f"{why}: {captured} updates to {out_path}", file=sys.stderr)
